@@ -5657,7 +5657,7 @@ def _is_booking_rescheduled(booking):
             return True
 
         # Compare room
-        if orig_room and booking.room_id and orig_room.id != booking.room_id:
+        if orig_room and booking.room_id and orig_room.pk != booking.room_id:
             return True
     except Exception as e:
         print(f"Error checking is_rescheduled: {e}")
@@ -7429,7 +7429,7 @@ def therapy_change_log_api(request):
                         'after': booking.room.room_no if booking.room else '—',
                         'changed': False
                     })
-                elif orig_room and booking.room and orig_room.id != booking.room_id:
+                elif orig_room and booking.room and orig_room.pk != booking.room_id:
                     is_rescheduled = True
                     changes.append({
                         'field': 'Room',
