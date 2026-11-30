@@ -995,6 +995,15 @@ def process_reassignments(target_date=None, dry_run=True, max_daily_normal=5, ma
         if hasattr(booking, 'visit'):
             exclude_allocation = booking.visit
 
+        # Retrieve active unpreferred therapist preferences for this patient
+        unpreferred_codes = set()
+        if pat_ident:
+            try:
+                from Sheduling.preference_views import get_active_patient_therapist_preferences
+                _, unpreferred_codes = get_active_patient_therapist_preferences(pat_ident)
+            except Exception as pref_err:
+                logger.debug("Error checking preferences in leave reassignment: %s", pref_err)
+
         # NOTE:
         # Previously we skipped reassignment entirely when the patient already had
         # another booking at the same date+slot (room or therapist) by calling
@@ -1031,6 +1040,14 @@ def process_reassignments(target_date=None, dry_run=True, max_daily_normal=5, ma
             desired_gender=desired_gender,
             allocation=allocation
         )
+        if prev and getattr(prev, 'therapist_code', None) in unpreferred_codes:
+            print(f"      [SKIP] Continuity therapist {getattr(prev, 'therapist_code', prev.pk)} is UNPREFERRED for patient - skipping")
+            prev = None
+        if prev and therapy_name:
+            from masters.models import is_therapist_omitted_for_treatment
+            if is_therapist_omitted_for_treatment(prev, therapy_name):
+                print(f"      [SKIP] Continuity therapist {getattr(prev, 'therapist_code', prev.pk)} has approved omission for {therapy_name} - skipping")
+                prev = None
         if prev:
             today_cnt = TherapistBooking.objects.filter(therapist=prev, date=target_date, status='BOOKED').count()
             if today_cnt < max_daily_normal or today_cnt < (max_daily_normal + max_daily_overtime_extra):
@@ -1117,6 +1134,13 @@ def process_reassignments(target_date=None, dry_run=True, max_daily_normal=5, ma
                 em_therapist_ids,
                 em_emp_codes,
             )
+
+        if candidates and unpreferred_codes:
+            candidates = [c for c in candidates if getattr(c, 'therapist_code', None) not in unpreferred_codes]
+
+        if candidates and therapy_name:
+            from masters.models import is_therapist_omitted_for_treatment
+            candidates = [c for c in candidates if not is_therapist_omitted_for_treatment(c, therapy_name)]
 
         # 3) if no candidates -> cancel (single or full treatment)
         if not candidates:

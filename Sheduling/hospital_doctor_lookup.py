@@ -32,14 +32,26 @@ def doctor_code_string_variants(doctor_id):
     if not s:
         return []
     variants = {s, s.strip()}
+    # Clean float string representation (e.g. '45.0' -> '45')
+    if '.' in s:
+        base_part = s.split('.')[0].strip()
+        if base_part:
+            variants.add(base_part)
+            s = base_part
     if s.isdigit():
         n = int(s)
         variants.add(str(n))
         variants.add(str(n).zfill(3))
         variants.add(str(n).zfill(4))
         variants.add(str(n).zfill(6))
+        variants.add(f"DOC{n}")
+        variants.add(f"DOC{str(n).zfill(3)}")
+        variants.add(f"DOC{str(n).zfill(4)}")
+        variants.add(f"DOC{str(n).zfill(6)}")
+        variants.add(f"DR{n}")
+        variants.add(f"DR{str(n).zfill(3)}")
     else:
-        # e.g. DOC000156 or DR1011 -> extract numeric component
+        # e.g. DOC000156 or DR1011 or DOC_156 -> extract numeric component
         import re
         nums = re.findall(r'\d+', s)
         for num in nums:
@@ -49,6 +61,12 @@ def doctor_code_string_variants(doctor_id):
             variants.add(str(n).zfill(3))
             variants.add(str(n).zfill(4))
             variants.add(str(n).zfill(6))
+            variants.add(f"DOC{n}")
+            variants.add(f"DOC{str(n).zfill(3)}")
+            variants.add(f"DOC{str(n).zfill(4)}")
+            variants.add(f"DOC{str(n).zfill(6)}")
+            variants.add(f"DR{n}")
+            variants.add(f"DR{str(n).zfill(3)}")
     return [x for x in variants if x]
 
 
