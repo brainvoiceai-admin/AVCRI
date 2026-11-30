@@ -1754,6 +1754,20 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         elif booking and getattr(booking, 'is_wheelchair', False):
             is_wc = True
 
+        alloc_therapy_code = getattr(allocation, 'therapy_code', None)
+        if needs_room_flag and room_candidate:
+            from allocation_engine.rules import is_steam_therapy_treatment, is_vamanam_treatment
+            if getattr(booking, 'status', None) == 'failed':
+                room_candidate = None
+            elif not getattr(room_candidate, 'is_active', True):
+                room_candidate = None
+            elif is_wc and not getattr(room_candidate, 'is_wheelchair_accessible', False):
+                room_candidate = None
+            elif is_steam_therapy_treatment(therapy_name, alloc_therapy_code) and not getattr(room_candidate, 'is_steam_room', False):
+                room_candidate = None
+            elif is_vamanam_treatment(therapy_name, alloc_therapy_code) and not getattr(room_candidate, 'is_vamanam_room', False):
+                room_candidate = None
+
         if needs_room_flag and not room_candidate:
             try:
                 room_candidate = allocate_treatment_room(
@@ -1775,10 +1789,10 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
             from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms, is_vamanam_treatment, get_vamanam_treatment_rooms
             if is_wc:
                 reason = "no_room_available: No wheelchair accessible treatment room available"
-            elif is_steam_therapy_treatment(therapy_name):
+            elif is_steam_therapy_treatment(therapy_name, alloc_therapy_code):
                 steam_rooms = get_steam_therapy_rooms()
                 reason = f"no_room_available: All steam therapy rooms ({', '.join(steam_rooms)}) are not available"
-            elif is_vamanam_treatment(therapy_name):
+            elif is_vamanam_treatment(therapy_name, alloc_therapy_code):
                 v_rooms = get_vamanam_treatment_rooms()
                 if v_rooms:
                     reason = f"no_room_available: All Vamanam treatment rooms ({', '.join(v_rooms)}) are not available"
@@ -1903,116 +1917,199 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     # CRITICAL: Check for room/date/timeslot conflicts BEFORE saving
                     # The unique constraint prevents double-booking of the same room at the same time
                     from Sheduling.models import Booking as BookingModel
-                    if room_candidate:
-                        existing_booking = BookingModel.objects.filter(
-                            room=room_candidate,
+
+                    def _has_active_booking_conflict(room_obj):
+                        return (
+                            BookingModel.objects.filter(
+                                room=room_obj,
+                                date=target_date,
+                                timeslot=slot_master,
+                            )
+                            .exclude(pk=booking.pk)
+                            .exclude(status__in=['cancelled', 'failed'])
+                            .exists()
+                        )
+
+                    def _has_active_room_booking_conflict(room_obj):
+                        rbs = (
+                            RoomBooking.objects.filter(
+                                room=room_obj,
+                                date=target_date,
+                                time_slot=slot_master,
+                                status='BOOKED',
+                            )
+                            .exclude(visit_id=booking.pk)
+                            .select_related('visit', 'therapy')
+                        )
+                        for rb in rbs:
+                            if rb.visit_id is not None:
+                                if getattr(rb.visit, 'status', None) in ('cancelled', 'failed'):
+                                    continue
+                                return True
+                            if rb.therapy_id is not None and getattr(rb.therapy, 'status', None) == 'cancelled':
+                                continue
+                            return True
+                        return False
+
+                    def _clear_stale_inactive_room_refs(room_obj):
+                        # Only clear stale room references belonging to genuinely inactive
+                        # (cancelled/failed) bookings on this exact (room, date, timeslot)
+                        # so ux_booking_room_date_timeslot does not reject reuse.
+                        BookingModel.objects.filter(
+                            room=room_obj,
                             date=target_date,
-                            timeslot=slot_master
-                        ).exclude(pk=booking.pk).first()
-                        
-                        if existing_booking:
+                            timeslot=slot_master,
+                            status__in=['cancelled', 'failed'],
+                        ).exclude(pk=booking.pk).update(room=None)
+
+                        stale_rbs = list(
+                            RoomBooking.objects.filter(
+                                room=room_obj,
+                                date=target_date,
+                                time_slot=slot_master,
+                                status='BOOKED',
+                            )
+                            .exclude(visit_id=booking.pk)
+                            .select_related('visit', 'therapy')
+                        )
+                        for rb in stale_rbs:
+                            is_dead = False
+                            if rb.visit_id is not None:
+                                if getattr(rb.visit, 'status', None) in ('cancelled', 'failed'):
+                                    is_dead = True
+                            elif rb.therapy_id is not None and getattr(rb.therapy, 'status', None) == 'cancelled':
+                                is_dead = True
+                            if is_dead:
+                                dup_canceled = (
+                                    RoomBooking.objects.filter(
+                                        room=room_obj,
+                                        date=target_date,
+                                        time_slot=slot_master,
+                                        status='CANCELED',
+                                    )
+                                    .exclude(pk=rb.pk)
+                                    .exists()
+                                )
+                                if dup_canceled:
+                                    rb.delete()
+                                else:
+                                    RoomBooking.objects.filter(pk=rb.pk).update(status='CANCELED')
+
+                    if room_candidate:
+                        has_room_conflict = (
+                            _has_active_booking_conflict(room_candidate)
+                            or _has_active_room_booking_conflict(room_candidate)
+                        )
+
+                        if has_room_conflict:
                             from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms, is_vamanam_treatment, get_vamanam_treatment_rooms
-                            if is_steam_therapy_treatment(therapy_name):
+                            from Patient.models import TreatmentRoom
+                            if is_steam_therapy_treatment(therapy_name, alloc_therapy_code):
                                 current_room_no = getattr(room_candidate, 'room_no', None)
                                 steam_rooms = get_steam_therapy_rooms()
                                 alt_steam_rooms = [r for r in steam_rooms if r != current_room_no]
-                                from Patient.models import TreatmentRoom
                                 alt_found = False
                                 for alt_steam_room_no in alt_steam_rooms:
-                                    alt_room_obj = TreatmentRoom.objects.filter(room_no=alt_steam_room_no, is_active=True).first()
-                                    if alt_room_obj:
-                                        alt_conflict = BookingModel.objects.filter(
-                                            room=alt_room_obj,
-                                            date=target_date,
-                                            timeslot=slot_master
-                                        ).exclude(pk=booking.pk).first()
-                                        if not alt_conflict:
-                                            room_candidate = alt_room_obj
-                                            print(f"[DEBUG] Using alternative steam room: {alt_room_obj.room_no}")
-                                            alt_found = True
-                                            break
+                                    alt_room_qs = TreatmentRoom.objects.filter(
+                                        room_no=alt_steam_room_no,
+                                        is_active=True,
+                                        is_steam_room=True,
+                                    )
+                                    if is_wc:
+                                        alt_room_qs = alt_room_qs.filter(is_wheelchair_accessible=True)
+                                    alt_room_obj = alt_room_qs.first()
+                                    if (
+                                        alt_room_obj
+                                        and not _has_active_booking_conflict(alt_room_obj)
+                                        and not _has_active_room_booking_conflict(alt_room_obj)
+                                    ):
+                                        room_candidate = alt_room_obj
+                                        print(f"[DEBUG] Using alternative steam room: {alt_room_obj.room_no}")
+                                        alt_found = True
+                                        break
                                 if not alt_found:
                                     raise RuntimeError(f"no_room_available: All steam therapy rooms ({', '.join(steam_rooms)}) are booked on {target_date} at {slot_master}")
-                            elif is_vamanam_treatment(therapy_name):
+                            elif is_vamanam_treatment(therapy_name, alloc_therapy_code):
                                 current_room_no = getattr(room_candidate, 'room_no', None)
                                 v_rooms = get_vamanam_treatment_rooms()
                                 alt_v_rooms = [r for r in v_rooms if r != current_room_no]
-                                from Patient.models import TreatmentRoom
                                 alt_found = False
                                 for alt_v_room_no in alt_v_rooms:
-                                    alt_room_obj = TreatmentRoom.objects.filter(room_no=alt_v_room_no, is_active=True).first()
-                                    if alt_room_obj:
-                                        alt_conflict = BookingModel.objects.filter(
-                                            room=alt_room_obj,
-                                            date=target_date,
-                                            timeslot=slot_master
-                                        ).exclude(pk=booking.pk).first()
-                                        if not alt_conflict:
-                                            room_candidate = alt_room_obj
-                                            print(f"[DEBUG] Using alternative Vamanam room: {alt_room_obj.room_no}")
-                                            alt_found = True
-                                            break
+                                    alt_room_qs = TreatmentRoom.objects.filter(
+                                        room_no=alt_v_room_no,
+                                        is_active=True,
+                                        is_vamanam_room=True,
+                                    )
+                                    if is_wc:
+                                        alt_room_qs = alt_room_qs.filter(is_wheelchair_accessible=True)
+                                    alt_room_obj = alt_room_qs.first()
+                                    if (
+                                        alt_room_obj
+                                        and not _has_active_booking_conflict(alt_room_obj)
+                                        and not _has_active_room_booking_conflict(alt_room_obj)
+                                    ):
+                                        room_candidate = alt_room_obj
+                                        print(f"[DEBUG] Using alternative Vamanam room: {alt_room_obj.room_no}")
+                                        alt_found = True
+                                        break
                                 if not alt_found:
                                     raise RuntimeError(f"no_room_available: All Vamanam treatment rooms ({', '.join(v_rooms)}) are booked on {target_date} at {slot_master}")
-                            elif is_dhara_pizhichil_treatment(therapy_name=therapy_name, therapy_code=getattr(allocation, 'therapy_code', None)):
-                                locked_room = get_dhara_pizhichil_assigned_room(
-                                    patient_id=patient_id,
-                                    patient=allocation.patient if allocation and hasattr(allocation, 'patient') else None,
-                                    allocation=allocation,
-                                )
-                                if locked_room and room_candidate and locked_room.room_no == room_candidate.room_no:
-                                    raise RuntimeError(
-                                        f"previous_room_unavailable: Original Dhara & Pizhichil room {locked_room.room_no} is unavailable on {target_date} at {slot_master}"
+                            else:
+                                if is_dhara_pizhichil_treatment(therapy_name=therapy_name, therapy_code=alloc_therapy_code):
+                                    locked_room = get_dhara_pizhichil_assigned_room(
+                                        patient_id=patient_id,
+                                        patient=allocation.patient if allocation and hasattr(allocation, 'patient') else None,
+                                        allocation=allocation,
                                     )
+                                    if locked_room and room_candidate and locked_room.room_no == room_candidate.room_no:
+                                        raise RuntimeError(
+                                            f"previous_room_unavailable: Original Dhara & Pizhichil room {locked_room.room_no} is unavailable on {target_date} at {slot_master}"
+                                        )
                                 print(f"[DEBUG] Room {room_candidate.room_no} already booked for {target_date} at {slot_master}, trying alternative room...")
-                            else:
-                                print(f"[DEBUG] Room {room_candidate.room_no} already booked for {target_date} at {slot_master}, trying alternative room...")
-                            alternative_room = allocate_treatment_room(
-                                target_date, 
-                                slot_master, 
-                                getattr(room_candidate, 'room_no', None),
-                                therapy_name=therapy_name,
-                                patient_id=patient_id,
-                                patient_staying_room=patient_staying_room,
-                                patient=allocation.patient if allocation and hasattr(allocation, 'patient') else None,
-                                is_wheelchair=is_wc,
-                                booking_id=booking_id,
-                            )
-                            if alternative_room and alternative_room != room_candidate:
-                                # Check if alternative room is also booked
-                                alt_conflict = BookingModel.objects.filter(
-                                    room=alternative_room,
-                                    date=target_date,
-                                    timeslot=slot_master
-                                ).exclude(pk=booking.pk).first()
-                                if not alt_conflict:
-                                    room_candidate = alternative_room
-                                    print(f"[DEBUG] Using alternative room: {alternative_room.room_no}")
-                                else:
-                                    # Try any available room (last resort)
-                                    from Patient.models import TreatmentRoom
-                                    all_rooms = TreatmentRoom.objects.all()
-                                    found_room = None
-                                    for room in all_rooms:
-                                        if room == room_candidate or room == alternative_room:
-                                            continue
-                                        if is_wc and not getattr(room, 'is_wheelchair_accessible', False):
-                                            continue
-                                        room_conflict = BookingModel.objects.filter(
-                                            room=room,
-                                            date=target_date,
-                                            timeslot=slot_master
-                                        ).exclude(pk=booking.pk).first()
-                                        if not room_conflict:
-                                            found_room = room
-                                            print(f"[DEBUG] Using fallback room: {room.room_no}")
-                                            break
-                                    if found_room:
-                                        room_candidate = found_room
+                                alternative_room = allocate_treatment_room(
+                                    target_date, 
+                                    slot_master, 
+                                    getattr(room_candidate, 'room_no', None),
+                                    therapy_name=therapy_name,
+                                    patient_id=patient_id,
+                                    patient_staying_room=patient_staying_room,
+                                    patient=allocation.patient if allocation and hasattr(allocation, 'patient') else None,
+                                    is_wheelchair=is_wc,
+                                    booking_id=booking_id,
+                                )
+                                if alternative_room and alternative_room != room_candidate:
+                                    # Check if alternative room is also booked
+                                    alt_conflict = (
+                                        _has_active_booking_conflict(alternative_room)
+                                        or _has_active_room_booking_conflict(alternative_room)
+                                    )
+                                    if not alt_conflict:
+                                        room_candidate = alternative_room
+                                        print(f"[DEBUG] Using alternative room: {alternative_room.room_no}")
                                     else:
-                                        raise RuntimeError(f"no_room_available: All rooms are booked for {target_date} at {slot_master}")
-                            else:
-                                raise RuntimeError(f"no_room_available: No alternative room available for {target_date} at {slot_master}")
+                                        # Try any available active room (last resort — non-Steam/non-Vamanam only)
+                                        all_rooms = TreatmentRoom.objects.filter(is_active=True)
+                                        found_room = None
+                                        for room in all_rooms:
+                                            if room == room_candidate or room == alternative_room:
+                                                continue
+                                            if is_wc and not getattr(room, 'is_wheelchair_accessible', False):
+                                                continue
+                                            if (
+                                                not _has_active_booking_conflict(room)
+                                                and not _has_active_room_booking_conflict(room)
+                                            ):
+                                                found_room = room
+                                                print(f"[DEBUG] Using fallback room: {room.room_no}")
+                                                break
+                                        if found_room:
+                                            room_candidate = found_room
+                                        else:
+                                            raise RuntimeError(f"no_room_available: All rooms are booked for {target_date} at {slot_master}")
+                                else:
+                                    raise RuntimeError(f"no_room_available: No alternative room available for {target_date} at {slot_master}")
+
+                        _clear_stale_inactive_room_refs(room_candidate)
                     
                     # CRITICAL: Set booking.timeslot and room FIRST, then save booking COMPLETELY
                     # This ensures booking is fully persisted before any objects reference it
@@ -2069,6 +2166,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                 booking_id=None,
                             )
                             if alternative_room and alternative_room != room_candidate:
+                                _clear_stale_inactive_room_refs(alternative_room)
                                 # Update booking room first
                                 booking.room = alternative_room
                                 booking.save()
