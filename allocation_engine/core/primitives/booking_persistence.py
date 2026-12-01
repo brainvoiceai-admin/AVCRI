@@ -216,6 +216,22 @@ def create_therapist_booking_safe(
         except Exception as e:
             print(f"[DEBUG create_therapist_booking_safe] Error in treatment omission check: {e}")
 
+    # Unpreferred therapist check: strictly block booking if therapist is unpreferred for this patient
+    pat_ref = patient_id or getattr(getattr(visit, 'patient', None), 'pat_reg_no', None)
+    if pat_ref and booking_therapist:
+        try:
+            from Sheduling.preference_views import get_active_patient_therapist_preferences
+            _, unpref_set = get_active_patient_therapist_preferences(pat_ref)
+            th_code = getattr(booking_therapist, 'therapist_code', None)
+            if th_code and th_code in unpref_set:
+                print(
+                    f"[DEBUG create_therapist_booking_safe] BLOCKED: Therapist {th_code} is "
+                    f"marked as UNPREFERRED for patient {pat_ref} - refusing to create booking"
+                )
+                return None, False
+        except Exception as e:
+            print(f"[DEBUG create_therapist_booking_safe] Error in unpreferred check: {e}")
+
     is_ht = getattr(booking_therapist, 'is_helping_therapist', False)
     ctx = _savepoint_if_atomic(use_atomic=use_atomic)
 

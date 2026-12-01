@@ -229,6 +229,9 @@ def get_active_patient_therapist_preferences(patient_id):
     except Exception:
         pass
 
+    # Overlap resolution: unpreferred strictly overrides preferred
+    preferred_codes = preferred_codes - unpreferred_codes
+
     return preferred_codes, unpreferred_codes
 
 

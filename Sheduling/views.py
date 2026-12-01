@@ -5008,6 +5008,38 @@ def doctor_patients_therapy_dashboard(request):
         )
 
     my_patients = _pat_reg_nos_for_hospital_doctor(doctor_id_str) if doctor_id_str else []
+
+    # Also resolve patient registration numbers from local allocations, prescriptions, and allowances
+    local_doctor_patients = set()
+    try:
+        if request.user.is_authenticated:
+            # Patients allocated by this doctor
+            alloc_regs = TherapyAllocation.objects.filter(
+                allocated_by=request.user
+            ).values_list('patient__pat_reg_no', flat=True)
+            local_doctor_patients.update(str(r).strip() for r in alloc_regs if r)
+
+            # Patients prescribed by this doctor
+            from .models import PrescriptionScheduling
+            ps_regs = PrescriptionScheduling.objects.filter(
+                doctor=request.user
+            ).values_list('patient__pat_reg_no', flat=True)
+            local_doctor_patients.update(str(r).strip() for r in ps_regs if r)
+
+            # Patients with active doctor preference allowance
+            from .models import DoctorPatientPreferenceAllowance
+            allow_regs = DoctorPatientPreferenceAllowance.objects.filter(
+                doctor=request.user
+            ).values_list('patient_reg_no', flat=True)
+            local_doctor_patients.update(str(r).strip() for r in allow_regs if r)
+    except Exception:
+        pass
+
+    if local_doctor_patients:
+        my_patients = sorted(list(set(my_patients) | local_doctor_patients))
+        if not doctor_id_str:
+            hint = ''
+
     if doctor_id_str and not my_patients and not hint:
         hint = (
             'No patient registration numbers were found for your doctor code in the hospital '
@@ -6375,20 +6407,15 @@ def reschedule_options_api(request):
             if needs_bath_flag:
                 ht_qs = ht_qs.filter(is_bathing_therapist=True)
 
+            from allocation_engine.core.allocators.therapist_availability import TherapistAvailabilityContext
+            avail_ctx_ht = TherapistAvailabilityContext(target_date, canonical_reg_slot, therapy_req)
             eligible_ht_count = 0
             for ht in ht_qs:
-                if TherapistLeaveMaster.objects.filter(therapist=ht, leave_day=day_of_week).exists():
+                if avail_ctx_ht.is_on_leave(ht):
                     continue
-                from masters.models import is_therapist_on_emergency_leave, is_therapist_deputed, is_therapist_omitted_for_treatment
-                if is_therapist_on_emergency_leave(ht, target_date, canonical_reg_slot):
+                if avail_ctx_ht.is_booked_at_slot(ht):
                     continue
-                if is_therapist_deputed(ht, target_date):
-                    continue
-                if is_therapist_omitted_for_treatment(ht, allocation.therapy_name):
-                    continue
-                if TherapistBooking.objects.filter(therapist=ht, date=target_date, time_slot=canonical_reg_slot, status='BOOKED').exists():
-                    continue
-                if TherapistBooking.objects.filter(therapist=ht, date=target_date, status='BOOKED').count() >= 6:
+                if avail_ctx_ht.get_daily_session_count(ht) >= 6:
                     continue
                 eligible_ht_count += 1
 
@@ -6434,13 +6461,20 @@ def reschedule_options_api(request):
             can_use_helping_in_registered_slot = False
             helping_unavailable_reason = "Helping therapist not applicable" if not is_shortage_failure else "No registered time slot"
 
+        all_slots_by_time = {
+            s.slot_time.strftime("%H:%M"): s
+            for s in SlotMaster.objects.filter(is_active=True).exclude(slot_time__isnull=True)
+        }
+
         available_slots = []
         for sv in allowed_slot_values:
-            try:
-                parsed_time = datetime.strptime(sv, "%H:%M").time()
-                canonical_slot = SlotMaster.objects.filter(slot_time=parsed_time).first()
-            except Exception:
-                canonical_slot = None
+            canonical_slot = all_slots_by_time.get(sv)
+            if not canonical_slot:
+                try:
+                    parsed_time = datetime.strptime(sv, "%H:%M").time()
+                    canonical_slot = SlotMaster.objects.filter(slot_time=parsed_time).first()
+                except Exception:
+                    canonical_slot = None
                 
             if not canonical_slot:
                 continue
@@ -6466,7 +6500,7 @@ def reschedule_options_api(request):
 
             # Tier 2 fallback: If continuity allocation failed, try without continuity constraints
             if not success and (dummy_last_allocation.get('therapists') or dummy_last_allocation.get('continuity_assigned')):
-                empty_last_alloc = {'therapists': [], 'continuity_assigned': {}}
+                empty_last_alloc = {'therapists': [], 'continuity_assigned': {}, 'history_checked': True}
                 task, success, reason = attempt_allocate_slot(
                     allocation,
                     booking,
@@ -7829,10 +7863,25 @@ def emergency_available_therapists_api(request):
             TherapistLeaveMaster.objects.filter(leave_day=weekday).values_list('therapist_id', flat=True)
         )
 
+        # Unpreferred therapist exclusion for this patient
+        unpreferred_codes = set()
+        pat_reg = getattr(pat, 'pat_reg_no', None) or getattr(pat, 'id', None)
+        if pat_reg:
+            try:
+                from Sheduling.preference_views import get_active_patient_therapist_preferences
+                _, pref_u = get_active_patient_therapist_preferences(pat_reg)
+                if pref_u:
+                    unpreferred_codes.update(pref_u)
+            except Exception:
+                pass
+
         available_candidates = []
         for tm in candidates_qs:
             # Exclude already assigned on this booking
             if tm.therapist_code in assigned_codes:
+                continue
+            # Exclude unpreferred therapists
+            if tm.therapist_code in unpreferred_codes:
                 continue
             # Exclude booked elsewhere
             if tm.therapist_code in booked_codes or tm.therapist_code in ba_booked_codes:
@@ -8093,6 +8142,27 @@ def emergency_replace_therapist_api(request):
                 new_tm = TherapistMaster.objects.select_related('therapist_grade').get(therapist_code=replacement_therapist_code)
             except TherapistMaster.DoesNotExist:
                 return JsonResponse({'error': f'Replacement therapist {replacement_therapist_code} not found in masters'}, status=404)
+
+            # Check if replacement therapist is unpreferred for this patient
+            pat_reg = getattr(pat, 'pat_reg_no', None) or getattr(pat, 'id', None)
+            if pat_reg:
+                try:
+                    from Sheduling.preference_views import get_active_patient_therapist_preferences
+                    _, unpref_codes = get_active_patient_therapist_preferences(pat_reg)
+                    if replacement_therapist_code in unpref_codes:
+                        return JsonResponse({
+                            'error': f'Therapist {replacement_therapist_code} is designated as unpreferred for this patient.'
+                        }, status=400)
+                except Exception:
+                    pass
+
+            # Check if replacement therapist has an approved omission for this therapy
+            from masters.models import is_therapist_omitted_for_treatment
+            treatment_name = alloc.therapy_name if alloc else getattr(booking, 'therapy_name', None)
+            if treatment_name and is_therapist_omitted_for_treatment(new_tm, treatment_name):
+                return JsonResponse({
+                    'error': f'Therapist {new_tm.therapist_name} ({replacement_therapist_code}) has an approved omission for treatment "{treatment_name}".'
+                }, status=400)
 
             old_tm = TherapistMaster.objects.filter(therapist_code=replaced_therapist_code).select_related('therapist_grade').first()
             old_name = old_tm.therapist_name if old_tm else replaced_therapist_code

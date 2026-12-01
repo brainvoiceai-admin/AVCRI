@@ -140,11 +140,15 @@ def allocate_therapists(
 
     # Retrieve active doctor-approved unpreferred therapist preferences for exclusion
     unpreferred_codes = set()
+    preferred_preference_codes = set()
     if patient_id:
         try:
             from Sheduling.preference_views import get_active_patient_therapist_preferences
-            _, pref_u = get_active_patient_therapist_preferences(patient_id)
-            unpreferred_codes.update(pref_u)
+            pref_p, pref_u = get_active_patient_therapist_preferences(patient_id)
+            if pref_u:
+                unpreferred_codes.update(pref_u)
+            if pref_p:
+                preferred_preference_codes.update(pref_p)
         except Exception as e:
             print(f"[DEBUG TherapistPref] Error fetching preferences for patient {patient_id}: {e}")
 
@@ -515,12 +519,13 @@ def allocate_therapists(
                             break
 
             bath_score = 0 if (needs_bathing and getattr(t, 'is_bathing_therapist', False)) else 1
-            candidates.append((grade_score, bath_score, category_sessions, total_sessions, getattr(t, 'id', 0), t))
+            pref_score = 0 if (preferred_preference_codes and t.therapist_code in preferred_preference_codes) else 1
+            candidates.append((pref_score, grade_score, bath_score, category_sessions, total_sessions, getattr(t, 'id', 0), t))
 
         if not candidates:
             return None
-        candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
-        return candidates[0][5]
+        candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4], x[5]))
+        return candidates[0][6]
 
     # -----------------------
     # STEP 1 – Normal Scheduling (First Attempt: consider only is_helping_therapist=False)
@@ -594,6 +599,51 @@ def allocate_therapists(
                         )
             except Exception as e:
                 print(f"[PREFERRED ROSTER] Error resolving designated bathing therapist: {e}")
+
+    # Doctor-Approved Preferred Therapist Allocation (from TherapistPreferenceRequest)
+    if preferred_preference_codes and not preferred_roster_info:
+        for p_code in list(preferred_preference_codes):
+            if len(allocated) >= total_required:
+                break
+            try:
+                p_tm = TherapistMaster.objects.filter(therapist_code=p_code, is_active=True).first()
+                if not p_tm or p_tm in allocated:
+                    continue
+                if exclusion_set and p_code in exclusion_set:
+                    continue
+                if desired_gender and get_therapist_gender(p_tm) != desired_gender:
+                    continue
+                if avail_ctx.is_on_leave(p_tm) or avail_ctx.is_shift_blocked(p_tm) or avail_ctx.is_booked_at_slot(p_tm):
+                    continue
+                if not is_vip and not avail_ctx.can_assign(p_tm, allocated=allocated, allow_extra=False) and not avail_ctx.can_assign(p_tm, allocated=allocated, allow_extra=True):
+                    continue
+
+                p_grade = get_therapist_grade_name(p_tm)
+                if grade_map.get(p_grade, 0) > 0:
+                    grade_map[p_grade] -= 1
+                    allocated.append(p_tm)
+                else:
+                    sub_hierarchy = {
+                        "Super Senior Therapist": ["Senior Therapist", "Junior Therapist", "Trainee Therapist"],
+                        "Senior Therapist": ["Junior Therapist", "Trainee Therapist"],
+                        "Junior Therapist": ["Trainee Therapist"],
+                        "Trainee Therapist": [],
+                    }
+                    decremented = False
+                    for g in sub_hierarchy.get(p_grade, []):
+                        if grade_map.get(g, 0) > 0:
+                            grade_map[g] -= 1
+                            allocated.append(p_tm)
+                            decremented = True
+                            break
+                    if not decremented:
+                        for g, c in grade_map.items():
+                            if c > 0:
+                                grade_map[g] -= 1
+                                allocated.append(p_tm)
+                                break
+            except Exception as e:
+                print(f"[PREFERRED PREFERENCE] Error allocating preferred therapist {p_code}: {e}")
 
     if last_therapists:
         for code in last_therapists:

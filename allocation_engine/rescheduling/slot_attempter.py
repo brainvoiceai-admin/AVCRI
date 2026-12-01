@@ -561,7 +561,8 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
         
         # PASS 2: Check PatientHistory for previous years' therapists if no recent treatment
         # This helps assign therapists who treated the patient in previous years
-        if not last_therapists:
+        history_already_checked = bool(last_allocation and isinstance(last_allocation, dict) and last_allocation.get('history_checked'))
+        if not last_therapists and not history_already_checked:
             print(f"[RESCHEDULE PASS2] ========== CHECKING PATIENT HISTORY FOR BOOKING {booking_id} ==========")
             try:
                 patient_obj = getattr(allocation, 'patient', None)
@@ -721,6 +722,10 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 import traceback
                 traceback.print_exc()
             print(f"[RESCHEDULE PASS2] ========== END PATIENT HISTORY CHECK ==========")
+            if last_allocation and isinstance(last_allocation, dict):
+                last_allocation['history_checked'] = True
+                if last_therapists and not last_allocation.get('therapists'):
+                    last_allocation['therapists'] = list(last_therapists)
         
         # When PASS 1 assigned continuity therapists, add them DIRECTLY to candidate_therapists
         # (bypassing allocate_therapists which would skip them because their PASS 1 BOOKED records
@@ -898,9 +903,9 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 return None
             match_count = sum(1 for t in candidate_therapists if (desired_gender is None or _tg(t) == desired_gender))
             # Per-grade availability of matching-gender therapists not on leave/booked
-            from masters.models import TherapistMaster, TherapistLeaveMaster
-            from Patient.models import TherapistBooking
-            day_of_week = date.weekday()
+            from masters.models import TherapistMaster
+            from allocation_engine.core.allocators.therapist_availability import TherapistAvailabilityContext
+            avail_ctx_diag = TherapistAvailabilityContext(date, canonical_slot, therapy_req)
             grade_availability = {}
             for grade, needed in therapy_req.items():
                 if grade in ("super_senior","senior","junior","trainee") and int(therapy_req.get(grade,0) or 0) > 0:
@@ -909,14 +914,9 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                     for t in pool:
                         if desired_gender and _tg(t) != desired_gender:
                             continue
-                        if TherapistLeaveMaster.objects.filter(therapist=t, leave_day=day_of_week).exists():
+                        if avail_ctx_diag.is_on_leave(t):
                             continue
-                        from masters.models import is_therapist_deputed, is_therapist_omitted_for_treatment
-                        if is_therapist_deputed(t, date):
-                            continue
-                        if is_therapist_omitted_for_treatment(t, therapy_name):
-                            continue
-                        if TherapistBooking.objects.filter(therapist=t, date=date, time_slot=canonical_slot, status='BOOKED').exists():
+                        if avail_ctx_diag.is_booked_at_slot(t):
                             continue
                         available += 1
                     grade_availability[grade] = available

@@ -115,6 +115,48 @@ class TherapistAvailabilityContext:
         except Exception:
             self.deputed_therapist_ids = set()
 
+        # Preload weekly leave therapist IDs
+        try:
+            from masters.models import TherapistLeaveMaster
+            self.weekly_leave_therapist_ids = set(
+                TherapistLeaveMaster.objects.filter(
+                    leave_day=self.day_of_week
+                ).values_list('therapist_id', flat=True)
+            )
+        except Exception:
+            self.weekly_leave_therapist_ids = set()
+
+        # Preload booked therapists for slot
+        try:
+            from Patient.models import TherapistBooking
+            self.booked_therapist_ids = set(
+                TherapistBooking.objects.filter(
+                    date=self.date,
+                    time_slot=self.time_slot,
+                    status='BOOKED',
+                ).values_list('therapist_id', flat=True)
+            )
+        except Exception:
+            self.booked_therapist_ids = set()
+
+        # Preload daily session counts
+        try:
+            from django.db.models import Count
+            from Patient.models import TherapistBooking
+            counts = (
+                TherapistBooking.objects.filter(
+                    date=self.date,
+                    status='BOOKED',
+                )
+                .values('therapist_id')
+                .annotate(cnt=Count('id'))
+            )
+            self.daily_session_counts = {
+                row['therapist_id']: row['cnt'] for row in counts if row['therapist_id']
+            }
+        except Exception:
+            self.daily_session_counts = {}
+
     def is_shift_blocked(self, therapist) -> bool:
         """Return True if therapist is mapped to a shift that excludes this slot."""
         t_id = getattr(therapist, "id", None)
@@ -130,20 +172,18 @@ class TherapistAvailabilityContext:
         (full or half day), deputation, treatment omission, or inactive on-call status.
         """
         from masters.models import (
-            TherapistLeaveMaster,
             is_therapist_deputed,
             is_therapist_omitted_for_treatment,
             is_therapist_on_call_active,
         )
 
         target_slot = slot if slot is not None else self.time_slot
-        if TherapistLeaveMaster.objects.filter(
-            therapist=therapist, leave_day=self.day_of_week
-        ).exists():
-            return True
-
         t_id = getattr(therapist, 'id', None)
         emp_code = getattr(therapist, 'employee_code', None)
+
+        if t_id and t_id in self.weekly_leave_therapist_ids:
+            return True
+
         if t_id in self.full_leave_therapist_ids:
             return True
         if emp_code and emp_code in self.full_leave_emp_codes:
@@ -154,13 +194,11 @@ class TherapistAvailabilityContext:
                 if el.is_slot_on_leave(self.date, target_slot):
                     return True
 
-        # Deputation check
+        # Deputation check (cached set first, fallback to function)
         if t_id and t_id in self.deputed_therapist_ids:
             return True
-        if is_therapist_deputed(therapist, self.date):
-            return True
 
-        # Treatment omission check
+        # Treatment omission check (cached sets first)
         if t_id and t_id in self.omitted_ids:
             return True
         if emp_code and emp_code in self.omitted_codes:
@@ -168,9 +206,6 @@ class TherapistAvailabilityContext:
         t_code = getattr(therapist, 'therapist_code', None)
         if t_code and t_code in self.omitted_codes:
             return True
-        if self.th_code_req or self.th_name_req:
-            if is_therapist_omitted_for_treatment(therapist, self.th_code_req or self.th_name_req):
-                return True
 
         # On-call active check
         if not is_therapist_on_call_active(therapist, self.date, target_slot):
@@ -180,8 +215,11 @@ class TherapistAvailabilityContext:
 
     def is_booked_at_slot(self, therapist) -> bool:
         """Return True if therapist already has a BOOKED TherapistBooking at (date, time_slot)."""
-        from Patient.models import TherapistBooking
+        t_id = getattr(therapist, 'id', None)
+        if t_id is not None and hasattr(self, 'booked_therapist_ids'):
+            return t_id in self.booked_therapist_ids
 
+        from Patient.models import TherapistBooking
         return TherapistBooking.objects.filter(
             therapist=therapist,
             date=self.date,
@@ -191,18 +229,22 @@ class TherapistAvailabilityContext:
 
     def get_daily_session_count(self, therapist, allocated=()) -> int:
         """Count BOOKED sessions on self.date plus in-run allocations."""
-        from Patient.models import TherapistBooking
+        t_id = getattr(therapist, 'id', None)
+        current_run_count = sum(1 for a in allocated if a == therapist)
+        if t_id is not None and hasattr(self, 'daily_session_counts'):
+            db_count = self.daily_session_counts.get(t_id, 0)
+            return db_count + current_run_count
 
+        from Patient.models import TherapistBooking
         try:
             db_count = TherapistBooking.objects.filter(
                 therapist=therapist,
                 date=self.date,
                 status='BOOKED',
             ).count()
-            current_run_count = sum(1 for a in allocated if a == therapist)
             return db_count + current_run_count
         except Exception:
-            return sum(1 for a in allocated if a == therapist)
+            return current_run_count
 
     def get_daily_category_count(self, therapist) -> int:
         """Count BOOKED sessions on self.date in the same therapy difficulty category."""

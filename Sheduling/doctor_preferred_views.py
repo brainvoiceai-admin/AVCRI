@@ -151,10 +151,12 @@ def get_doctor_patients_vip_repeated_api(request):
                 return True
             if dc_clean.isdigit() and str(int(dc_clean)) in doc_codes:
                 return True
-            # Assigned to a different doctor in hospital DB -> strictly exclude!
-            return False
+            from .hospital_doctor_lookup import doctor_code_string_variants
+            dc_variants = set(doctor_code_string_variants(dc_clean))
+            if dc_variants & doc_codes:
+                return True
 
-        # 2. Fallback only if doctcode is absent: check local records or treating doctor resolution
+        # 2. Check local records or treating doctor resolution
         if reg_no in my_patient_regs:
             return True
         return is_user_patient_treating_doctor(request.user, reg_no)
