@@ -898,5 +898,847 @@ class TestVamanamTherapyAllocation(TestCase):
             assert res_wc.json().get("is_wheelchair") is True
 
 
+@pytest.mark.django_db(transaction=True)
+class TestVamanamTherapyQAScenarios(TestCase):
+    """
+    End-to-end Vamanam QA Test Suite ("Vamana requires a specific room and time slot"):
+    1.  First Vamanam patient allocation (Primary Vamanam room + 05:00 AM timing + Vamanam slot).
+    2.  Second Vamanam patient allocation (both Primary rooms TR-11 & TR-12 + 05:00 AM / 05:30 AM timings).
+    2b. Third Vamanam patient allocation to Secondary Vamanam room (TR-9).
+    3.  More than two Vamanam patients (without secondary room: 3rd fails; with secondary TR-9: 4th fails).
+    4.  TR-12 unavailable (occupied or inactive) -> configured fallback only, never non-Vamanam room.
+    5.  TR-11 unavailable (occupied or inactive) -> configured fallback for 05:30 AM allocation.
+    6.  Room-slot conflict prevention & rescheduling another Vamanam patient after cancellation.
+    7.  Allocation on subsequent days -> configured room and slot combinations maintained.
+    8.  Two Vamanam therapies allocated for the same patient -> 2nd Vamanam must fail.
+    """
+
+    def setUp(self):
+        from datetime import timedelta
+        from django.test import RequestFactory
+        from masters.models import VamanamTimingMaster
+        from Patient.models import Therapist as PatientTherapist
+
+        self.rf = RequestFactory()
+        User = get_user_model()
+        self.user, _ = User.objects.get_or_create(
+            username="vam_qa_superadmin",
+            defaults={"is_superuser": True, "is_staff": True, "role": "super_admin"},
+        )
+        self.user.role = "super_admin"
+        self.user.is_superuser = True
+        self.user.save()
+        self.user.has_module_access = lambda mod: True
+
+        self.target_date = date(2099, 12, 10)
+        self.day2 = self.target_date + timedelta(days=1)
+        self.day3 = self.target_date + timedelta(days=2)
+
+        # Reset Vamanam flags so configured set is strictly controlled
+        TreatmentRoom.objects.filter(is_vamanam_room=True).update(is_vamanam_room=False)
+        SlotMaster.objects.filter(is_vamanam_slot=True).update(is_vamanam_slot=False)
+
+        # Designated Vamanam slot (06:30 AM) + regular slot (10:00 AM)
+        self.slot_0630, _ = SlotMaster.objects.get_or_create(
+            slot_number=501,
+            defaults={
+                "slot_time": time(6, 30),
+                "slot_name": "06:30 AM",
+                "is_active": True,
+                "is_vamanam_slot": True,
+            },
+        )
+        self.slot_0630.slot_time = time(6, 30)
+        self.slot_0630.is_active = True
+        self.slot_0630.is_vamanam_slot = True
+        self.slot_0630.save()
+
+        self.slot_1000, _ = SlotMaster.objects.get_or_create(
+            slot_number=502,
+            defaults={
+                "slot_time": time(10, 0),
+                "slot_name": "10:00 AM",
+                "is_active": True,
+                "is_vamanam_slot": False,
+            },
+        )
+        self.slot_1000.slot_time = time(10, 0)
+        self.slot_1000.is_active = True
+        self.slot_1000.is_vamanam_slot = False
+        self.slot_1000.save()
+
+        # Configure Vamanam timings in priority order: 1 -> 05:00 AM, 2 -> 05:30 AM, 3 -> 06:00 AM
+        VamanamTimingMaster.objects.all().delete()
+        self.timing_0500 = VamanamTimingMaster.objects.create(
+            timing_name="05:00 AM", timing_time=time(5, 0), display_order=1, is_active=True
+        )
+        self.timing_0530 = VamanamTimingMaster.objects.create(
+            timing_name="05:30 AM", timing_time=time(5, 30), display_order=2, is_active=True
+        )
+        self.timing_0600 = VamanamTimingMaster.objects.create(
+            timing_name="06:00 AM", timing_time=time(6, 0), display_order=3, is_active=True
+        )
+
+        def _mk_room(room_no, *, vamanam=False, vtype="primary", active=True):
+            rn, _ = RoomName.objects.get_or_create(name=f"Room {room_no}", defaults={"is_active": True})
+            obj, _ = TreatmentRoom.objects.get_or_create(
+                room_no=room_no,
+                defaults={
+                    "room_name": rn,
+                    "floor": "1",
+                    "is_active": active,
+                    "is_vamanam_room": vamanam,
+                    "vamanam_room_type": vtype,
+                },
+            )
+            obj.is_vamanam_room = vamanam
+            obj.vamanam_room_type = vtype
+            obj.is_active = active
+            obj.save()
+            return obj
+
+        # Non-Vamanam rooms (must NEVER be borrowed by Vamanam)
+        self.room_19 = _mk_room("19", vamanam=False)
+        self.tr1 = _mk_room("TR-1", vamanam=False)
+        self.tr10 = _mk_room("TR-10", vamanam=False)
+
+        # Designated Vamanam rooms: Primary = TR-11, TR-12; Secondary = TR-9
+        self.tr11 = _mk_room("TR-11", vamanam=True, vtype="primary")
+        self.tr12 = _mk_room("TR-12", vamanam=True, vtype="primary")
+        self.tr9 = _mk_room("TR-9", vamanam=True, vtype="secondary")
+
+        # 6 Active Male Senior therapists
+        self.grade_sr, _ = TherapistGrade.objects.get_or_create(
+            name="Senior Therapist",
+            defaults={"display_order": 2, "is_active": True},
+        )
+        self.therapists = []
+        self.patient_therapists = []
+        for idx in range(1, 7):
+            t = TherapistMaster.objects.create(
+                therapist_code=f"TH_VQA_M{idx}",
+                therapist_name=f"Vamanam QA Therapist {idx}",
+                therapist_gender="Male",
+                therapist_grade=self.grade_sr,
+                employee_code=f"EMP_VQA_M{idx}",
+                is_bathing_therapist=True,
+                is_helping_therapist=False,
+                is_active=True,
+            )
+            pt, _ = PatientTherapist.objects.get_or_create(
+                therapist_code=t.therapist_code,
+                defaults={
+                    "therapist_name": t.therapist_name,
+                    "therapist_grade": "Senior Therapist",
+                    "is_bathing_therapist": True,
+                },
+            )
+            self.therapists.append(t)
+            self.patient_therapists.append(pt)
+
+        # Vamanam therapy matching production THEB126 (Hard category, 1 Senior therapist)
+        self.vamanam_therapy, _ = TherapyMaster.objects.update_or_create(
+            therapy_code="THEB126",
+            defaults={
+                "therapy_name": "Vamanam ( 1 T)",
+                "therapy_category": "Hard",
+                "therapy_duration": "60 mins",
+                "bathing_required": "No",
+                "treatment_room_required": "Yes",
+                "cost_of_therapy": 2500,
+                "patient_type": "IP",
+                "is_vamanam": True,
+                "no_of_senior_therapist": 1,
+                "total_no_of_therapist": 1,
+                "is_active": True,
+            },
+        )
+
+        # 6 Distinct IP patients staying in DS-1 (mapped to non-Vamanam room TR-1)
+        self.patients = [
+            PatientSnapshot.objects.create(
+                pat_reg_no=f"75900{idx}",
+                pat_name=f"Vamanam QA Patient {idx}",
+                pat_sex="Male",
+                pat_age="36",
+                pat_room_no="DS-1",
+            )
+            for idx in range(1, 7)
+        ]
+
+    def _create_draft_vamanam(
+        self,
+        patient_idx,
+        *,
+        vamanam_timing="05:00 AM",
+        from_date=None,
+        to_date=None,
+        slot=None,
+        room=None,
+    ):
+        from datetime import timedelta
+
+        d_from = from_date or self.target_date
+        d_to = to_date or d_from
+        days = (d_to - d_from).days + 1
+        use_slot = slot if slot is not None else self.slot_0630
+
+        alloc = TherapyAllocation.objects.create(
+            patient=self.patients[patient_idx],
+            therapy_code=self.vamanam_therapy.therapy_code,
+            therapy_name=self.vamanam_therapy.therapy_name,
+            from_date=d_from,
+            to_date=d_to,
+            days=days,
+            timeslot=use_slot,
+            room=room,
+            vamanam_timing=vamanam_timing,
+            status="draft",
+        )
+        bookings = []
+        for offset in range(days):
+            d = d_from + timedelta(days=offset)
+            bk = Booking.objects.create(
+                allocation=alloc,
+                date=d,
+                timeslot=use_slot,
+                room=room,
+                vamanam_timing=vamanam_timing,
+                status="draft",
+                snapshot_therapy_name=self.vamanam_therapy.therapy_name,
+            )
+            bookings.append(bk)
+        return alloc, bookings
+
+    def _create_scheduled_vamanam(
+        self,
+        patient_idx,
+        room,
+        *,
+        vamanam_timing="05:00 AM",
+        booking_date=None,
+        slot=None,
+    ):
+        from Patient.models import TherapistBooking
+        from Sheduling.models import BookingAssignment
+
+        d = booking_date or self.target_date
+        use_slot = slot if slot is not None else self.slot_0630
+        alloc = TherapyAllocation.objects.create(
+            patient=self.patients[patient_idx],
+            therapy_code=self.vamanam_therapy.therapy_code,
+            therapy_name=self.vamanam_therapy.therapy_name,
+            from_date=d,
+            to_date=d,
+            days=1,
+            timeslot=use_slot,
+            room=room,
+            vamanam_timing=vamanam_timing,
+            status="allocated",
+        )
+        bk = Booking.objects.create(
+            allocation=alloc,
+            date=d,
+            timeslot=use_slot,
+            room=room,
+            vamanam_timing=vamanam_timing,
+            status="scheduled",
+            snapshot_therapy_name=self.vamanam_therapy.therapy_name,
+        )
+        RoomBooking.objects.create(
+            room=room,
+            date=d,
+            time_slot=use_slot,
+            therapy_name=self.vamanam_therapy.therapy_name,
+            patient_id=self.patients[patient_idx].id,
+            visit=bk,
+            therapy=alloc,
+            status="BOOKED",
+        )
+        TherapistBooking.objects.create(
+            therapist=self.therapists[patient_idx],
+            date=d,
+            time_slot=use_slot,
+            therapy_name=self.vamanam_therapy.therapy_name,
+            patient_id=self.patients[patient_idx].id,
+            visit=alloc,
+            therapy=self.vamanam_therapy,
+            status="BOOKED",
+        )
+        BookingAssignment.objects.create(
+            booking=bk,
+            therapist=self.patient_therapists[patient_idx],
+            booking_date=d,
+            booking_timeslot=use_slot,
+            role="Senior Therapist",
+            assigned_for="booking",
+            status="assigned",
+        )
+        return alloc, bk
+
+    # ------------------------------------------------------------------
+    # Scenario 1: First Vamanam patient allocation
+    # ------------------------------------------------------------------
+    def test_vamanam_1_first_patient_allocation_primary_room_and_0500_timing(self):
+        """
+        Scenario 1: First Vamanam patient gets the first configured Primary Vamanam room
+        (TR-11 / TR-12), designated Vamanam slot (06:30 AM), and 05:00 AM timing.
+        """
+        from unittest.mock import patch
+        from final_allocation import expand_therapies_for_visit
+        from Sheduling.models import BookingAssignment
+        from Sheduling.views import therapy_entry
+
+        # Count is 0 before 1st Vamanam patient -> 1st timing is 05:00 AM
+        cnt_req = self.rf.get(f"/sheduling/therapy-entry/?action=vamanam_count_for_date&date={self.target_date.isoformat()}")
+        cnt_req.user = self.user
+        import json
+        cnt_data = json.loads(therapy_entry(cnt_req).content)
+        self.assertEqual(cnt_data["count"], 0)
+
+        tim_req = self.rf.get("/sheduling/therapy-entry/?action=vamanam_timings")
+        tim_req.user = self.user
+        tim_data = json.loads(therapy_entry(tim_req).content)
+        self.assertEqual(tim_data["timings"][0]["timing_name"], "05:00 AM")
+
+        alloc1, [bk1] = self._create_draft_vamanam(0, vamanam_timing="05:00 AM")
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks = expand_therapies_for_visit(alloc1.id, self.target_date.isoformat(), create_bookings=True)
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["status"], "BOOKED", f"1st Vamanam failed: {tasks[0]}")
+        bk1.refresh_from_db()
+        self.assertEqual(bk1.status, "scheduled")
+        self.assertEqual(bk1.timeslot_id, self.slot_0630.id)
+        self.assertEqual(bk1.vamanam_timing, "05:00 AM")
+        self.assertIsNotNone(bk1.room)
+        self.assertTrue(bk1.room.is_vamanam_room)
+        self.assertEqual(bk1.room.vamanam_room_type, "primary")
+        self.assertIn(bk1.room.room_no, {"TR-11", "TR-12"})
+        self.assertEqual(BookingAssignment.objects.filter(booking=bk1, status="assigned").count(), 1)
+        self.assertTrue(
+            RoomBooking.objects.filter(room=bk1.room, date=self.target_date, time_slot=self.slot_0630, visit=bk1, status="BOOKED").exists()
+        )
+
+    # ------------------------------------------------------------------
+    # Scenario 2: Second Vamanam patient allocation
+    # ------------------------------------------------------------------
+    def test_vamanam_2_second_patient_allocation_both_primary_rooms_and_0500_0530_timings(self):
+        """
+        Scenario 2: First Vamanam patient (05:00 AM) and second Vamanam patient (05:30 AM)
+        occupy both distinct Primary Vamanam rooms (TR-11 and TR-12) at the Vamanam slot.
+        """
+        import json
+        from unittest.mock import patch
+        from final_allocation import bulk_allocate_for_date
+        from Sheduling.views import therapy_entry
+
+        alloc1, [bk1] = self._create_draft_vamanam(0, vamanam_timing="05:00 AM")
+
+        # Count is 1 after 1st patient -> 2nd patient auto-assigns index 1 (05:30 AM)
+        cnt_req = self.rf.get(f"/sheduling/therapy-entry/?action=vamanam_count_for_date&date={self.target_date.isoformat()}")
+        cnt_req.user = self.user
+        self.assertEqual(json.loads(therapy_entry(cnt_req).content)["count"], 1)
+
+        alloc2, [bk2] = self._create_draft_vamanam(1, vamanam_timing="05:30 AM")
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            res = bulk_allocate_for_date(self.target_date.isoformat())
+
+        self.assertTrue(res.get("success"))
+        bk1.refresh_from_db()
+        bk2.refresh_from_db()
+
+        self.assertEqual(bk1.status, "scheduled")
+        self.assertEqual(bk2.status, "scheduled")
+        self.assertEqual(bk1.vamanam_timing, "05:00 AM")
+        self.assertEqual(bk2.vamanam_timing, "05:30 AM")
+        self.assertEqual(bk1.timeslot_id, self.slot_0630.id)
+        self.assertEqual(bk2.timeslot_id, self.slot_0630.id)
+        self.assertEqual({bk1.room.room_no, bk2.room.room_no}, {"TR-11", "TR-12"})
+        self.assertEqual(bk1.room.vamanam_room_type, "primary")
+        self.assertEqual(bk2.room.vamanam_room_type, "primary")
+
+    # ------------------------------------------------------------------
+    # Scenario 2b: Third Vamanam patient -> Secondary Vamanam room TR-9
+    # ------------------------------------------------------------------
+    def test_vamanam_2b_third_patient_allocation_to_secondary_room_tr9(self):
+        """
+        Scenario 2b: When both Primary Vamanam rooms (TR-11, TR-12) are taken by the first 2
+        patients, the 3rd Vamanam patient is allocated to Secondary Vamanam room TR-9.
+        """
+        from unittest.mock import patch
+        from final_allocation import expand_therapies_for_visit
+
+        self._create_scheduled_vamanam(0, self.tr11, vamanam_timing="05:00 AM")
+        self._create_scheduled_vamanam(1, self.tr12, vamanam_timing="05:30 AM")
+
+        alloc3, [bk3] = self._create_draft_vamanam(2, vamanam_timing="06:00 AM")
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks3 = expand_therapies_for_visit(alloc3.id, self.target_date.isoformat(), create_bookings=True)
+
+        self.assertEqual(len(tasks3), 1)
+        self.assertEqual(tasks3[0]["status"], "BOOKED", f"3rd Vamanam failed: {tasks3[0]}")
+        self.assertEqual(tasks3[0]["room_no"], "TR-9")
+        bk3.refresh_from_db()
+        self.assertEqual(bk3.status, "scheduled")
+        self.assertEqual(bk3.room.room_no, "TR-9")
+        self.assertEqual(bk3.room.vamanam_room_type, "secondary")
+        self.assertEqual(bk3.vamanam_timing, "06:00 AM")
+
+    # ------------------------------------------------------------------
+    # Scenario 3: More than two Vamanam patients available
+    # ------------------------------------------------------------------
+    def test_vamanam_3_more_than_two_patients_unallocated_when_capacity_exhausted(self):
+        """
+        Scenario 3:
+        - Part A: With ONLY 2 Primary rooms (TR-11, TR-12) configured (no secondary mapping),
+          first 2 patients allocate to TR-11 & TR-12 and the 3rd remains unallocated (failed).
+        - Part B: With Primary (TR-11, TR-12) + Secondary (TR-9) configured, first 3 patients
+          allocate to TR-11, TR-12, TR-9 and the 4th remains unallocated (never borrows regular rooms).
+        """
+        from unittest.mock import patch
+        from final_allocation import bulk_allocate_for_date
+
+        # Part A: disable secondary room TR-9 so only 2 primary rooms exist
+        self.tr9.is_vamanam_room = False
+        self.tr9.save(update_fields=["is_vamanam_room"])
+
+        p1_a, [p1_bk] = self._create_draft_vamanam(0, vamanam_timing="05:00 AM")
+        p2_a, [p2_bk] = self._create_draft_vamanam(1, vamanam_timing="05:30 AM")
+        p3_a, [p3_bk] = self._create_draft_vamanam(2, vamanam_timing="06:00 AM")
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            res_a = bulk_allocate_for_date(self.target_date.isoformat())
+        self.assertTrue(res_a.get("success"))
+
+        scheduled_a = []
+        failed_a = []
+        for bk in (p1_bk, p2_bk, p3_bk):
+            bk.refresh_from_db()
+            if bk.status == "scheduled":
+                scheduled_a.append(bk.room.room_no)
+            else:
+                failed_a.append(bk)
+
+        self.assertEqual(set(scheduled_a), {"TR-11", "TR-12"})
+        self.assertEqual(len(failed_a), 1)
+        self.assertEqual(failed_a[0].status, "failed")
+        self.assertIsNone(failed_a[0].room)
+        self.assertIn("no_room_available", failed_a[0].failure_reason)
+
+        # Part B: re-enable secondary room TR-9 on day2; allocate 4 patients -> 3 booked, 4th fails
+        self.tr9.is_vamanam_room = True
+        self.tr9.vamanam_room_type = "secondary"
+        self.tr9.save(update_fields=["is_vamanam_room", "vamanam_room_type"])
+
+        day2_bks = []
+        for idx, timing in enumerate(["05:00 AM", "05:30 AM", "06:00 AM", "06:00 AM"]):
+            _, [bk] = self._create_draft_vamanam(idx, vamanam_timing=timing, from_date=self.day2)
+            day2_bks.append(bk)
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            res_b = bulk_allocate_for_date(self.day2.isoformat())
+        self.assertTrue(res_b.get("success"))
+
+        scheduled_b = []
+        failed_b = []
+        for bk in day2_bks:
+            bk.refresh_from_db()
+            if bk.status == "scheduled":
+                self.assertTrue(bk.room.is_vamanam_room)
+                self.assertNotIn(bk.room.room_no, {"19", "TR-1", "TR-10"})
+                scheduled_b.append(bk.room.room_no)
+            else:
+                failed_b.append(bk)
+
+        self.assertEqual(set(scheduled_b), {"TR-11", "TR-12", "TR-9"})
+        self.assertEqual(len(failed_b), 1)
+        self.assertEqual(failed_b[0].status, "failed")
+        self.assertIsNone(failed_b[0].room)
+        self.assertIn("no_room_available", failed_b[0].failure_reason)
+
+    # ------------------------------------------------------------------
+    # Scenario 4: TR-12 unavailable (occupied or inactive)
+    # ------------------------------------------------------------------
+    def test_vamanam_4_tr12_unavailable_follows_fallback_never_assigns_non_vamanam_room(self):
+        """
+        Scenario 4: When TR-12 is unavailable (occupied or inactive), Vamanam follows
+        configured fallback (TR-11 -> TR-9) and fails cleanly when exhausted without
+        silently borrowing any non-Vamanam room ('19', 'TR-1', 'TR-10').
+        """
+        from unittest.mock import patch
+        from final_allocation import expand_therapies_for_visit
+
+        # Part A: TR-12 is already occupied at 06:30 AM
+        self._create_scheduled_vamanam(0, self.tr12, vamanam_timing="05:00 AM")
+
+        a1, [b1] = self._create_draft_vamanam(1, vamanam_timing="05:00 AM")
+        a2, [b2] = self._create_draft_vamanam(2, vamanam_timing="05:30 AM")
+        a3, [b3] = self._create_draft_vamanam(3, vamanam_timing="06:00 AM")
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            t1 = expand_therapies_for_visit(a1.id, self.target_date.isoformat(), create_bookings=True)
+            t2 = expand_therapies_for_visit(a2.id, self.target_date.isoformat(), create_bookings=True)
+            t3 = expand_therapies_for_visit(a3.id, self.target_date.isoformat(), create_bookings=True)
+
+        self.assertEqual(t1[0]["status"], "BOOKED")
+        self.assertEqual(t1[0]["room_no"], "TR-11")
+        self.assertEqual(t2[0]["status"], "BOOKED")
+        self.assertEqual(t2[0]["room_no"], "TR-9")
+        self.assertEqual(t3[0]["status"], "FAILED")
+        self.assertIn("no_room_available", t3[0]["reason"])
+        b3.refresh_from_db()
+        self.assertIsNone(b3.room)
+
+        # Part B: TR-12 is inactive (is_active=False) on day2
+        self.tr12.is_active = False
+        self.tr12.save(update_fields=["is_active"])
+        self.assertEqual(get_vamanam_treatment_rooms(), ["TR-11", "TR-9"])
+
+        d2_a1, _ = self._create_draft_vamanam(0, vamanam_timing="05:00 AM", from_date=self.day2)
+        d2_a2, _ = self._create_draft_vamanam(1, vamanam_timing="05:30 AM", from_date=self.day2)
+        d2_a3, [d2_b3] = self._create_draft_vamanam(2, vamanam_timing="06:00 AM", from_date=self.day2)
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            r1 = expand_therapies_for_visit(d2_a1.id, self.day2.isoformat(), create_bookings=True)
+            r2 = expand_therapies_for_visit(d2_a2.id, self.day2.isoformat(), create_bookings=True)
+            r3 = expand_therapies_for_visit(d2_a3.id, self.day2.isoformat(), create_bookings=True)
+
+        self.assertEqual(r1[0]["room_no"], "TR-11")
+        self.assertEqual(r2[0]["room_no"], "TR-9")
+        self.assertEqual(r3[0]["status"], "FAILED")
+        d2_b3.refresh_from_db()
+        self.assertIsNone(d2_b3.room)
+
+    # ------------------------------------------------------------------
+    # Scenario 5: TR-11 unavailable (occupied or inactive)
+    # ------------------------------------------------------------------
+    def test_vamanam_5_tr11_unavailable_follows_fallback_for_0530_allocation(self):
+        """
+        Scenario 5: When TR-11 is unavailable (occupied or inactive), the 05:30 AM Vamanam
+        allocation follows the configured fallback (TR-12 -> TR-9) and never silently
+        assigns a non-Vamanam room.
+        """
+        from unittest.mock import patch
+        from final_allocation import expand_therapies_for_visit
+
+        # Part A: TR-11 already occupied at 06:30 AM
+        self._create_scheduled_vamanam(0, self.tr11, vamanam_timing="05:00 AM")
+
+        a2, [b2] = self._create_draft_vamanam(1, vamanam_timing="05:30 AM")
+        a3, [b3] = self._create_draft_vamanam(2, vamanam_timing="05:30 AM")
+        a4, [b4] = self._create_draft_vamanam(3, vamanam_timing="05:30 AM")
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            t2 = expand_therapies_for_visit(a2.id, self.target_date.isoformat(), create_bookings=True)
+            t3 = expand_therapies_for_visit(a3.id, self.target_date.isoformat(), create_bookings=True)
+            t4 = expand_therapies_for_visit(a4.id, self.target_date.isoformat(), create_bookings=True)
+
+        self.assertEqual(t2[0]["status"], "BOOKED")
+        self.assertEqual(t2[0]["room_no"], "TR-12")
+        self.assertEqual(t3[0]["status"], "BOOKED")
+        self.assertEqual(t3[0]["room_no"], "TR-9")
+        self.assertEqual(t4[0]["status"], "FAILED")
+        self.assertIn("no_room_available", t4[0]["reason"])
+        b4.refresh_from_db()
+        self.assertIsNone(b4.room)
+
+        # Part B: TR-11 inactive (is_active=False) on day2
+        self.tr11.is_active = False
+        self.tr11.save(update_fields=["is_active"])
+        self.assertEqual(get_vamanam_treatment_rooms(), ["TR-12", "TR-9"])
+
+        d2_a1, _ = self._create_draft_vamanam(0, vamanam_timing="05:30 AM", from_date=self.day2)
+        d2_a2, _ = self._create_draft_vamanam(1, vamanam_timing="05:30 AM", from_date=self.day2)
+        d2_a3, [d2_b3] = self._create_draft_vamanam(2, vamanam_timing="05:30 AM", from_date=self.day2)
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            r1 = expand_therapies_for_visit(d2_a1.id, self.day2.isoformat(), create_bookings=True)
+            r2 = expand_therapies_for_visit(d2_a2.id, self.day2.isoformat(), create_bookings=True)
+            r3 = expand_therapies_for_visit(d2_a3.id, self.day2.isoformat(), create_bookings=True)
+
+        self.assertEqual(r1[0]["room_no"], "TR-12")
+        self.assertEqual(r2[0]["room_no"], "TR-9")
+        self.assertEqual(r3[0]["status"], "FAILED")
+        d2_b3.refresh_from_db()
+        self.assertIsNone(d2_b3.room)
+
+    # ------------------------------------------------------------------
+    # Scenario 6: Conflict prevention & rescheduling Vamanam after cancellation
+    # ------------------------------------------------------------------
+    def test_vamanam_6_conflict_prevention_and_reschedule_after_cancellation(self):
+        """
+        Scenario 6:
+        - Part A (Conflict prevention): No overlapping Vamanam bookings in the same room/slot.
+        - Part B (QA reported failure): Occupy TR-11, TR-12, TR-9 with 3 scheduled Vamanam
+          bookings; 4th & 5th Vamanam patients failed (no_room_available). Cancel Patient 1
+          (TR-11) via therapy_entry (?action=cancel_therapy) -> reschedule_options_api must show
+          the freed Vamanam slot/room (TR-11) and reschedule_therapy_api must successfully
+          reschedule Patient 4 (explicit target_slot_id) and Patient 5 after cancelling Patient 2
+          (auto-reschedule without target_slot_id) with valid Vamanam room + therapist assigned.
+        """
+        import json
+        from unittest.mock import patch
+        from Patient.models import TherapistBooking
+        from Sheduling.models import BookingAssignment
+        from Sheduling.views import therapy_entry, reschedule_options_api, reschedule_therapy_api
+
+        # Occupy all 3 Vamanam rooms at 06:30 AM
+        alloc1, bk1 = self._create_scheduled_vamanam(0, self.tr11, vamanam_timing="05:00 AM")
+        alloc2, bk2 = self._create_scheduled_vamanam(1, self.tr12, vamanam_timing="05:30 AM")
+        alloc3, bk3 = self._create_scheduled_vamanam(2, self.tr9, vamanam_timing="06:00 AM")
+
+        # Confirm zero overlapping active RoomBookings on TR-11 / TR-12 / TR-9
+        for rm in (self.tr11, self.tr12, self.tr9):
+            self.assertEqual(
+                RoomBooking.objects.filter(room=rm, date=self.target_date, time_slot=self.slot_0630, status="BOOKED").count(),
+                1,
+            )
+
+        # Patient 4 & Patient 5 have failed Vamanam bookings at 06:30 AM
+        def _create_failed_vamanam(patient_idx, timing):
+            a = TherapyAllocation.objects.create(
+                patient=self.patients[patient_idx],
+                therapy_code=self.vamanam_therapy.therapy_code,
+                therapy_name=self.vamanam_therapy.therapy_name,
+                from_date=self.target_date,
+                to_date=self.target_date,
+                days=1,
+                timeslot=self.slot_0630,
+                room=None,
+                vamanam_timing=timing,
+                status="failed",
+            )
+            b = Booking.objects.create(
+                allocation=a,
+                date=self.target_date,
+                timeslot=self.slot_0630,
+                room=None,
+                vamanam_timing=timing,
+                status="failed",
+                failure_reason="no_room_available: All Vamanam treatment rooms (TR-11, TR-12, TR-9) are not available",
+                snapshot_therapy_name=self.vamanam_therapy.therapy_name,
+            )
+            return a, b
+
+        alloc4, bk4 = _create_failed_vamanam(3, "05:00 AM")
+        alloc5, bk5 = _create_failed_vamanam(4, "05:30 AM")
+
+        # Cancel Patient 1's Vamanam booking (TR-11) via therapy_entry
+        cancel1_req = self.rf.post(
+            "/sheduling/therapy-entry/?action=cancel_therapy",
+            data=json.dumps({
+                "allocation_id": alloc1.id,
+                "cancel_from": self.target_date.isoformat(),
+                "cancel_to": self.target_date.isoformat(),
+                "reason": "QA Vamanam cancel TR-11",
+            }),
+            content_type="application/json",
+        )
+        cancel1_req.user = self.user
+        cancel1_resp = therapy_entry(cancel1_req)
+        self.assertEqual(cancel1_resp.status_code, 200)
+
+        # reschedule_options_api for Patient 4 must show 06:30 AM with TR-11 available
+        opt_req = self.rf.post(
+            "/sheduling/scheduling/api/reschedule-options/",
+            data=json.dumps({"allocation_id": alloc4.id, "date": self.target_date.isoformat()}),
+            content_type="application/json",
+        )
+        opt_req.user = self.user
+        with patch("final_allocation.is_patient_active", return_value=True), \
+             patch("reshedule.is_patient_active", return_value=True):
+            opt_resp = reschedule_options_api(opt_req)
+        self.assertEqual(opt_resp.status_code, 200)
+        opt_data = json.loads(opt_resp.content)
+        self.assertTrue(opt_data.get("success"))
+        slot_map = {s["slot_id"]: s for s in opt_data.get("available_slots", [])}
+        self.assertIn(
+            self.slot_0630.id,
+            slot_map,
+            f"Freed 06:30 AM Vamanam slot missing after cancellation: {opt_data}",
+        )
+        self.assertEqual(slot_map[self.slot_0630.id]["room_no"], "TR-11")
+
+        # Reschedule Patient 4 into freed 06:30 AM slot (with explicit target_slot_id)
+        resched4_req = self.rf.post(
+            "/sheduling/scheduling/api/reschedule-therapy/",
+            data=json.dumps({
+                "allocation_id": alloc4.id,
+                "date": self.target_date.isoformat(),
+                "target_slot_id": self.slot_0630.id,
+            }),
+            content_type="application/json",
+        )
+        resched4_req.user = self.user
+        with patch("final_allocation.is_patient_active", return_value=True), \
+             patch("reshedule.is_patient_active", return_value=True):
+            resched4_resp = reschedule_therapy_api(resched4_req)
+        self.assertEqual(resched4_resp.status_code, 200)
+        resched4_data = json.loads(resched4_resp.content)
+        self.assertTrue(resched4_data.get("success"), f"Vamanam reschedule failed after cancel: {resched4_data}")
+
+        bk4.refresh_from_db()
+        self.assertEqual(bk4.status, "scheduled")
+        self.assertEqual(bk4.timeslot_id, self.slot_0630.id)
+        self.assertIsNotNone(bk4.room)
+        self.assertEqual(bk4.room.room_no, "TR-11")
+        self.assertEqual(BookingAssignment.objects.filter(booking=bk4, status="assigned").count(), 1)
+        self.assertEqual(
+            TherapistBooking.objects.filter(visit=alloc4, date=self.target_date, time_slot=self.slot_0630, status="BOOKED").count(),
+            1,
+        )
+        # No overlapping RoomBooking on TR-11
+        self.assertEqual(
+            RoomBooking.objects.filter(room=self.tr11, date=self.target_date, time_slot=self.slot_0630, status="BOOKED").count(),
+            1,
+        )
+
+        # Cancel Patient 2 (TR-12) and auto-reschedule Patient 5 (without target_slot_id)
+        cancel2_req = self.rf.post(
+            "/sheduling/therapy-entry/?action=cancel_therapy",
+            data=json.dumps({
+                "allocation_id": alloc2.id,
+                "cancel_from": self.target_date.isoformat(),
+                "cancel_to": self.target_date.isoformat(),
+                "reason": "QA Vamanam cancel TR-12",
+            }),
+            content_type="application/json",
+        )
+        cancel2_req.user = self.user
+        self.assertEqual(therapy_entry(cancel2_req).status_code, 200)
+
+        resched5_req = self.rf.post(
+            "/sheduling/scheduling/api/reschedule-therapy/",
+            data=json.dumps({
+                "allocation_id": alloc5.id,
+                "date": self.target_date.isoformat(),
+            }),
+            content_type="application/json",
+        )
+        resched5_req.user = self.user
+        with patch("final_allocation.is_patient_active", return_value=True), \
+             patch("reshedule.is_patient_active", return_value=True):
+            resched5_resp = reschedule_therapy_api(resched5_req)
+        self.assertEqual(resched5_resp.status_code, 200)
+        resched5_data = json.loads(resched5_resp.content)
+        self.assertTrue(resched5_data.get("success"), f"Vamanam auto-reschedule failed after cancel: {resched5_data}")
+
+        bk5.refresh_from_db()
+        self.assertEqual(bk5.status, "scheduled")
+        self.assertEqual(bk5.timeslot_id, self.slot_0630.id)
+        self.assertIsNotNone(bk5.room)
+        self.assertEqual(bk5.room.room_no, "TR-12")
+        self.assertEqual(BookingAssignment.objects.filter(booking=bk5, status="assigned").count(), 1)
+        # Zero overlapping active RoomBookings across all Vamanam rooms
+        for rm in (self.tr11, self.tr12, self.tr9):
+            self.assertEqual(
+                RoomBooking.objects.filter(room=rm, date=self.target_date, time_slot=self.slot_0630, status="BOOKED").count(),
+                1,
+            )
+
+    # ------------------------------------------------------------------
+    # Scenario 7: Allocation on subsequent days
+    # ------------------------------------------------------------------
+    def test_vamanam_7_subsequent_days_maintain_configured_room_and_slot(self):
+        """
+        Scenario 7: Multi-day Vamanam allocations across 3 consecutive days maintain the
+        configured Vamanam slot (06:30 AM), Primary Vamanam rooms (TR-11, TR-12), and
+        configured timings (05:00 AM, 05:30 AM) on every subsequent day.
+        """
+        from unittest.mock import patch
+        from final_allocation import bulk_allocate_for_date
+        from Sheduling.models import BookingAssignment
+
+        alloc1, p1_bks = self._create_draft_vamanam(
+            0, vamanam_timing="05:00 AM", from_date=self.target_date, to_date=self.day3
+        )
+        alloc2, p2_bks = self._create_draft_vamanam(
+            1, vamanam_timing="05:30 AM", from_date=self.target_date, to_date=self.day3
+        )
+
+        days = [self.target_date, self.day2, self.day3]
+        with patch("final_allocation.is_patient_active", return_value=True):
+            for d in days:
+                res = bulk_allocate_for_date(d.isoformat())
+                self.assertTrue(res.get("success"), f"Bulk allocation failed on {d}: {res}")
+
+        for day_idx, d in enumerate(days):
+            b1 = p1_bks[day_idx]
+            b2 = p2_bks[day_idx]
+            b1.refresh_from_db()
+            b2.refresh_from_db()
+
+            self.assertEqual(b1.status, "scheduled", f"Day {day_idx + 1} P1 failed: {b1.failure_reason}")
+            self.assertEqual(b2.status, "scheduled", f"Day {day_idx + 1} P2 failed: {b2.failure_reason}")
+            self.assertEqual(b1.timeslot_id, self.slot_0630.id)
+            self.assertEqual(b2.timeslot_id, self.slot_0630.id)
+            self.assertEqual(b1.vamanam_timing, "05:00 AM")
+            self.assertEqual(b2.vamanam_timing, "05:30 AM")
+            self.assertEqual({b1.room.room_no, b2.room.room_no}, {"TR-11", "TR-12"})
+            self.assertEqual(BookingAssignment.objects.filter(booking=b1, status="assigned").count(), 1)
+            self.assertEqual(BookingAssignment.objects.filter(booking=b2, status="assigned").count(), 1)
+
+    # ------------------------------------------------------------------
+    # Scenario 8: 2 Vamanam allocated for the SAME patient -> 2nd must fail
+    # ------------------------------------------------------------------
+    def test_vamanam_8_two_vamanam_allocated_for_same_patient_second_fails(self):
+        """
+        Scenario 8: When two Vamanam therapies are created for the SAME patient on the same
+        date, the 1st Vamanam allocates cleanly and the 2nd Vamanam MUST fail (no duplicate
+        Vamanam booking for the same patient).
+        """
+        from unittest.mock import patch
+        from final_allocation import bulk_allocate_for_date
+        from Patient.models import TherapistBooking
+
+        alloc_first, [bk_first] = self._create_draft_vamanam(0, vamanam_timing="05:00 AM")
+        alloc_second, [bk_second] = self._create_draft_vamanam(0, vamanam_timing="05:30 AM")
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            res = bulk_allocate_for_date(self.target_date.isoformat())
+        self.assertTrue(res.get("success"))
+
+        bk_first.refresh_from_db()
+        bk_second.refresh_from_db()
+
+        statuses = [bk_first.status, bk_second.status]
+        self.assertEqual(
+            statuses.count("scheduled"),
+            1,
+            f"Expected exactly 1 scheduled Vamanam for same patient, got statuses={statuses}",
+        )
+        self.assertEqual(
+            statuses.count("failed"),
+            1,
+            f"Expected 2nd Vamanam for same patient to fail, got statuses={statuses}",
+        )
+
+        failed_bk = bk_second if bk_second.status == "failed" else bk_first
+        self.assertIsNone(failed_bk.room)
+        self.assertTrue(
+            any(
+                key in (failed_bk.failure_reason or "").lower()
+                for key in ("patient_already_has_booking", "hard_treatment_same_session_conflict")
+            ),
+            f"Unexpected failure reason for duplicate Vamanam: {failed_bk.failure_reason}",
+        )
+        # Only 1 active RoomBooking and 1 TherapistBooking for this patient at 06:30 AM
+        self.assertEqual(
+            RoomBooking.objects.filter(
+                patient_id=self.patients[0].id, date=self.target_date, time_slot=self.slot_0630, status="BOOKED"
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            TherapistBooking.objects.filter(
+                patient_id=self.patients[0].id, date=self.target_date, time_slot=self.slot_0630, status="BOOKED"
+            ).count(),
+            1,
+        )
+
+
+
 
 

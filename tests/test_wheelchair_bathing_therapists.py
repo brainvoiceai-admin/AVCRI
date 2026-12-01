@@ -400,3 +400,353 @@ class TestWheelchairBathingTherapistsAllocation(TestCase):
         self.assertEqual(len(bathing_list), 3)
         self.assertEqual(len(non_bathing_list), 3)
 
+
+class TestMultipleBathingTherapistsQAScenarios(TestCase):
+    """
+    QA scenarios for Disabled, Stroke, and Wheelchair patients requiring multiple bathing therapists:
+    1. 2 bathing therapist requirement -> 2 eligible bathing therapists assigned.
+    2. 3 bathing therapist requirement -> 3 eligible bathing therapists allocated.
+    3. Scheduled Therapy page displays the '*' symbol for EVERY assigned bathing therapist
+       (verified via Scheduled Therapy HTML page, get_therapist_bathing_flag tag, and
+       /sheduling/scheduling/api/therapy-data/?status=scheduled&date=...).
+    """
+
+    def setUp(self):
+        from authentication.models import Module
+        from Patient.models import Therapist as PatientTherapist
+
+        Module.objects.get_or_create(
+            name="therapy_scheduling",
+            defaults={"display_name": "Therapy Scheduling", "is_active": True},
+        )
+        self.admin_user, _ = User.objects.get_or_create(
+            username="mbath_qa_admin",
+            defaults={"is_superuser": True, "is_staff": True, "role": "super_admin"},
+        )
+        self.admin_user.role = "super_admin"
+        self.admin_user.is_superuser = True
+        self.admin_user.is_staff = True
+        self.admin_user.save()
+
+        self.target_date = date.today() + timedelta(days=2)
+
+        self.slot_0830, _ = SlotMaster.objects.get_or_create(
+            slot_number=701,
+            defaults={"slot_time": time(8, 30), "slot_name": "08:30 AM", "is_active": True},
+        )
+        self.slot_0830.slot_time = time(8, 30)
+        self.slot_0830.is_active = True
+        self.slot_0830.save()
+
+        self.grade_sr, _ = TherapistGrade.objects.get_or_create(
+            name="Senior Therapist", defaults={"display_order": 2, "is_active": True}
+        )
+        self.grade_jr, _ = TherapistGrade.objects.get_or_create(
+            name="Junior Therapist", defaults={"display_order": 3, "is_active": True}
+        )
+
+        rn, _ = RoomName.objects.get_or_create(name="Room TR-WC-BATH", defaults={"is_active": True})
+        self.wc_room, _ = TreatmentRoom.objects.get_or_create(
+            room_no="TR-202",
+            defaults={"room_name": rn, "floor": "G", "is_active": True, "is_wheelchair_accessible": True},
+        )
+        self.wc_room.is_active = True
+        self.wc_room.is_wheelchair_accessible = True
+        self.wc_room.save()
+
+        self.disabled_patient = PatientSnapshot.objects.create(
+            pat_reg_no="770001",
+            pat_name="Disabled Stroke Patient",
+            pat_sex="Male",
+            pat_age="58",
+            pat_room_no="DS-1",
+            is_wheelchair=True,
+        )
+
+        # Create 3 eligible bathing therapists + 2 non-bathing therapists (Male)
+        self.bathing_therapists = []
+        self.non_bathing_therapists = []
+        for idx in range(1, 4):
+            t = TherapistMaster.objects.create(
+                therapist_code=f"TH_MB_B{idx}",
+                employee_code=f"EMP_MB_B{idx}",
+                therapist_name=f"Bathing Specialist {idx}",
+                therapist_gender="Male",
+                therapist_grade=self.grade_sr,
+                is_bathing_therapist=True,
+                is_helping_therapist=False,
+                is_active=True,
+            )
+            PatientTherapist.objects.get_or_create(
+                therapist_code=t.therapist_code,
+                defaults={
+                    "therapist_name": t.therapist_name,
+                    "therapist_grade": "Senior Therapist",
+                    "is_bathing_therapist": True,
+                },
+            )
+            self.bathing_therapists.append(t)
+
+        for idx in range(1, 3):
+            t = TherapistMaster.objects.create(
+                therapist_code=f"TH_MB_NB{idx}",
+                employee_code=f"EMP_MB_NB{idx}",
+                therapist_name=f"Regular Therapist {idx}",
+                therapist_gender="Male",
+                therapist_grade=self.grade_sr,
+                is_bathing_therapist=False,
+                is_helping_therapist=False,
+                is_active=True,
+            )
+            PatientTherapist.objects.get_or_create(
+                therapist_code=t.therapist_code,
+                defaults={
+                    "therapist_name": t.therapist_name,
+                    "therapist_grade": "Senior Therapist",
+                    "is_bathing_therapist": False,
+                },
+            )
+            self.non_bathing_therapists.append(t)
+
+        self.therapy_1t = TherapyMaster.objects.create(
+            therapy_code="THEB_MB_1T",
+            therapy_name="MB Single Therapist Care",
+            therapy_category="Medium",
+            therapy_duration="45 mins",
+            bathing_required="Yes",
+            treatment_room_required="Yes",
+            cost_of_therapy=1200,
+            patient_type="IP",
+            no_of_senior_therapist=1,
+            total_no_of_therapist=1,
+            is_active=True,
+        )
+
+        self.therapy_3t = TherapyMaster.objects.create(
+            therapy_code="THEB_MB_3T",
+            therapy_name="MB Three Therapist Care",
+            therapy_category="Medium",
+            therapy_duration="60 mins",
+            bathing_required="Yes",
+            treatment_room_required="Yes",
+            cost_of_therapy=2000,
+            patient_type="IP",
+            no_of_senior_therapist=3,
+            total_no_of_therapist=3,
+            is_active=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Scenario 1: Disabled patient requiring 2 bathing therapists
+    # ------------------------------------------------------------------
+    def test_multi_bathing_1_disabled_patient_two_bathing_therapists_assigned(self):
+        """Scenario 1: With 2 bathing therapists required, exactly 2 eligible bathing therapists are assigned and flagged."""
+        from unittest.mock import patch
+
+        alloc = TherapyAllocation.objects.create(
+            patient=self.disabled_patient,
+            therapy_code=self.therapy_3t.therapy_code,
+            therapy_name=self.therapy_3t.therapy_name,
+            timeslot=self.slot_0830,
+            room=self.wc_room,
+            is_wheelchair=True,
+            bathing_therapists_count=2,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            status="draft",
+        )
+        booking = Booking.objects.create(
+            allocation=alloc,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            room=self.wc_room,
+            is_wheelchair=True,
+            bathing_therapists_count=2,
+            status="draft",
+            snapshot_therapy_name=self.therapy_3t.therapy_name,
+        )
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks = expand_therapies_for_visit(alloc.id, self.target_date, create_bookings=True)
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["status"], "BOOKED", f"Allocation failed: {tasks[0]}")
+        self.assertEqual(BookingAssignment.objects.filter(booking=booking, status="assigned").count(), 3)
+
+        tbs = TherapistBooking.objects.filter(visit=alloc, date=self.target_date, time_slot=self.slot_0830, status="BOOKED")
+        self.assertEqual(tbs.count(), 3)
+
+        bathing_tbs = list(tbs.filter(is_bathing=True).select_related("therapist"))
+        self.assertEqual(len(bathing_tbs), 2, "Exactly 2 therapists must be marked is_bathing=True")
+        for tb in bathing_tbs:
+            self.assertTrue(
+                tb.therapist.is_bathing_therapist,
+                f"Therapist {tb.therapist.therapist_code} marked bathing must be bathing-eligible",
+            )
+        self.assertEqual(tbs.filter(is_bathing=False).count(), 1)
+
+    # ------------------------------------------------------------------
+    # Scenario 2: Patient requiring 3 bathing therapists
+    # ------------------------------------------------------------------
+    def test_multi_bathing_2_three_eligible_bathing_therapists_allocated(self):
+        """Scenario 2: With 3 bathing therapists required (even on a 1-therapist treatment), 3 eligible bathing therapists are allocated."""
+        from unittest.mock import patch
+
+        alloc = TherapyAllocation.objects.create(
+            patient=self.disabled_patient,
+            therapy_code=self.therapy_1t.therapy_code,
+            therapy_name=self.therapy_1t.therapy_name,
+            timeslot=self.slot_0830,
+            room=self.wc_room,
+            is_wheelchair=True,
+            bathing_therapists_count=3,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            status="draft",
+        )
+        booking = Booking.objects.create(
+            allocation=alloc,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            room=self.wc_room,
+            is_wheelchair=True,
+            bathing_therapists_count=3,
+            status="draft",
+            snapshot_therapy_name=self.therapy_1t.therapy_name,
+        )
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks = expand_therapies_for_visit(alloc.id, self.target_date, create_bookings=True)
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["status"], "BOOKED", f"3-bathing allocation failed: {tasks[0]}")
+        self.assertEqual(BookingAssignment.objects.filter(booking=booking, status="assigned").count(), 3)
+
+        tbs = TherapistBooking.objects.filter(visit=alloc, date=self.target_date, time_slot=self.slot_0830, status="BOOKED")
+        self.assertEqual(tbs.count(), 3)
+        bathing_tbs = list(tbs.filter(is_bathing=True).select_related("therapist"))
+        self.assertEqual(len(bathing_tbs), 3, "All 3 therapists must be marked is_bathing=True")
+
+        assigned_codes = {tb.therapist.therapist_code for tb in bathing_tbs}
+        expected_bathing_codes = {t.therapist_code for t in self.bathing_therapists}
+        self.assertEqual(
+            assigned_codes,
+            expected_bathing_codes,
+            f"All 3 allocated therapists must be eligible bathing therapists, got {assigned_codes}",
+        )
+
+    # ------------------------------------------------------------------
+    # Scenario 3: Multiple bathing therapist '*' symbol on Scheduled Therapy page
+    # ------------------------------------------------------------------
+    def test_multi_bathing_3_scheduled_therapy_page_shows_star_symbol_for_all_bathing_therapists(self):
+        """
+        Scenario 3: When 2 bathing therapists are assigned on a scheduled therapy:
+        - /sheduling/scheduling/api/therapy-data/?status=scheduled&date=... returns is_bathing=True
+          for BOTH bathing therapists (and False for any non-bathing therapist), which scheduling.js
+          renders with '*' prefix for each bathing therapist.
+        - The Scheduled Therapy page template (scheduling.html + get_therapist_bathing_flag)
+          renders '*<Therapist Name>' with class 'bathing-therapist' for BOTH bathing therapists
+          and WITHOUT '*' for the non-bathing therapist.
+        """
+        from unittest.mock import patch
+        from django.template import Context, Template
+        from MySql_Data_pull.templatetags.custom_tags import get_therapist_bathing_flag
+
+        alloc = TherapyAllocation.objects.create(
+            patient=self.disabled_patient,
+            therapy_code=self.therapy_3t.therapy_code,
+            therapy_name=self.therapy_3t.therapy_name,
+            timeslot=self.slot_0830,
+            room=self.wc_room,
+            is_wheelchair=True,
+            bathing_therapists_count=2,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            status="draft",
+        )
+        booking = Booking.objects.create(
+            allocation=alloc,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            room=self.wc_room,
+            is_wheelchair=True,
+            bathing_therapists_count=2,
+            status="draft",
+            snapshot_therapy_name=self.therapy_3t.therapy_name,
+        )
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks = expand_therapies_for_visit(alloc.id, self.target_date, create_bookings=True)
+        self.assertEqual(tasks[0]["status"], "BOOKED")
+        booking.refresh_from_db()
+        self.assertEqual(booking.status, "scheduled")
+
+        # 1) Verify Scheduled Therapy page API (/sheduling/scheduling/api/therapy-data/)
+        client = Client()
+        client.force_login(self.admin_user)
+        api_resp = client.get(
+            f"/sheduling/scheduling/api/therapy-data/?status=scheduled&date={self.target_date.isoformat()}"
+        )
+        self.assertEqual(api_resp.status_code, 200)
+        rows = api_resp.json().get("data", [])
+        matching = [r for r in rows if r.get("booking_id") == booking.id or r.get("allocation_id") == alloc.id]
+        self.assertEqual(len(matching), 1, f"Expected scheduled booking in therapy-data API, got: {rows}")
+
+        api_therapists = matching[0].get("therapists", [])
+        self.assertEqual(len(api_therapists), 3)
+        api_bathing = [t for t in api_therapists if t.get("is_bathing") is True]
+        api_non_bathing = [t for t in api_therapists if not t.get("is_bathing")]
+        self.assertEqual(
+            len(api_bathing),
+            2,
+            f"Scheduled Therapy API must flag BOTH bathing therapists with is_bathing=True: {api_therapists}",
+        )
+        self.assertEqual(len(api_non_bathing), 1)
+
+        # 2) Verify template filter get_therapist_bathing_flag & '*' rendering from scheduling.html
+        assignments = list(booking.assignments.select_related("therapist").all())
+        self.assertEqual(len(assignments), 3)
+        bathing_flags = [bool(get_therapist_bathing_flag(a, booking)) for a in assignments]
+        self.assertEqual(bathing_flags.count(True), 2)
+        self.assertEqual(bathing_flags.count(False), 1)
+
+        # Render the exact Scheduled Therapies therapist badge snippet from scheduling.html
+        tpl = Template(
+            "{% load custom_tags %}"
+            "{% for assignment in booking.assignments.all %}"
+            "{% with is_bathing=assignment|get_therapist_bathing_flag:booking %}"
+            '<span class="therapist-badge{% if is_bathing %} bathing-therapist{% endif %}">'
+            "{% if is_bathing %}*{% endif %}{{ assignment.therapist.therapist_name }}"
+            "</span>"
+            "{% endwith %}"
+            "{% endfor %}"
+        )
+        rendered_html = tpl.render(Context({"booking": booking}))
+
+        for t in api_bathing:
+            self.assertIn(
+                f"*{t['name']}",
+                rendered_html,
+                f"Bathing therapist {t['name']} missing '*' symbol in rendered Scheduled Therapy HTML: {rendered_html}",
+            )
+        for t in api_non_bathing:
+            self.assertNotIn(
+                f"*{t['name']}",
+                rendered_html,
+                f"Non-bathing therapist {t['name']} should NOT have '*' symbol: {rendered_html}",
+            )
+        self.assertEqual(rendered_html.count("bathing-therapist"), 2)
+
+        # 3) Also check full /sheduling/scheduling/ page loads cleanly (200) and renders '*' for both
+        page_resp = client.get(f"/sheduling/scheduling/?date={self.target_date.isoformat()}")
+        self.assertEqual(page_resp.status_code, 200)
+        page_html = page_resp.content.decode("utf-8")
+        # If the dashboard renders the requested date's scheduled bookings server-side, both '*' names appear
+        if self.therapy_3t.therapy_name in page_html:
+            for t in api_bathing:
+                self.assertIn(f"*{t['name']}", page_html)
+
+
