@@ -115,7 +115,7 @@ DATABASES = {
         'PORT': os.getenv('HOSPITAL_DB_PORT'),
         'OPTIONS': {
             'driver': 'ODBC Driver 18 for SQL Server',
-            'extra_params': 'TrustServerCertificate=yes;Encrypt=yes;Login Timeout=2;Connection Timeout=2;',
+            'extra_params': 'TrustServerCertificate=yes;Encrypt=Optional;Login Timeout=2;Connection Timeout=2;',
         },
     },
     'therapy_db': {  # Therapy-new SQL Server
@@ -127,7 +127,7 @@ DATABASES = {
         'PORT': os.getenv('THERAPY_DB_PORT'),
         'OPTIONS': {
             'driver': 'ODBC Driver 18 for SQL Server',
-            'extra_params': 'TrustServerCertificate=yes;Encrypt=yes;Login Timeout=2;Connection Timeout=2;',
+            'extra_params': 'TrustServerCertificate=yes;Encrypt=Optional;Login Timeout=2;Connection Timeout=2;',
         },
     },
     'iptherapy_db': {  # Therapy-new SQL Server
@@ -139,7 +139,7 @@ DATABASES = {
         'PORT': os.getenv('IPTHERAPY_DB_PORT'),
         'OPTIONS': {
             'driver': 'ODBC Driver 18 for SQL Server',
-            'extra_params': 'TrustServerCertificate=yes;Encrypt=yes;Login Timeout=2;Connection Timeout=2;',
+            'extra_params': 'TrustServerCertificate=yes;Encrypt=Optional;Login Timeout=2;Connection Timeout=2;',
             'convert_tz': False,
         },
     }
