@@ -1292,8 +1292,7 @@
 
         // Event listeners
         document.addEventListener('DOMContentLoaded', async () => {
-            await preloadTherapists();
-            await loadAllowedPatients();
+            await Promise.all([preloadTherapists(), loadAllowedPatients()]);
 
             // Status filter pills
             document.querySelectorAll('#status-filters button').forEach(btn => {

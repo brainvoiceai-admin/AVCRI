@@ -232,8 +232,15 @@ def continuity_matrix_api(request):
         # 3. Preference Caches (SCH_REQ_067, DOC_REQ_008, Language)
         rosters_by_reg = {}
         try:
-            active_rosters = list(PatientPreferredTherapistRoster.objects.filter(is_active=True))
+            active_rosters = list(
+                PatientPreferredTherapistRoster.objects.filter(is_active=True)
+                .select_related('allowance')
+            )
             for r in active_rosters:
+                if r.allowance and (not r.allowance.is_active or not r.allowance.allow_preferred):
+                    continue
+                if not (r.therapist_codes or r.primary_bathing_code or r.secondary_bathing_code):
+                    continue
                 rc = normalize_patient_reg_no(r.patient_reg_no)
                 if rc:
                     rosters_by_reg[rc] = r
@@ -245,7 +252,12 @@ def continuity_matrix_api(request):
 
         allowances_by_reg = {}
         try:
-            active_allowances = list(DoctorPatientPreferenceAllowance.objects.filter(is_active=True))
+            active_allowances = list(
+                DoctorPatientPreferenceAllowance.objects.filter(
+                    is_active=True,
+                    allow_preferred=True,
+                )
+            )
             for a in active_allowances:
                 rc = normalize_patient_reg_no(a.patient_reg_no)
                 if rc:
@@ -258,9 +270,12 @@ def continuity_matrix_api(request):
 
         pref_reqs_by_pat_id = defaultdict(list)
         try:
-            active_pref_reqs = list(TherapistPreferenceRequest.objects.filter(is_active=True))
+            active_pref_reqs = list(
+                TherapistPreferenceRequest.objects.filter(is_active=True)
+                .prefetch_related('preferred_therapists')
+            )
             for pr in active_pref_reqs:
-                pref_reqs_by_pat_id[str(pr.patient_id)].append(pr)
+                pref_reqs_by_pat_id[str(pr.patient_id).strip()].append(pr)
         except Exception:
             pass
 
@@ -342,25 +357,60 @@ def continuity_matrix_api(request):
             reg_clean = normalize_patient_reg_no(p_info.get('reg_no', ''))
             room_no = p_info.get('room_no', '')
             digits = ''.join(ch for ch in reg_clean if ch.isdigit())
+            pat_id_str = str(p_info.get('id', '')).strip()
 
-            # 1. Doctor Preference (DOC_REQ_008)
+            # Collect any matching active TherapistPreferenceRequest records
+            matched_pref_reqs = []
+            seen_req_ids = set()
+            for key in (pat_id_str, reg_clean, digits):
+                if key and key in pref_reqs_by_pat_id:
+                    for req in pref_reqs_by_pat_id[key]:
+                        if req.id not in seen_req_ids:
+                            seen_req_ids.add(req.id)
+                            matched_pref_reqs.append(req)
+
+            def _req_includes_therapist(req):
+                if t_code and t_code in (req.preferred_therapist_codes or []):
+                    return True
+                if t_id and any(pt.id == t_id for pt in req.preferred_therapists.all()):
+                    return True
+                return False
+
+            def _roster_includes_therapist(r):
+                if not r or not t_code:
+                    return False
+                return (
+                    t_code in (r.therapist_codes or []) or
+                    t_code in [r.primary_bathing_code, r.secondary_bathing_code]
+                )
+
+            roster = rosters_by_reg.get(reg_clean) or (rosters_by_reg.get(digits) if digits else None)
+            has_roster = _roster_includes_therapist(roster)
+
+            # 1. Language Match (if explicitly requested in notes for this preferred therapist)
+            for req in matched_pref_reqs:
+                notes = (req.request_notes or '').lower()
+                if any(w in notes for w in ['language', 'mother tongue', 'tamil', 'malayalam', 'hindi', 'kannada', 'telugu']):
+                    if _req_includes_therapist(req):
+                        return (
+                            True,
+                            'language_match',
+                            'Language Match',
+                            "3. Language Match: Assigned to satisfy patient language preference.",
+                            "Assigned to satisfy patient language preference."
+                        )
+
+            # 2. Doctor Preference (DOC_REQ_008) — ONLY when this therapist is actually in a configured roster/request
             doc_name = ''
             has_doc_pref = False
-            
-            if reg_clean in allowances_by_reg:
-                allowance = allowances_by_reg[reg_clean]
+            allowance = allowances_by_reg.get(reg_clean) or (allowances_by_reg.get(digits) if digits else None)
+            if allowance and has_roster:
                 doc_name = allowance.doctor_name or 'Treating Doctor'
-                if reg_clean in rosters_by_reg:
-                    r = rosters_by_reg[reg_clean]
-                    if t_code in (r.therapist_codes or []) or t_code in [r.primary_bathing_code, r.secondary_bathing_code]:
-                        has_doc_pref = True
-                else:
-                    has_doc_pref = True
+                has_doc_pref = True
 
-            pat_id_str = str(p_info.get('id', ''))
-            if not has_doc_pref and pat_id_str in pref_reqs_by_pat_id:
-                for req in pref_reqs_by_pat_id[pat_id_str]:
-                    if t_code in (req.preferred_therapist_codes or []) or (t_id and t_id in req.preferred_therapists.values_list('id', flat=True)):
+            if not has_doc_pref:
+                for req in matched_pref_reqs:
+                    if _req_includes_therapist(req):
                         if req.treating_doctor_code or req.treating_doctor_name or 'Doctor' in (req.requested_by_role or ''):
                             has_doc_pref = True
                             doc_name = req.treating_doctor_name or 'Treating Doctor'
@@ -375,30 +425,11 @@ def continuity_matrix_api(request):
                     f"Assigned per Doctor's explicit order (DOC_REQ_008) by {doc_name}."
                 )
 
-            # 2. Language Match
-            if pat_id_str in pref_reqs_by_pat_id:
-                for req in pref_reqs_by_pat_id[pat_id_str]:
-                    notes = (req.request_notes or '').lower()
-                    if any(w in notes for w in ['language', 'mother tongue', 'tamil', 'malayalam', 'hindi', 'kannada', 'telugu']):
-                        if t_code in (req.preferred_therapist_codes or []):
-                            return (
-                                True,
-                                'language_match',
-                                'Language Match',
-                                "3. Language Match: Assigned to satisfy patient language preference.",
-                                "Assigned to satisfy patient language preference."
-                            )
-
-            # 3. Patient / VIP Preference (SCH_REQ_067)
-            is_vip = (reg_clean in vip_profile_regs) or (digits in vip_regs)
-            is_cottage = is_cottage_room(room_no)
-            has_roster = False
-            if reg_clean in rosters_by_reg:
-                r = rosters_by_reg[reg_clean]
-                if t_code in (r.therapist_codes or []) or t_code in [r.primary_bathing_code, r.secondary_bathing_code]:
-                    has_roster = True
-
-            if is_vip or is_cottage or has_roster:
+            # 3. Patient / VIP Preference (SCH_REQ_067) — ONLY when an actual preferred roster/request includes this therapist
+            has_pref_req = any(_req_includes_therapist(req) for req in matched_pref_reqs)
+            if has_roster or has_pref_req:
+                is_vip = (reg_clean in vip_profile_regs) or (digits in vip_regs)
+                is_cottage = is_cottage_room(room_no)
                 vip_tag = "VIP" if is_vip else ("Cottage" if is_cottage else "Preferred Roster")
                 return (
                     True,

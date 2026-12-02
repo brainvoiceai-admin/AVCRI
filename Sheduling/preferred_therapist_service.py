@@ -143,6 +143,158 @@ def resolve_patient_vip_and_repeated(patient_reg_no, room_no=None):
     }
 
 
+def build_staying_room_lookup():
+    """
+    Load StayingRoom master rows once into two case-insensitive lookup dicts:
+    (by_number_lower, by_room_no_lower) to avoid N+1 StayingRoom queries.
+    """
+    from masters.models import StayingRoom
+    by_number = {}
+    by_room_no = {}
+    try:
+        for sr in StayingRoom.objects.all():
+            if sr.number:
+                by_number.setdefault(sr.number.strip().lower(), sr)
+            if sr.room_no:
+                by_room_no.setdefault(sr.room_no.strip().lower(), sr)
+    except Exception:
+        pass
+    return by_number, by_room_no
+
+
+def resolve_staying_room_display_cached(room_number, by_number):
+    """In-memory equivalent of get_staying_room_display_number using a preloaded lookup."""
+    if room_number in (None, ''):
+        return room_number
+    lookup = str(room_number).strip().lower()
+    if not lookup:
+        return room_number
+    sr = by_number.get(lookup)
+    if sr and sr.room_no:
+        return sr.room_no
+    return room_number
+
+
+def resolve_patients_vip_and_repeated_bulk(patient_reg_nos, room_by_reg=None, staying_room_lookup=None):
+    """
+    Bulk-resolve VIP, repeated visitor, and cottage status for many patients
+    in O(1) queries instead of calling resolve_patient_vip_and_repeated per patient.
+    Returns dict[str, dict] keyed by stripped patient_reg_no.
+    """
+    norm_regs = []
+    seen = set()
+    for raw in patient_reg_nos or []:
+        r = normalize_patient_reg_no(raw)
+        if r and r not in seen:
+            seen.add(r)
+            norm_regs.append(r)
+
+    if not norm_regs:
+        return {}
+
+    room_map = dict(room_by_reg or {})
+    if staying_room_lookup is None:
+        by_number, by_room_no = build_staying_room_lookup()
+    else:
+        by_number, by_room_no = staying_room_lookup
+
+    # Batch-fetch missing rooms from PatientSnapshot if needed
+    missing_room_regs = [r for r in norm_regs if not room_map.get(r)]
+    if missing_room_regs:
+        try:
+            for i in range(0, len(missing_room_regs), 450):
+                chunk = missing_room_regs[i:i + 450]
+                for reg_val, room_val in PatientSnapshot.objects.filter(
+                    pat_reg_no__in=chunk
+                ).values_list('pat_reg_no', 'pat_room_no'):
+                    key = str(reg_val or '').strip()
+                    if key and room_val and not room_map.get(key):
+                        room_map[key] = room_val
+        except Exception:
+            pass
+
+    # Batch-fetch Repeated_Visitors by integer register_number
+    int_by_reg = {}
+    int_set = set()
+    for r in norm_regs:
+        digits = ''.join(ch for ch in r if ch.isdigit())
+        if digits:
+            val = int(digits)
+            int_by_reg[r] = val
+            int_set.add(val)
+
+    rep_by_int = {}
+    if int_set:
+        int_list = list(int_set)
+        try:
+            for i in range(0, len(int_list), 450):
+                for rv in Repeated_Visitors.objects.filter(register_number__in=int_list[i:i + 450]):
+                    rep_by_int[rv.register_number] = rv
+        except Exception:
+            pass
+
+    # Batch-fetch PatientProfile is_vip=True
+    vip_profiles = set()
+    try:
+        from authentication.models import PatientProfile
+        for i in range(0, len(norm_regs), 450):
+            chunk = norm_regs[i:i + 450]
+            vip_profiles.update(
+                str(x).strip()
+                for x in PatientProfile.objects.filter(
+                    patient_reg_no__in=chunk,
+                    is_vip=True,
+                ).values_list('patient_reg_no', flat=True)
+                if x
+            )
+    except Exception:
+        pass
+
+    results = {}
+    for r in norm_regs:
+        is_vip = False
+        is_repeated = False
+        total_visits = 1
+
+        reg_int = int_by_reg.get(r)
+        rep_rec = rep_by_int.get(reg_int) if reg_int is not None else None
+        if rep_rec:
+            is_vip = bool(getattr(rep_rec, 'is_vip', False))
+            total_visits = getattr(rep_rec, 'total_visits', 1) or 1
+            is_repeated = total_visits > 1
+
+        if not is_vip and r in vip_profiles:
+            is_vip = True
+
+        effective_room = room_map.get(r) or ''
+        is_cottage = False
+        if effective_room:
+            room_upper = str(effective_room).strip().upper()
+            if room_upper.startswith('CT') or 'COTTAGE' in room_upper:
+                is_cottage = True
+            else:
+                room_lower = room_upper.lower()
+                sr = by_number.get(room_lower) or by_room_no.get(room_lower)
+                if sr and (
+                    (sr.room_no and sr.room_no.upper().startswith('CT')) or
+                    (sr.room_desc and 'COTTAGE' in sr.room_desc.upper())
+                ):
+                    is_cottage = True
+
+        is_cottage_repeated = bool(is_repeated and is_cottage)
+        results[r] = {
+            'is_vip': is_vip,
+            'is_repeated': is_repeated,
+            'is_cottage': is_cottage,
+            'is_cottage_repeated': is_cottage_repeated,
+            'is_eligible': True,
+            'total_visits': total_visits,
+            'room_no': effective_room,
+        }
+
+    return results
+
+
 def get_active_preferred_roster(patient_identifier):
     """
     Retrieve active preferred therapist roster for a patient, if configured.
@@ -246,27 +398,34 @@ def get_therapists_with_schedule_info(gender=None, patient_reg_no=None, exclude_
 
     # Build map of therapist_code -> other patient assignment info
     assigned_to_other_map = {}
-    active_rosters = PatientPreferredTherapistRoster.objects.filter(is_active=True)
+    active_rosters_qs = PatientPreferredTherapistRoster.objects.filter(
+        is_active=True
+    ).select_related('allowance')
     if patient_reg_no:
         reg_str = str(patient_reg_no).strip()
-        active_rosters = active_rosters.exclude(patient_reg_no=reg_str)
+        active_rosters_qs = active_rosters_qs.exclude(patient_reg_no=reg_str)
         digits = ''.join(ch for ch in reg_str if ch.isdigit())
         if digits and digits != reg_str:
-            active_rosters = active_rosters.exclude(patient_reg_no=digits)
+            active_rosters_qs = active_rosters_qs.exclude(patient_reg_no=digits)
 
-    from allocation_engine.core.primitives.patient_utils import is_patient_active
-    for r in active_rosters:
-        if not is_patient_active(r.patient_reg_no):
-            continue
-        if r.allowance and (not r.allowance.is_active or not r.allowance.allow_preferred):
-            continue
-        p_name = r.patient_name or f"Patient {r.patient_reg_no}"
-        for c in (r.therapist_codes or []):
-            if c:
-                assigned_to_other_map[c] = {
-                    'patient_reg_no': r.patient_reg_no,
-                    'patient_name': p_name
-                }
+    candidate_rosters = [
+        r for r in active_rosters_qs
+        if r.therapist_codes and not (r.allowance and (not r.allowance.is_active or not r.allowance.allow_preferred))
+    ]
+    if candidate_rosters:
+        from allocation_engine.core.primitives.patient_utils import get_active_patient_status_map
+        active_status_map = get_active_patient_status_map([r.patient_reg_no for r in candidate_rosters])
+        for r in candidate_rosters:
+            r_reg = str(r.patient_reg_no or '').strip()
+            if not active_status_map.get(r_reg, True):
+                continue
+            p_name = r.patient_name or f"Patient {r.patient_reg_no}"
+            for c in (r.therapist_codes or []):
+                if c:
+                    assigned_to_other_map[c] = {
+                        'patient_reg_no': r.patient_reg_no,
+                        'patient_name': p_name
+                    }
 
     result = []
     for t in therapists:
@@ -276,7 +435,7 @@ def get_therapists_with_schedule_info(gender=None, patient_reg_no=None, exclude_
         if exclude_assigned_to_other and is_assigned_other:
             continue
 
-        leaves = list(t.leaves.filter(is_active=True))
+        leaves = [l for l in t.leaves.all() if l.is_active]
         week_off_names = [l.leave_day_name for l in leaves if l.leave_day_name]
         week_off_ints = [l.leave_day for l in leaves]
         week_off_display = ", ".join(week_off_names) if week_off_names else "None"
@@ -600,6 +759,139 @@ def resolve_treating_doctor_for_patient(patient_reg_no):
         pass
 
     return None, None, "Not Assigned"
+
+
+def resolve_local_treating_doctors_bulk(patient_reg_nos):
+    """
+    Bulk-resolve treating doctors from local tables (TherapistPreferenceRequest,
+    DoctorPatientPreferenceAllowance, PrescriptionScheduling, TherapyAllocation)
+    in O(1) queries instead of calling resolve_treating_doctor_for_patient per patient.
+    Returns dict[str, tuple[user_or_None, code_or_None, doctor_name]].
+    """
+    norm_regs = []
+    seen = set()
+    for raw in patient_reg_nos or []:
+        s = str(raw or '').strip()
+        if s and s not in seen:
+            seen.add(s)
+            norm_regs.append(s)
+
+    if not norm_regs:
+        return {}
+
+    resolved = {}
+    remaining = set(norm_regs)
+
+    def _format_doc(u):
+        code = getattr(getattr(u, 'doctor_profile', None), 'doctor_id', None) or u.username
+        name = (u.get_full_name() or u.username or '').strip()
+        if name and not name.lower().startswith(('dr', 'vaidya')):
+            name = f"Dr. {name}"
+        return u, code, name or "Not Assigned"
+
+    # 1. Local TherapistPreferenceRequest
+    try:
+        from .models import TherapistPreferenceRequest
+        for i in range(0, len(norm_regs), 450):
+            chunk = norm_regs[i:i + 450]
+            for pr in (
+                TherapistPreferenceRequest.objects.filter(patient_id__in=chunk)
+                .exclude(treating_doctor_name__isnull=True)
+                .exclude(treating_doctor_name='')
+                .order_by('-updated_at')
+            ):
+                pid = str(pr.patient_id or '').strip()
+                if pid in remaining and pr.treating_doctor_name:
+                    name = pr.treating_doctor_name.strip()
+                    if not name.lower().startswith(('dr', 'vaidya')):
+                        name = f"Dr. {name}"
+                    resolved[pid] = (None, pr.treating_doctor_code, name)
+                    remaining.discard(pid)
+    except Exception:
+        pass
+
+    if not remaining:
+        return resolved
+
+    # 2. Local DoctorPatientPreferenceAllowance
+    try:
+        rem_list = list(remaining)
+        for i in range(0, len(rem_list), 450):
+            chunk = rem_list[i:i + 450]
+            for al in (
+                DoctorPatientPreferenceAllowance.objects.filter(
+                    patient_reg_no__in=chunk,
+                    is_active=True,
+                )
+                .select_related('doctor', 'doctor__doctor_profile')
+            ):
+                pid = str(al.patient_reg_no or '').strip()
+                if pid in remaining and al.doctor and is_real_doctor_user(al.doctor):
+                    name = (al.doctor_name or al.doctor.get_full_name() or al.doctor.username or '').strip()
+                    if name and not name.lower().startswith(('dr', 'vaidya')):
+                        name = f"Dr. {name}"
+                    resolved[pid] = (al.doctor, al.doctor_code or al.doctor.username, name or "Not Assigned")
+                    remaining.discard(pid)
+    except Exception:
+        pass
+
+    if not remaining:
+        return resolved
+
+    # 3. Local PrescriptionScheduling.doctor
+    try:
+        from .models import PrescriptionScheduling
+        from django.db.models import Q
+        rem_list = list(remaining)
+        for i in range(0, len(rem_list), 450):
+            chunk = rem_list[i:i + 450]
+            for ps in (
+                PrescriptionScheduling.objects.filter(
+                    Q(patient__pat_reg_no__in=chunk) | Q(allocation__patient__pat_reg_no__in=chunk),
+                    doctor__isnull=False,
+                )
+                .select_related('doctor', 'doctor__doctor_profile', 'patient', 'allocation__patient')
+                .order_by('-updated_at')
+            ):
+                pid = None
+                if ps.patient_id and getattr(ps.patient, 'pat_reg_no', None):
+                    pid = str(ps.patient.pat_reg_no).strip()
+                elif ps.allocation_id and getattr(ps.allocation, 'patient_id', None):
+                    pid = str(ps.allocation.patient.pat_reg_no).strip()
+                if pid and pid in remaining and is_real_doctor_user(ps.doctor):
+                    resolved[pid] = _format_doc(ps.doctor)
+                    remaining.discard(pid)
+    except Exception:
+        pass
+
+    if not remaining:
+        return resolved
+
+    # 4. Local TherapyAllocation.allocated_by
+    try:
+        from .models import TherapyAllocation
+        rem_list = list(remaining)
+        for i in range(0, len(rem_list), 450):
+            chunk = rem_list[i:i + 450]
+            for alloc in (
+                TherapyAllocation.objects.filter(
+                    patient__pat_reg_no__in=chunk,
+                    allocated_by__isnull=False,
+                )
+                .select_related('allocated_by', 'allocated_by__doctor_profile', 'patient')
+                .order_by('-updated_at')
+            ):
+                pid = str(alloc.patient.pat_reg_no).strip()
+                if pid in remaining and is_real_doctor_user(alloc.allocated_by):
+                    resolved[pid] = _format_doc(alloc.allocated_by)
+                    remaining.discard(pid)
+    except Exception:
+        pass
+
+    for pid in remaining:
+        resolved[pid] = (None, None, "Not Assigned")
+
+    return resolved
 
 
 def is_user_patient_treating_doctor(user, patient_reg_no):

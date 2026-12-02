@@ -1158,8 +1158,8 @@
                                 ⚪ Unavailable / On Leave
                             </span>
                             <span class="cont-legend-chip" title="Preference Allocation: Assigned specifically due to a registered preference (Patient/VIP, Doctor order, Language)."
-                                style="display:inline-flex; align-items:center; gap:6px; padding:4px 12px; border-radius:20px; font-size:12px; font-weight:600; background:#eff6ff; color:#2563eb; border:1px solid #bfdbfe;">
-                                🔵 Preference Allocation
+                                style="display:inline-flex; align-items:center; gap:6px; padding:4px 12px; border-radius:20px; font-size:12px; font-weight:600; background:#fffbeb; color:#b45309; border:1px solid #fcd34d;">
+                                🟠 Preference Allocation
                             </span>
                         </div>
 
@@ -1922,7 +1922,7 @@
                                     span.style.color = '#6b7280';  // Gray text
                                     span.style.fontStyle = 'italic';
                                 } else if (t.status === 'blue') {
-                                    span.style.color = '#2563eb';  // Blue text
+                                    span.style.color = '#d97706';  // Amber/Orange text (distinct from violet/purple)
                                     span.style.fontWeight = '600';
                                 }
 
@@ -2099,7 +2099,7 @@
                         purple: [124, 58, 237],  // #7c3aed
                         red: [220, 38, 38],       // #dc2626
                         gray: [107, 114, 128],   // #6b7280
-                        blue: [37, 99, 235],     // #2563eb
+                        blue: [217, 119, 6],     // #d97706 (Amber/Orange for Preference Allocation)
                     };
 
                     const doc = new window.jspdf.jsPDF('l', 'pt', 'a4');
@@ -3668,11 +3668,11 @@
                 meaning: 'Previous therapist is legitimately not in the active pool.'
             },
             blue: {
-                icon: '🔵',
-                color: '#2563eb',
-                bg: '#eff6ff',
-                border: '#bfdbfe',
-                badgeBg: '#dbeafe',
+                icon: '🟠',
+                color: '#d97706',
+                bg: '#fffbeb',
+                border: '#fde68a',
+                badgeBg: '#fef3c7',
                 label: 'Preference Allocation',
                 meaning: 'Assigned specifically due to a registered preference.'
             }
