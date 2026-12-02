@@ -141,20 +141,23 @@ def get_available_therapists_api(request):
             if inactive_on_call_ids:
                 available_therapists = available_therapists.exclude(pk__in=inactive_on_call_ids)
 
-            # Treatment Omission check: exclude therapists with approved omission for specified treatment
-            treatment_param = (
-                request.GET.get('treatment') or 
-                request.GET.get('therapy') or 
-                request.GET.get('therapy_name') or 
-                request.GET.get('treatment_name')
-            )
-            if treatment_param:
-                from masters.models import get_omitted_therapist_ids_for_treatment
-                omitted_ids = get_omitted_therapist_ids_for_treatment(treatment_param)
-                if omitted_ids:
-                    available_therapists = available_therapists.exclude(pk__in=omitted_ids)
         else:
             available_therapists = therapists_query
+
+        # Treatment Omission check: always exclude therapists with approved omission for specified treatment
+        treatment_param = (
+            request.GET.get('treatment') or
+            request.GET.get('therapy') or
+            request.GET.get('therapy_name') or
+            request.GET.get('treatment_name') or
+            request.GET.get('treatment_code') or
+            request.GET.get('therapy_code')
+        )
+        if treatment_param:
+            from masters.models import get_omitted_therapist_ids_for_treatment
+            omitted_ids = get_omitted_therapist_ids_for_treatment(treatment_param)
+            if omitted_ids:
+                available_therapists = available_therapists.exclude(pk__in=omitted_ids)
         
         # If time slot is specified, check availability using SlotMaster and TherapistBooking
         if time_slot:

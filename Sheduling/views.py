@@ -7760,6 +7760,46 @@ def emergency_filter_treatments_api(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+def _get_booking_omitted_therapist_sets(booking, alloc=None):
+    """
+    Resolve (omitted_ids, omitted_codes_lower) for a booking/allocation across
+    therapy_code, therapy_name, and booking.snapshot_therapy_name.
+    """
+    from masters.models import (
+        get_omitted_therapist_ids_for_treatment,
+        get_omitted_therapist_codes_for_treatment,
+    )
+    omitted_ids = set()
+    omitted_codes_lower = set()
+    refs = []
+    if alloc is not None:
+        refs.append(alloc)
+        if getattr(alloc, 'therapy_code', None):
+            refs.append(alloc.therapy_code)
+        if getattr(alloc, 'therapy_name', None):
+            refs.append(alloc.therapy_name)
+    if booking is not None:
+        if getattr(booking, 'snapshot_therapy_name', None):
+            refs.append(booking.snapshot_therapy_name)
+        if getattr(booking, 'therapy_name', None):
+            refs.append(booking.therapy_name)
+
+    seen_str = set()
+    for ref in refs:
+        if isinstance(ref, str):
+            key = ref.strip().lower()
+            if not key or key in seen_str:
+                continue
+            seen_str.add(key)
+        omitted_ids.update(get_omitted_therapist_ids_for_treatment(ref))
+        omitted_codes_lower.update(
+            str(c).strip().lower()
+            for c in get_omitted_therapist_codes_for_treatment(ref)
+            if c
+        )
+    return omitted_ids, omitted_codes_lower
+
+
 @csrf_exempt
 @api_access_required
 def emergency_available_therapists_api(request):
@@ -7875,6 +7915,9 @@ def emergency_available_therapists_api(request):
             except Exception:
                 pass
 
+        # Approved treatment omissions for this booking/therapy (resolved by code, name, or snapshot)
+        omitted_ids, omitted_codes_lower = _get_booking_omitted_therapist_sets(booking, alloc)
+
         available_candidates = []
         for tm in candidates_qs:
             # Exclude already assigned on this booking
@@ -7896,7 +7939,7 @@ def emergency_available_therapists_api(request):
             if is_therapist_deputed(tm, booking.date):
                 continue
             # Exclude treatment omission
-            if alloc and is_therapist_omitted_for_treatment(tm, alloc.therapy_name):
+            if tm.id in omitted_ids or (tm.therapist_code or '').strip().lower() in omitted_codes_lower:
                 continue
             # Session count check
             session_count = TherapistBooking.objects.filter(
@@ -8157,9 +8200,15 @@ def emergency_replace_therapist_api(request):
                     pass
 
             # Check if replacement therapist has an approved omission for this therapy
-            from masters.models import is_therapist_omitted_for_treatment
-            treatment_name = alloc.therapy_name if alloc else getattr(booking, 'therapy_name', None)
-            if treatment_name and is_therapist_omitted_for_treatment(new_tm, treatment_name):
+            omitted_ids, omitted_codes_lower = _get_booking_omitted_therapist_sets(booking, alloc)
+            treatment_name = (
+                (alloc.therapy_name if alloc else None)
+                or getattr(booking, 'snapshot_therapy_name', None)
+                or getattr(booking, 'therapy_name', None)
+                or (getattr(alloc, 'therapy_code', None) if alloc else None)
+                or 'this treatment'
+            )
+            if new_tm.id in omitted_ids or (new_tm.therapist_code or '').strip().lower() in omitted_codes_lower:
                 return JsonResponse({
                     'error': f'Therapist {new_tm.therapist_name} ({replacement_therapist_code}) has an approved omission for treatment "{treatment_name}".'
                 }, status=400)
@@ -8906,6 +8955,8 @@ def patient_emergency_afternoon_slots_api(request):
             slot_time__gte=time(13, 0)
         ).order_by('slot_time')
 
+        omitted_ids, omitted_codes_lower = _get_booking_omitted_therapist_sets(booking, alloc)
+
         evaluated_slots = []
 
         for slot in afternoon_slots_qs:
@@ -8966,7 +9017,7 @@ def patient_emergency_afternoon_slots_api(request):
                     unavailable_orig_therapists.append({'code': tc, 'name': ot['name'], 'reason': 'Therapist deputed'})
                     continue
 
-                if is_therapist_omitted_for_treatment(tm, alloc.therapy_name):
+                if tm.id in omitted_ids or (tm.therapist_code or '').strip().lower() in omitted_codes_lower:
                     unavailable_orig_therapists.append({'code': tc, 'name': ot['name'], 'reason': 'Omitted for this treatment'})
                     continue
 
@@ -9005,7 +9056,7 @@ def patient_emergency_afternoon_slots_api(request):
                         continue
                     if is_therapist_deputed(rep, target_date):
                         continue
-                    if is_therapist_omitted_for_treatment(rep, alloc.therapy_name):
+                    if rep.id in omitted_ids or (rep.therapist_code or '').strip().lower() in omitted_codes_lower:
                         continue
                     if TherapistBooking.objects.filter(therapist=rep, date=target_date, time_slot=slot, status='BOOKED').exists():
                         continue

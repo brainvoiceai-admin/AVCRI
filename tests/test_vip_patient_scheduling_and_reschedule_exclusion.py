@@ -14,7 +14,7 @@ Test suite for VIP Patient Management, Priority Allocation, and Reschedule Exclu
    - Failed allocations/bookings queries exclude VIP treatments from the 'To Reschedule' dashboard.
 """
 import json
-from datetime import date, time
+from datetime import date, time, timedelta
 from django.test import TestCase, Client
 from django.utils import timezone
 
@@ -132,7 +132,7 @@ class VIPPatientSchedulingAndRescheduleExclusionTests(TestCase):
             }
         )
 
-        self.test_date = date(2026, 12, 1)
+        self.test_date = timezone.now().date() + timedelta(days=1)
 
     def test_vip_status_persistence_and_sync(self):
         """set_patient_vip_status should persist across models and synchronize allocations/bookings."""
