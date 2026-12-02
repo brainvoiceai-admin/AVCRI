@@ -479,3 +479,142 @@ class TestTreatmentOmissionScenarios(TestCase):
                 self.th_eligible.therapist_code,
                 "Eligible non-omitted therapist must be assigned as replacement",
             )
+
+    def test_emergency_available_therapists_api_omits_by_therapy_code_and_snapshot_name(self):
+        """
+        Even if allocation.therapy_name differs or is blank while therapy_code or
+        booking.snapshot_therapy_name matches the omitted treatment, the omitted
+        therapist must NOT appear in emergency_available_therapists_api, while still
+        appearing for other non-omitted treatments.
+        """
+        alloc_by_code = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=self.therapy_kizhi.therapy_code,
+            therapy_name="Custom Display Name",
+            from_date=TARGET_DATE,
+            to_date=TARGET_DATE,
+            days=1,
+            timeslot=self.slot1,
+        )
+        booking_by_code = Booking.objects.create(
+            allocation=alloc_by_code,
+            date=TARGET_DATE,
+            timeslot=self.slot1,
+            room=self.room,
+            status="scheduled",
+        )
+
+        req = self.rf.get(
+            f"/sheduling/scheduling/api/emergency-available-therapists/?booking_id={booking_by_code.id}&replaced_therapist_code={self.th_assigned.therapist_code}"
+        )
+        req.user = self.admin_user
+        resp = emergency_available_therapists_api(req)
+        self.assertEqual(resp.status_code, 200)
+        cand_codes = [c["therapist_code"] for c in json.loads(resp.content).get("available_therapists", [])]
+        self.assertNotIn(self.th_omitted.therapist_code, cand_codes)
+        self.assertIn(self.th_eligible.therapist_code, cand_codes)
+
+        # Booking whose alloc has blank code/name match, matched via snapshot_therapy_name
+        alloc_snap = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_name="",
+            from_date=TARGET_DATE,
+            to_date=TARGET_DATE,
+            days=1,
+            timeslot=self.slot2,
+        )
+        booking_snap = Booking.objects.create(
+            allocation=alloc_snap,
+            date=TARGET_DATE,
+            timeslot=self.slot2,
+            room=self.room,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy_kizhi.therapy_name,
+        )
+        req_snap = self.rf.get(
+            f"/sheduling/scheduling/api/emergency-available-therapists/?booking_id={booking_snap.id}&replaced_therapist_code={self.th_assigned.therapist_code}"
+        )
+        req_snap.user = self.admin_user
+        resp_snap = emergency_available_therapists_api(req_snap)
+        self.assertEqual(resp_snap.status_code, 200)
+        snap_codes = [c["therapist_code"] for c in json.loads(resp_snap.content).get("available_therapists", [])]
+        self.assertNotIn(self.th_omitted.therapist_code, snap_codes)
+        self.assertIn(self.th_eligible.therapist_code, snap_codes)
+
+        # For non-omitted treatment (Abhyanga), th_omitted MUST remain eligible in replacement list
+        alloc_other = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=self.therapy_abhyanga.therapy_code,
+            therapy_name=self.therapy_abhyanga.therapy_name,
+            from_date=TARGET_DATE + timedelta(days=1),
+            to_date=TARGET_DATE + timedelta(days=1),
+            days=1,
+            timeslot=self.slot1,
+        )
+        booking_other = Booking.objects.create(
+            allocation=alloc_other,
+            date=TARGET_DATE + timedelta(days=1),
+            timeslot=self.slot1,
+            room=self.room,
+            status="scheduled",
+        )
+        req_other = self.rf.get(
+            f"/sheduling/scheduling/api/emergency-available-therapists/?booking_id={booking_other.id}&replaced_therapist_code={self.th_assigned.therapist_code}"
+        )
+        req_other.user = self.admin_user
+        resp_other = emergency_available_therapists_api(req_other)
+        self.assertEqual(resp_other.status_code, 200)
+        other_codes = [c["therapist_code"] for c in json.loads(resp_other.content).get("available_therapists", [])]
+        self.assertIn(self.th_omitted.therapist_code, other_codes)
+
+    def test_emergency_replace_therapist_api_blocks_omitted_by_therapy_code(self):
+        """emergency_replace_therapist_api rejects omitted replacement matched via therapy_code."""
+        alloc_by_code = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=self.therapy_kizhi.therapy_code,
+            therapy_name="Custom Display Name",
+            from_date=TARGET_DATE,
+            to_date=TARGET_DATE,
+            days=1,
+            timeslot=self.slot1,
+        )
+        booking = Booking.objects.create(
+            allocation=alloc_by_code,
+            date=TARGET_DATE,
+            timeslot=self.slot1,
+            room=self.room,
+            status="scheduled",
+        )
+        req = self.rf.post(
+            "/sheduling/scheduling/api/emergency-replace-therapist/",
+            data=json.dumps({
+                "booking_id": booking.id,
+                "replaced_therapist_code": self.th_assigned.therapist_code,
+                "replacement_therapist_code": self.th_omitted.therapist_code,
+                "reason": "Replacement test by therapy code",
+            }),
+            content_type="application/json",
+        )
+        req.user = self.admin_user
+        resp = emergency_replace_therapist_api(req)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("omission", json.loads(resp.content).get("error", "").lower())
+
+    def test_get_available_therapists_api_excludes_omitted_by_code_even_with_ignore_leave(self):
+        """get_available_therapists_api excludes omitted therapists when therapy_code is passed even with ignore_leave=1."""
+        from Sheduling.availability_views import get_available_therapists_api
+
+        req = self.rf.get(
+            "/sheduling/therapist-availability/api/available-therapists/",
+            {
+                "date": TARGET_DATE_STR,
+                "ignore_leave": "1",
+                "treatment_code": self.therapy_kizhi.therapy_code,
+            },
+        )
+        req.user = self.admin_user
+        resp = get_available_therapists_api(req)
+        self.assertEqual(resp.status_code, 200)
+        codes = [t["code"] for t in json.loads(resp.content).get("therapists", [])]
+        self.assertNotIn(self.th_omitted.therapist_code, codes)
+        self.assertIn(self.th_eligible.therapist_code, codes)
