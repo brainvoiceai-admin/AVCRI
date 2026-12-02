@@ -118,17 +118,31 @@ $(function () {
   });
 
   let cachedVamanamTimings = [];
+  let vamanamSlotUnavailableMsg = '';
+  const $vamanamTimingUnavailableMsg = $('#vamanam-timing-unavailable-msg');
 
   function getOrdinal(n) {
     const s = ["th", "st", "nd", "rd"], v = n % 100;
     return n + (s[(v - 20) % 10] || s[v] || s[0]);
   }
 
+  function clearVamanamTimingUnavailable() {
+    vamanamSlotUnavailableMsg = '';
+    $vamanamTimingUnavailableMsg.hide().text('');
+    $vamanamTimingSelect.prop('disabled', false);
+  }
+
+  function setVamanamTimingUnavailable(msg) {
+    vamanamSlotUnavailableMsg = msg || 'Vamanam slot is not available for the selected date.';
+    $vamanamTimingSelect.val('').prop('disabled', true);
+    $vamanamTimingUnavailableMsg.text(vamanamSlotUnavailableMsg).show();
+  }
+
   // Load Vamanam Timings options from master table
   function loadVamanamTimings() {
     return ajax({ action: 'vamanam_timings' })
       .then(resp => {
-        if (resp && resp.timings && resp.timings.length > 0) {
+        if (resp && Array.isArray(resp.timings)) {
           cachedVamanamTimings = resp.timings;
           $vamanamTimingSelect.empty();
           resp.timings.forEach((item, index) => {
@@ -144,41 +158,86 @@ $(function () {
       });
   }
 
-  // Check and auto-assign Vamanam timing based on existing allocations for the date and timing priorities
-  function checkAndAutoAssignVamanamTiming(dateStr) {
+  // Check Vamanam slot availability across [fromDate .. toDate] and auto-assign next free timing,
+  // or block submission with a clear message if no Nth Vamanam timing slot is configured/available.
+  function checkAndAutoAssignVamanamTiming(dateStr, toDateStr, excludeAllocationId, preferredTiming) {
     if (!dateStr) dateStr = _todayStr();
-    ajax({ action: 'vamanam_count_for_date', date: dateStr })
+    const effectiveTo = (toDateStr && toDateStr >= dateStr) ? toDateStr : dateStr;
+    const params = {
+      action: 'vamanam_count_for_date',
+      date: dateStr,
+      to_date: effectiveTo
+    };
+    if (excludeAllocationId) {
+      params.exclude_allocation_id = excludeAllocationId;
+    }
+
+    return ajax(params)
       .then(resp => {
         const count = (resp && typeof resp.count === 'number') ? resp.count : 0;
+        const maxTimings = (resp && typeof resp.max_timings === 'number')
+          ? resp.max_timings
+          : (cachedVamanamTimings.length > 0 ? cachedVamanamTimings.length : $vamanamTimingSelect.find('option').length);
+
         let localCount = 0;
         if (Array.isArray(addedTherapies)) {
           addedTherapies.forEach(t => {
+            if (excludeAllocationId && String(t.allocation_id || '') === String(excludeAllocationId)) {
+              return;
+            }
             const isVam = (t.therapy_code === 'THEB126') || !!t.is_vamanam || /vamanam|vamana/i.test(t.therapy_name || '');
-            if (isVam && t.from_date && t.to_date && dateStr >= t.from_date && dateStr <= t.to_date && t.status !== 'cancelled') {
-              localCount++;
+            if (isVam && t.from_date && t.to_date && t.status !== 'cancelled') {
+              // Overlap with [dateStr .. effectiveTo]
+              if (t.from_date <= effectiveTo && t.to_date >= dateStr) {
+                localCount++;
+              }
             }
           });
         }
         const effectiveCount = Math.max(count, localCount);
+        const isFull = Boolean(resp && resp.is_full) || (maxTimings >= 0 && effectiveCount >= maxTimings);
 
-        // effectiveCount is 0 for 1st person, 1 for 2nd person, 2 for 3rd person, etc.
-        if (cachedVamanamTimings && cachedVamanamTimings.length > 0) {
-          const timingObj = (effectiveCount < cachedVamanamTimings.length)
-            ? cachedVamanamTimings[effectiveCount]
-            : cachedVamanamTimings[cachedVamanamTimings.length - 1];
+        if (isFull) {
+          const nextOrd = (resp && resp.next_slot_ordinal) ? resp.next_slot_ordinal : getOrdinal(maxTimings + 1);
+          const msg = (resp && resp.message)
+            ? resp.message
+            : `${nextOrd} Vamanam slot is not available for ${dateStr} (only ${maxTimings} Vamanam timing(s) configured).`;
+          setVamanamTimingUnavailable(msg);
+          return;
+        }
+
+        clearVamanamTimingUnavailable();
+
+        // Keep preferred timing when editing an existing Vamanam allocation if valid
+        if (preferredTiming && $vamanamTimingSelect.find(`option[value="${preferredTiming}"]`).length > 0) {
+          $vamanamTimingSelect.val(preferredTiming);
+          return;
+        }
+
+        // Prefer the first unused configured timing (handles cancellations cleanly)
+        if (resp && Array.isArray(resp.available_timings) && resp.available_timings.length > 0) {
+          const nextFree = resp.available_timings[0];
+          if ($vamanamTimingSelect.find(`option[value="${nextFree}"]`).length > 0) {
+            $vamanamTimingSelect.val(nextFree);
+            return;
+          }
+        }
+
+        // Fallback: assign by priority index (0 -> 1st, 1 -> 2nd, 2 -> 3rd, ...)
+        if (cachedVamanamTimings && cachedVamanamTimings.length > effectiveCount) {
+          const timingObj = cachedVamanamTimings[effectiveCount];
           if (timingObj && timingObj.timing_name) {
             $vamanamTimingSelect.val(timingObj.timing_name);
             return;
           }
         }
 
-        // Fallback default if timings haven't loaded yet
-        if ($vamanamTimingSelect.find('option').length > 0) {
-          const optIndex = Math.min(effectiveCount, $vamanamTimingSelect.find('option').length - 1);
-          $vamanamTimingSelect.val($vamanamTimingSelect.find('option').eq(optIndex).val());
+        if ($vamanamTimingSelect.find('option').length > effectiveCount) {
+          $vamanamTimingSelect.val($vamanamTimingSelect.find('option').eq(effectiveCount).val());
         }
       })
       .catch(() => {
+        clearVamanamTimingUnavailable();
         if ($vamanamTimingSelect.find('option').length > 0) {
           $vamanamTimingSelect.val($vamanamTimingSelect.find('option').eq(0).val());
         }
@@ -899,6 +958,7 @@ $(function () {
       $('#vamanam-slot-badge').hide();
       $('#vasthi-slot-badge').hide();
       $vamanamTimingGroup.hide();
+      clearVamanamTimingUnavailable();
       // No therapy selected, show normal slots
       return populateSlots([], 'regular');
     }
@@ -926,7 +986,10 @@ $(function () {
       $('#vamanam-slot-badge').show();
       $('#vasthi-slot-badge').hide();
       $vamanamTimingGroup.show();
-      checkAndAutoAssignVamanamTiming($fromDate.val() || _todayStr());
+      const editAllocId = (editTherapyIndex !== null && addedTherapies[editTherapyIndex])
+        ? addedTherapies[editTherapyIndex].allocation_id
+        : null;
+      checkAndAutoAssignVamanamTiming($fromDate.val() || _todayStr(), $toDate.val() || $fromDate.val() || _todayStr(), editAllocId);
 
       // Vamanam treatment: show 6:30 AM slot and automatically fill it
       return populateSlots([], 'vamanam_only').then(() => {
@@ -948,12 +1011,14 @@ $(function () {
       $('#vamanam-slot-badge').hide();
       $('#vasthi-slot-badge').show();
       $vamanamTimingGroup.hide();
+      clearVamanamTimingUnavailable();
       // Vasthi treatment: show ONLY Vasthi slots (e.g. 8:30 AM)
       return populateSlots([], 'vasthi_only');
     } else {
       $('#vamanam-slot-badge').hide();
       $('#vasthi-slot-badge').hide();
       $vamanamTimingGroup.hide();
+      clearVamanamTimingUnavailable();
       // Normal treatment: show slots (06:30 AM is available for regular therapies too)
       if (therapyCategory === 'hard') {
         return populateSlots(['17:30', '11:30'], 'regular');
@@ -1409,12 +1474,7 @@ $(function () {
       $daysInput.val('');
   }
 
-  // Auto-calculate To Date when From Date or Days changes
-  $fromDate.on('change', function () {
-    calcDays(); // Calculate days if To Date is set
-    if ($daysInput.val()) {
-      calcToDate(); // Auto-calculate To Date if Days is set
-    }
+  function _refreshVamanamTimingIfSelected() {
     const selectedTherapy = $therapySelect.select2('data');
     if (selectedTherapy && selectedTherapy.length > 0) {
       const therapy = selectedTherapy[0];
@@ -1422,19 +1482,35 @@ $(function () {
         !!therapy.is_vamanam ||
         /vamanam|vamana/i.test(therapy.therapy_name || therapy.text || '');
       if (isVam) {
-        checkAndAutoAssignVamanamTiming($fromDate.val());
+        const editAllocId = (editTherapyIndex !== null && addedTherapies[editTherapyIndex])
+          ? addedTherapies[editTherapyIndex].allocation_id
+          : null;
+        checkAndAutoAssignVamanamTiming($fromDate.val(), $toDate.val() || $fromDate.val(), editAllocId);
       }
     }
+  }
+
+  // Auto-calculate To Date when From Date or Days changes
+  $fromDate.on('change', function () {
+    calcDays(); // Calculate days if To Date is set
+    if ($daysInput.val()) {
+      calcToDate(); // Auto-calculate To Date if Days is set
+    }
+    _refreshVamanamTimingIfSelected();
   });
 
   $daysInput.on('input change', function () {
     if ($fromDate.val()) {
       calcToDate(); // Auto-calculate To Date when Days changes
+      _refreshVamanamTimingIfSelected();
     }
   });
 
   // Keep backward compatibility for To Date changes (manual entry disabled but kept for calculation)
-  $toDate.on('change', calcDays);
+  $toDate.on('change', function () {
+    calcDays();
+    _refreshVamanamTimingIfSelected();
+  });
 
   // add therapy - auto-save to server as draft
   let isSavingTherapy = false;
@@ -1466,6 +1542,11 @@ $(function () {
     const isVamanam = (therapy.id === 'THEB126' || therapy.therapy_code === 'THEB126') ||
       !!therapy.is_vamanam ||
       /vamanam|vamana/i.test(therapy.text || therapy.therapy_name || '');
+
+    if (isVamanam && vamanamSlotUnavailableMsg) {
+      alert(vamanamSlotUnavailableMsg);
+      return;
+    }
 
     // Prepare therapy data for server
     // Use pat_reg_no consistently for IP patients (or pat_op_reg_no if pat_reg_no doesn't exist)
@@ -2193,11 +2274,10 @@ $(function () {
     const isVam = (t.therapy_code === 'THEB126') || !!t.is_vamanam || /vamanam|vamana/i.test(t.therapy_name || '');
     if (isVam) {
       $vamanamTimingGroup.show();
-      if (t.vamanam_timing) {
-        $vamanamTimingSelect.val(t.vamanam_timing);
-      }
+      checkAndAutoAssignVamanamTiming(t.from_date, t.to_date || t.from_date, t.allocation_id, t.vamanam_timing);
     } else {
       $vamanamTimingGroup.hide();
+      clearVamanamTimingUnavailable();
     }
     $wheelchairSelect.val(t.is_wheelchair ? 'Yes' : 'No').trigger('change');
     $vipSelect.val(t.is_vip ? 'Yes' : 'No').trigger('change');
@@ -2224,6 +2304,15 @@ $(function () {
     if (!isInternal && !slotVal) {
       alert('Time slot is mandatory for this treatment. Please select a time slot.');
       $slotSelect.focus();
+      return;
+    }
+
+    const selTherapyCheck = $therapySelect.select2('data')[0];
+    const effCodeCheck = (selTherapyCheck && selTherapyCheck.id) ? selTherapyCheck.id : t.therapy_code;
+    const effNameCheck = (selTherapyCheck && selTherapyCheck.text) ? selTherapyCheck.text : t.therapy_name;
+    const isVamUpdateCheck = (effCodeCheck === 'THEB126') || !!t.is_vamanam || /vamanam|vamana/i.test(effNameCheck || '');
+    if (isVamUpdateCheck && vamanamSlotUnavailableMsg) {
+      alert(vamanamSlotUnavailableMsg);
       return;
     }
 
@@ -2392,6 +2481,7 @@ $(function () {
     $therapySelect.val(null).trigger('change').prop('disabled', false);
     $slotSelect.val('').prop('disabled', false);
     $vamanamTimingGroup.hide();
+    clearVamanamTimingUnavailable();
     $vamanamTimingSelect.val('05:00 AM');
     $('#vamanam-slot-badge').hide();
     $('#vasthi-slot-badge').hide();

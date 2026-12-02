@@ -40,10 +40,20 @@ def pytest_runtest_makereport(item, call):
 @pytest.fixture(autouse=True)
 def e2e_django_settings(settings):
     """
-    Ensure Django serves static files directly from STATICFILES_DIRS during live_server E2E
-    runs even if local `.env` sets DEBUG=False (which otherwise requires collectstatic).
+    Configure Django for live_server E2E runs:
+    - Keep `DEBUG = False` (Django's standard test default) so `CursorDebugWrapper` is disabled;
+      with `DEBUG = True`, concurrent AJAX requests on `live_server` share one SQLite test
+      connection and can hit a Django `last_executed_query` (`SELECT QUOTE(?)`) thread race.
+    - Disable `SESSION_SAVE_EVERY_REQUEST` (while keeping Django's real DB-backed session
+      engine for login/logout) so concurrent read-only AJAX requests on `live_server`'s shared
+      SQLite test connection do not collide with `cannot start a transaction within a transaction`
+      (`SessionInterrupted` HTTP 400).
+    - Enable `WHITENOISE_USE_FINDERS = True` and `StaticFilesStorage` so local `static/`
+      assets are served directly from `STATICFILES_DIRS` without `collectstatic`.
     """
-    settings.DEBUG = True
+    settings.DEBUG = False
+    settings.SESSION_SAVE_EVERY_REQUEST = False
+    settings.WHITENOISE_USE_FINDERS = True
     settings.STATICFILES_STORAGE = "django.contrib.staticfiles.storage.StaticFilesStorage"
     existing_storages = dict(getattr(settings, "STORAGES", {}) or {})
     existing_storages["staticfiles"] = {
@@ -88,6 +98,7 @@ def mock_external_services(monkeypatch):
     import reshedule
     import Sheduling.views as scheduling_views
     from allocation_engine.core.primitives import patient_utils
+    from allocation_engine.rescheduling import slot_attempter
 
     # 1. Mock external HRMS leave sync (api.py)
     monkeypatch.setattr(api, "fetch_leaves_for_date", lambda target_date, test_token=None: [])
@@ -97,18 +108,20 @@ def mock_external_services(monkeypatch):
         lambda target_date=None, save_to_db=True, **kwargs: [],
     )
 
-    # 2. Mock external SQL Server staying-room refresh in Sheduling/views.py
+    # 2. Mock external SQL Server staying-room & visit-date lookups in Sheduling/views.py
     monkeypatch.setattr(
         scheduling_views,
         "_refresh_patient_staying_rooms",
         lambda reg_nos: {"success": True, "updated": 0, "source": "mocked", "patients": []},
     )
+    monkeypatch.setattr(scheduling_views, "_get_patient_visit_date", lambda reg_val: None)
 
     # 3. Mock external SQL Server patient-active checks & socket probe
     monkeypatch.setattr(patient_utils, "_can_connect_to_therapy_db", lambda timeout=0.5: False)
     monkeypatch.setattr(patient_utils, "is_patient_active", lambda pat_reg_no: True)
     monkeypatch.setattr(final_allocation, "is_patient_active", lambda pat_reg_no: True)
     monkeypatch.setattr(reshedule, "is_patient_active", lambda pat_reg_no: True)
+    monkeypatch.setattr(slot_attempter, "is_patient_active", lambda pat_reg_no: True)
 
     # Clear cached therapy master lookups across tests for clean isolation
     from allocation_engine.core.primitives.therapy_catalog import clear_therapy_cache
