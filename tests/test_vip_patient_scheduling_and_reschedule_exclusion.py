@@ -132,7 +132,7 @@ class VIPPatientSchedulingAndRescheduleExclusionTests(TestCase):
             }
         )
 
-        self.test_date = timezone.now().date() + timedelta(days=1)
+        self.test_date = timezone.localdate() + timedelta(days=7)
 
     def test_vip_status_persistence_and_sync(self):
         """set_patient_vip_status should persist across models and synchronize allocations/bookings."""
