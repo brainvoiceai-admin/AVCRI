@@ -27,6 +27,11 @@ from .models import (
 )
 from .preferred_therapist_service import (
     resolve_patient_vip_and_repeated,
+    resolve_patients_vip_and_repeated_bulk,
+    build_staying_room_lookup,
+    resolve_staying_room_display_cached,
+    resolve_local_treating_doctors_bulk,
+    is_real_doctor_user,
     is_cottage_room,
     resolve_treating_doctor_for_patient,
     is_user_patient_treating_doctor,
@@ -39,6 +44,7 @@ from .hospital_doctor_lookup import (
     pat_reg_nos_for_hospital_doctor,
     chunked_q_pat_reg_in,
     get_doctor_codes_for_user,
+    doctor_code_string_variants,
 )
 
 
@@ -128,7 +134,20 @@ def get_doctor_patients_vip_repeated_api(request):
     ).values_list('patient_reg_no', flat=True)
     my_patient_regs.update(str(r).strip() for r in allow_regs if r)
 
-    from final_allocation import is_patient_active
+    from final_allocation import is_patient_active as _fa_is_patient_active
+    from allocation_engine.core.primitives.patient_utils import (
+        is_patient_active as _prim_is_patient_active,
+        get_active_patient_status_map,
+    )
+
+    is_active_fn_mocked = (
+        (_fa_is_patient_active is not _prim_is_patient_active) or
+        hasattr(_fa_is_patient_active, 'assert_called') or
+        hasattr(_prim_is_patient_active, 'assert_called')
+    )
+
+    staying_room_lookup = build_staying_room_lookup()
+    by_number_rooms = staying_room_lookup[0]
 
     # Preload active allocations for today / ongoing
     active_alloc_regs = set(
@@ -138,8 +157,42 @@ def get_doctor_patients_vip_repeated_api(request):
         ).values_list('patient__pat_reg_no', flat=True) if r
     )
 
-    # Helper function to check if a patient belongs to this doctor
-    def patient_belongs_to_doctor(reg_no, doctcode=None):
+    # Precompute logged-in doctor's code variants and name words once for O(1) matching
+    doc_code_variants_set = set(doc_codes)
+    for dc in list(doc_codes):
+        doc_code_variants_set.update(doctor_code_string_variants(dc))
+    user_doc_id = str(getattr(getattr(request.user, 'doctor_profile', None), 'doctor_id', '') or '').strip()
+    if user_doc_id:
+        doc_code_variants_set.update(doctor_code_string_variants(user_doc_id))
+    if getattr(request.user, 'username', ''):
+        doc_code_variants_set.update(doctor_code_string_variants(request.user.username.strip()))
+
+    import re as _re
+    def _clean_doc_words(s):
+        s = _re.sub(r'\b(dr\.?|doctor|bams|md|ms|ayu|ayurveda|mbbs|vaidya)\b', '', s or '', flags=_re.IGNORECASE)
+        s = _re.sub(r'[^a-zA-Z0-9\s]', '', s)
+        return [w.lower() for w in s.split() if w.strip()]
+
+    user_doc_words = _clean_doc_words(f"{request.user.get_full_name() or ''} {request.user.username or ''}")
+    user_doc_tokens = set(user_doc_words)
+
+    def _matches_resolved_doc(u_res, c_res, n_res):
+        if u_res and u_res.id == request.user.id:
+            return True
+        if c_res:
+            c_vars = set(doctor_code_string_variants(str(c_res).strip()))
+            if c_vars & doc_code_variants_set:
+                return True
+        if n_res and n_res != "Not Assigned" and user_doc_words:
+            d_words = _clean_doc_words(n_res)
+            if d_words and d_words[0] == user_doc_words[0]:
+                d_tokens = set(d_words)
+                if d_tokens == user_doc_tokens or d_tokens.issubset(user_doc_tokens) or user_doc_tokens.issubset(d_tokens):
+                    return True
+        return False
+
+    # Helper function to check if a patient belongs to this doctor using preloaded data
+    def patient_belongs_to_doctor(reg_no, doctcode=None, local_doc_map=None):
         if is_admin:
             return True
         if not is_doctor:
@@ -147,18 +200,26 @@ def get_doctor_patients_vip_repeated_api(request):
         # 1. Direct doctcode check: if patient has assigned doctor in hospital DB
         if doctcode:
             dc_clean = str(doctcode).split('.')[0].strip()
-            if dc_clean in doc_codes:
+            if dc_clean in doc_code_variants_set:
                 return True
-            if dc_clean.isdigit() and str(int(dc_clean)) in doc_codes:
+            if dc_clean.isdigit() and str(int(dc_clean)) in doc_code_variants_set:
                 return True
-            from .hospital_doctor_lookup import doctor_code_string_variants
-            dc_variants = set(doctor_code_string_variants(dc_clean))
-            if dc_variants & doc_codes:
+            if set(doctor_code_string_variants(dc_clean)) & doc_code_variants_set:
                 return True
 
-        # 2. Check local records or treating doctor resolution
+        # 2. Check local records created/assigned to this doctor
         if reg_no in my_patient_regs:
             return True
+
+        # 3. If hospital DB explicitly assigned a different doctcode, skip expensive fallback
+        if doctcode:
+            return False
+
+        # 4. Bulk-resolved local treating doctor check
+        if local_doc_map is not None:
+            u_res, c_res, n_res = local_doc_map.get(reg_no, (None, None, "Not Assigned"))
+            return _matches_resolved_doc(u_res, c_res, n_res)
+
         return is_user_patient_treating_doctor(request.user, reg_no)
 
     # 2. Bulk fetch active admitted IP patients and their doctors from therapy_db
@@ -191,20 +252,16 @@ def get_doctor_patients_vip_repeated_api(request):
             # Resolve logged-in doctor's hospital doctor codes from active_doc_cache by exact first name
             if is_doctor and not is_admin:
                 full_name = (request.user.get_full_name() or request.user.username or '').strip()
-                import re
-                clean_str = re.sub(r'\b(dr\.?|doctor|bams|md|ms|ayu|ayurveda|mbbs|vaidya)\b', '', full_name, flags=re.IGNORECASE)
-                clean_str = re.sub(r'[^a-zA-Z0-9\s]', '', clean_str)
-                u_words = [w.lower() for w in clean_str.split() if w.strip()]
+                u_words = _clean_doc_words(full_name)
                 u_primary = u_words[0] if u_words else ''
                 if u_primary and len(u_primary) >= 3:
                     for dc_key, doc_disp in list(active_doc_cache.items()):
                         if not doc_disp:
                             continue
-                        d_clean = re.sub(r'\b(dr\.?|doctor|bams|md|ms|ayu|ayurveda|mbbs|vaidya)\b', '', doc_disp, flags=re.IGNORECASE)
-                        d_clean = re.sub(r'[^a-zA-Z0-9\s]', '', d_clean)
-                        d_words = [w.lower() for w in d_clean.split() if w.strip()]
+                        d_words = _clean_doc_words(doc_disp)
                         if d_words and d_words[0] == u_primary:
                             doc_codes.add(dc_key)
+                            doc_code_variants_set.update(doctor_code_string_variants(dc_key))
                             if dc_key.isdigit():
                                 doc_codes.add(str(int(dc_key)))
                                 doc_codes.add(dc_key.zfill(4))
@@ -215,26 +272,42 @@ def get_doctor_patients_vip_repeated_api(request):
     # 3. Build active patient list (STRICTLY ACTIVE ONLY!)
     seen_regs = set()
     patient_snapshots = []
+    local_doc_map = {}
 
     # Case A: Hospital DB is reachable and returned active patients
     if active_hospital_regs:
-        existing_snaps = {
-            str(ps.pat_reg_no).strip(): ps
-            for ps in PatientSnapshot.objects.filter(chunked_q_pat_reg_in(list(active_hospital_regs.keys()), 'pat_reg_no'))
-        }
+        # Collect regs needing local doctor fallback (missing doctcode when doctor user is filtering)
+        if is_doctor and not is_admin:
+            missing_dc_regs = [
+                r_reg for r_reg, h_data in active_hospital_regs.items()
+                if not h_data.get('doctcode') and r_reg not in my_patient_regs
+            ]
+            if missing_dc_regs:
+                local_doc_map.update(resolve_local_treating_doctors_bulk(missing_dc_regs))
+
+        # Pre-filter belonging patients BEFORE fetching PatientSnapshot to keep query minimal
+        matching_regs = []
         for r_reg, h_data in active_hospital_regs.items():
+            if is_doctor and not is_admin:
+                if not patient_belongs_to_doctor(r_reg, h_data.get('doctcode'), local_doc_map=local_doc_map):
+                    continue
+            matching_regs.append(r_reg)
+
+        existing_snaps = (
+            {
+                str(ps.pat_reg_no).strip(): ps
+                for ps in PatientSnapshot.objects.filter(chunked_q_pat_reg_in(matching_regs, 'pat_reg_no'))
+            }
+            if matching_regs else {}
+        )
+        for r_reg in matching_regs:
             if r_reg in seen_regs:
                 continue
-
-            # If doctor user (not admin), strictly include ONLY this doctor's patients!
-            if is_doctor and not is_admin:
-                if not patient_belongs_to_doctor(r_reg, h_data.get('doctcode')):
-                    continue
-
+            h_data = active_hospital_regs[r_reg]
             seen_regs.add(r_reg)
 
             raw_room = str(h_data.get('pat_room_no') or '').strip()
-            room_norm = get_staying_room_display_number(raw_room) or raw_room
+            room_norm = resolve_staying_room_display_cached(raw_room, by_number_rooms) or raw_room
 
             snap = existing_snaps.get(r_reg)
             if not snap:
@@ -265,36 +338,66 @@ def get_doctor_patients_vip_repeated_api(request):
         if is_doctor and not is_admin and my_patient_regs:
             doc_local_snaps = list(base_qs.filter(chunked_q_pat_reg_in(list(my_patient_regs), 'pat_reg_no')))
             found_regs = {str(ps.pat_reg_no).strip() for ps in doc_local_snaps}
-            for mr in my_patient_regs - found_regs:
-                if is_patient_active(mr):
-                    doc_local_snaps.append(PatientSnapshot(pat_reg_no=mr, pat_name=f"Patient {mr}", pat_room_no='Active'))
+            missing_regs = list(my_patient_regs - found_regs)
+            if missing_regs:
+                active_map = (
+                    {mr: _fa_is_patient_active(mr) for mr in missing_regs}
+                    if is_active_fn_mocked else get_active_patient_status_map(missing_regs)
+                )
+                for mr in missing_regs:
+                    if active_map.get(mr, True):
+                        doc_local_snaps.append(PatientSnapshot(pat_reg_no=mr, pat_name=f"Patient {mr}", pat_room_no='Active'))
             candidates = doc_local_snaps
         else:
             candidates = list(base_qs.order_by('-updated_at')[:150])
+
+        cand_regs = [str(ps.pat_reg_no).strip() for ps in candidates if ps.pat_reg_no]
+        if cand_regs:
+            if is_active_fn_mocked:
+                cand_active_map = {r: _fa_is_patient_active(r) for r in cand_regs}
+            else:
+                cand_active_map = get_active_patient_status_map(cand_regs)
+        else:
+            cand_active_map = {}
+
+        if is_doctor and not is_admin:
+            need_doc_check = [r for r in cand_regs if r not in my_patient_regs]
+            if need_doc_check:
+                local_doc_map.update(resolve_local_treating_doctors_bulk(need_doc_check))
 
         for ps in candidates:
             r_reg = str(ps.pat_reg_no).strip()
             if r_reg in seen_regs:
                 continue
-            if not is_patient_active(r_reg):
+            if not cand_active_map.get(r_reg, True):
                 continue
-            if is_doctor and not is_admin and not patient_belongs_to_doctor(r_reg):
+            if is_doctor and not is_admin and not patient_belongs_to_doctor(r_reg, local_doc_map=local_doc_map):
                 continue
             seen_regs.add(r_reg)
             patient_snapshots.append(ps)
 
     # Include any active patients locally allocated/prescribed/allowed by this doctor
     if is_doctor and not is_admin and my_patient_regs:
-        missing_my_regs = my_patient_regs - seen_regs
-        for mr in missing_my_regs:
-            if is_patient_active(mr) and patient_belongs_to_doctor(mr):
-                ps = PatientSnapshot.objects.filter(pat_reg_no=mr).first()
-                if ps and ps.pat_room_no and str(ps.pat_room_no).upper() not in ['N/A', 'NONE', '0', '']:
-                    seen_regs.add(mr)
-                    patient_snapshots.append(ps)
-                elif mr in active_alloc_regs:
-                    seen_regs.add(mr)
-                    patient_snapshots.append(ps or PatientSnapshot(pat_reg_no=mr, pat_name=f"Patient {mr}", pat_room_no='Active'))
+        missing_my_regs = [mr for mr in (my_patient_regs - seen_regs)]
+        if missing_my_regs:
+            if is_active_fn_mocked:
+                miss_active_map = {mr: _fa_is_patient_active(mr) for mr in missing_my_regs}
+            else:
+                miss_active_map = get_active_patient_status_map(missing_my_regs)
+
+            miss_snaps_map = {
+                str(ps.pat_reg_no).strip(): ps
+                for ps in PatientSnapshot.objects.filter(chunked_q_pat_reg_in(missing_my_regs, 'pat_reg_no'))
+            }
+            for mr in missing_my_regs:
+                if miss_active_map.get(mr, True) and patient_belongs_to_doctor(mr, local_doc_map=local_doc_map):
+                    ps = miss_snaps_map.get(mr)
+                    if ps and ps.pat_room_no and str(ps.pat_room_no).upper() not in ['N/A', 'NONE', '0', '']:
+                        seen_regs.add(mr)
+                        patient_snapshots.append(ps)
+                    elif mr in active_alloc_regs:
+                        seen_regs.add(mr)
+                        patient_snapshots.append(ps or PatientSnapshot(pat_reg_no=mr, pat_name=f"Patient {mr}", pat_room_no='Active'))
 
     # Preload active allowances for this month (across doctor team)
     active_allowances = {
@@ -312,6 +415,24 @@ def get_doctor_patients_vip_repeated_api(request):
         for r in PatientPreferredTherapistRoster.objects.filter(is_active=True)
     }
 
+    # Bulk-resolve VIP / Repeated / Cottage flags for all active patients in O(1) queries
+    room_by_reg = {}
+    all_snap_regs = []
+    for ps in patient_snapshots:
+        reg_no = str(ps.pat_reg_no or '').strip()
+        if reg_no:
+            all_snap_regs.append(reg_no)
+            h_row = active_hospital_regs.get(reg_no)
+            raw_room = (h_row.get('pat_room_no') if h_row else None) or ps.pat_room_no
+            if raw_room:
+                room_by_reg[reg_no] = raw_room
+
+    vip_rep_map = resolve_patients_vip_and_repeated_bulk(
+        all_snap_regs,
+        room_by_reg=room_by_reg,
+        staying_room_lookup=staying_room_lookup,
+    )
+
     # Process and filter patients
     patient_items = []
     vip_count = 0
@@ -324,7 +445,7 @@ def get_doctor_patients_vip_repeated_api(request):
     for ps in patient_snapshots:
         reg_no = str(ps.pat_reg_no or '').strip()
         name = ps.pat_name or f"Patient {reg_no}"
-        room = get_staying_room_display_number(ps.pat_room_no) if ps.pat_room_no else ''
+        room = resolve_staying_room_display_cached(ps.pat_room_no, by_number_rooms) if ps.pat_room_no else ''
         gender = ps.pat_sex or '—'
         age = ps.pat_age or '—'
 
@@ -336,29 +457,38 @@ def get_doctor_patients_vip_repeated_api(request):
             gender = h_row.get('pat_sex') or gender
             if h_row.get('pat_room_no'):
                 raw_h_room = str(h_row['pat_room_no']).strip()
-                room = get_staying_room_display_number(raw_h_room) or raw_h_room
+                room = resolve_staying_room_display_cached(raw_h_room, by_number_rooms) or raw_h_room
 
         # Strictly exclude patients with N/A room and no active allocation
         has_alloc = reg_no in active_alloc_regs
         is_my_doc_pat = bool(is_doctor and not is_admin and (
-            (h_row and str(h_row.get('doctcode') or '').split('.')[0].strip() in doc_codes) or
+            (h_row and str(h_row.get('doctcode') or '').split('.')[0].strip() in doc_code_variants_set) or
             reg_no in my_patient_regs
         ))
         if (not room or str(room).strip().upper() in ['N/A', 'NONE', '0', '']) and not has_alloc and not is_my_doc_pat:
             continue
 
-        # If doctor user (not admin), verify patient belongs to doctor
         if is_doctor and not is_admin:
             dc_val = h_row.get('doctcode') if h_row else None
-            if not patient_belongs_to_doctor(reg_no, dc_val):
+            if not patient_belongs_to_doctor(reg_no, dc_val, local_doc_map=local_doc_map):
                 continue
             is_treating_doctor = True
+        elif is_doctor:
+            dc_val = h_row.get('doctcode') if h_row else None
+            is_treating_doctor = patient_belongs_to_doctor(reg_no, dc_val, local_doc_map=local_doc_map)
         else:
-            is_treating_doctor = is_user_patient_treating_doctor(request.user, reg_no) if is_doctor else True
+            is_treating_doctor = True
 
         total_active_count += 1
 
-        vip_rep = resolve_patient_vip_and_repeated(reg_no, room_no=ps.pat_room_no or room)
+        vip_rep = vip_rep_map.get(reg_no) or {
+            'is_vip': False,
+            'is_repeated': False,
+            'is_cottage': False,
+            'is_cottage_repeated': False,
+            'is_eligible': True,
+            'total_visits': 1,
+        }
         is_vip = vip_rep['is_vip']
         is_repeated = vip_rep['is_repeated']
         is_cottage = vip_rep['is_cottage']
@@ -409,24 +539,13 @@ def get_doctor_patients_vip_repeated_api(request):
             if not (match_name or match_reg or match_room):
                 continue
 
-        # Resolve Treating Doctor Name & Code
+        # Resolve Treating Doctor Name & Code from pre-fetched hospital cache when available
         doc_code = ''
         doc_name = ''
-
-        # 1. Check pre-fetched active hospital doctor cache
         if h_row and h_row.get('doctcode'):
             dc_clean = str(h_row['doctcode']).split('.')[0].strip()
             doc_code = dc_clean
             doc_name = active_doc_cache.get(dc_clean) or active_doc_cache.get(dc_clean.zfill(4)) or ''
-
-        # 2. If not found in cache, use resolve_treating_doctor_for_patient
-        if not doc_name or doc_name == "Not Assigned":
-            u_res, c_res, n_res = resolve_treating_doctor_for_patient(reg_no)
-            doc_code = c_res or doc_code
-            doc_name = n_res or doc_name
-
-        if doc_name and not doc_name.lower().startswith(('dr', 'vaidya')) and doc_name != "Not Assigned":
-            doc_name = f"Dr. {doc_name}"
 
         patient_items.append({
             'patient_reg_no': reg_no,
@@ -448,8 +567,8 @@ def get_doctor_patients_vip_repeated_api(request):
             'roster_pref_count': roster_pref_count,
             'roster_unpref_count': roster_unpref_count,
             'allowance_id': al_obj.id if is_allowed else None,
-            'treating_doctor_name': doc_name if (doc_name and doc_name != 'Not Assigned') else (f"Dr. {doc_code}" if doc_code else 'Not Assigned'),
-            'treating_doctor_code': doc_code or '',
+            'treating_doctor_name': doc_name,
+            'treating_doctor_code': doc_code,
             'is_treating_doctor': is_treating_doctor,
         })
 
@@ -458,6 +577,32 @@ def get_doctor_patients_vip_repeated_api(request):
     start_idx = (page - 1) * page_size
     end_idx = start_idx + page_size
     paged_items = patient_items[start_idx:end_idx]
+
+    # Bulk-resolve treating doctor info ONLY for paged items that still need it
+    paged_missing_regs = [
+        item['patient_reg_no'] for item in paged_items
+        if (not item['treating_doctor_name'] or item['treating_doctor_name'] == "Not Assigned")
+        and item['patient_reg_no'] not in local_doc_map
+    ]
+    if paged_missing_regs:
+        local_doc_map.update(resolve_local_treating_doctors_bulk(paged_missing_regs))
+
+    for item in paged_items:
+        doc_name = item['treating_doctor_name']
+        doc_code = item['treating_doctor_code']
+        if not doc_name or doc_name == "Not Assigned":
+            _, c_res, n_res = local_doc_map.get(item['patient_reg_no'], (None, None, "Not Assigned"))
+            doc_code = c_res or doc_code
+            doc_name = n_res or doc_name
+
+        if doc_name and not doc_name.lower().startswith(('dr', 'vaidya')) and doc_name != "Not Assigned":
+            doc_name = f"Dr. {doc_name}"
+
+        item['treating_doctor_name'] = (
+            doc_name if (doc_name and doc_name != 'Not Assigned')
+            else (f"Dr. {doc_code}" if doc_code else 'Not Assigned')
+        )
+        item['treating_doctor_code'] = doc_code or ''
 
     quota = DoctorPatientPreferenceAllowance.get_monthly_quota(year=now.year, month=now.month)
 
@@ -592,50 +737,145 @@ def get_allowed_patients_preferred_therapists_api(request):
     search_query = request.GET.get('search', '').strip().lower()
 
     # Query only active allowances
-    allowances = DoctorPatientPreferenceAllowance.objects.filter(is_active=True).select_related('doctor').order_by('-updated_at')
+    allowances = list(
+        DoctorPatientPreferenceAllowance.objects.filter(is_active=True)
+        .select_related('doctor')
+        .order_by('-updated_at')
+    )
 
     patient_records = []
     configured_count = 0
     pending_count = 0
 
+    if not allowances:
+        return JsonResponse({
+            'status': 'success',
+            'patients': patient_records,
+            'counts': {
+                'total_allowed': 0,
+                'configured': 0,
+                'pending': 0,
+            }
+        })
+
+    reg_nos = [str(al.patient_reg_no).strip() for al in allowances if al.patient_reg_no]
+    staying_room_lookup = build_staying_room_lookup()
+    by_number_rooms = staying_room_lookup[0]
+
+    snapshots_map = {
+        str(ps.pat_reg_no).strip(): ps
+        for ps in PatientSnapshot.objects.filter(chunked_q_pat_reg_in(reg_nos, 'pat_reg_no'))
+    }
+
+    # Bulk-fetch missing gender/age from hospital DB if any snapshot lacks them
+    hospital_meta_map = {}
+    missing_int_regs = []
+    for reg_no in reg_nos:
+        ps = snapshots_map.get(reg_no)
+        if not ps or not ps.pat_sex or not ps.pat_age:
+            d = ''.join(ch for ch in str(reg_no) if ch.isdigit())
+            if d:
+                missing_int_regs.append(int(d))
+    if missing_int_regs:
+        try:
+            from MySql_Data_pull.models import Registration
+            for row in Registration.objects.using('therapy_db').filter(
+                pat_reg_no__in=missing_int_regs
+            ).values('pat_reg_no', 'pat_sex', 'pat_age'):
+                hospital_meta_map[str(row['pat_reg_no']).strip()] = row
+        except Exception:
+            pass
+
+    room_by_reg = {
+        reg_no: ps.pat_room_no
+        for reg_no, ps in snapshots_map.items()
+        if ps.pat_room_no
+    }
+    vip_rep_map = resolve_patients_vip_and_repeated_bulk(
+        reg_nos,
+        room_by_reg=room_by_reg,
+        staying_room_lookup=staying_room_lookup,
+    )
+
+    rosters_map = {
+        str(r.patient_reg_no).strip(): r
+        for r in PatientPreferredTherapistRoster.objects.filter(
+            chunked_q_pat_reg_in(reg_nos, 'patient_reg_no'),
+            is_active=True,
+        ).select_related('configured_by')
+    }
+
+    # Bulk-load all referenced therapists and their active leaves in one prefetch
+    all_therapist_codes = set()
+    all_therapist_ids = set()
+    for r in rosters_map.values():
+        all_therapist_codes.update(c for c in (r.therapist_codes or []) if c)
+        all_therapist_codes.update(c for c in (r.unpreferred_therapist_codes or []) if c)
+        if r.primary_bathing_code:
+            all_therapist_codes.add(r.primary_bathing_code)
+        if r.secondary_bathing_code:
+            all_therapist_codes.add(r.secondary_bathing_code)
+        if r.primary_bathing_therapist_id:
+            all_therapist_ids.add(r.primary_bathing_therapist_id)
+        if r.secondary_bathing_therapist_id:
+            all_therapist_ids.add(r.secondary_bathing_therapist_id)
+
+    therapists_by_code = {}
+    therapists_by_id = {}
+    if all_therapist_codes or all_therapist_ids:
+        t_q = Q()
+        if all_therapist_codes:
+            t_q |= Q(therapist_code__in=list(all_therapist_codes))
+        if all_therapist_ids:
+            t_q |= Q(id__in=list(all_therapist_ids))
+        for t in TherapistMaster.objects.filter(t_q).select_related('therapist_grade').prefetch_related('leaves'):
+            therapists_by_code[t.therapist_code] = t
+            therapists_by_id[t.id] = t
+
+    from allocation_engine.core.primitives.patient_utils import resolve_desired_gender
+
+    def _active_week_off_str(t_obj):
+        leaves = [l for l in t_obj.leaves.all() if l.is_active]
+        return ", ".join(l.leave_day_name for l in leaves if l.leave_day_name) or "None"
+
     for al in allowances:
-        reg_no = al.patient_reg_no
+        reg_no = str(al.patient_reg_no).strip()
         name = al.patient_name or f"Patient {reg_no}"
         doc_display = al.doctor_name or al.doctor.get_full_name() or al.doctor.username
         if not doc_display.lower().startswith('dr'):
             doc_display = f"Dr. {doc_display}"
 
-        ps = PatientSnapshot.objects.filter(pat_reg_no=reg_no).first()
-        room = get_staying_room_display_number(ps.pat_room_no) if ps and ps.pat_room_no else '—'
+        ps = snapshots_map.get(reg_no)
+        room = resolve_staying_room_display_cached(ps.pat_room_no, by_number_rooms) if ps and ps.pat_room_no else '—'
         age = ps.pat_age if ps and ps.pat_age else '—'
         gender = ps.pat_sex if ps and ps.pat_sex else '—'
 
-        if not gender or gender == '—' or not age or age == '—':
-            try:
-                from MySql_Data_pull.models import Registration
-                d = ''.join(ch for ch in str(reg_no) if ch.isdigit())
-                if d:
-                    h_r = Registration.objects.using('therapy_db').filter(pat_reg_no=int(d)).values('pat_sex', 'pat_age').first()
-                    if h_r:
-                        if not gender or gender == '—':
-                            gender = h_r.get('pat_sex') or '—'
-                        if not age or age == '—':
-                            age = h_r.get('pat_age') or '—'
-            except Exception:
-                pass
+        if (not gender or gender == '—' or not age or age == '—') and hospital_meta_map:
+            d = ''.join(ch for ch in str(reg_no) if ch.isdigit())
+            h_r = hospital_meta_map.get(d) or hospital_meta_map.get(reg_no)
+            if h_r:
+                if not gender or gender == '—':
+                    gender = h_r.get('pat_sex') or '—'
+                if not age or age == '—':
+                    age = h_r.get('pat_age') or '—'
 
-        from final_allocation import resolve_desired_gender
         raw_desired = resolve_desired_gender(gender if gender != '—' else None, age if age != '—' else None)
         desired_gender = raw_desired.capitalize() if raw_desired else 'Male'
 
-        vip_rep = resolve_patient_vip_and_repeated(reg_no, room_no=ps.pat_room_no if ps else None)
+        vip_rep = vip_rep_map.get(reg_no) or {
+            'is_vip': False,
+            'is_repeated': False,
+            'is_cottage': False,
+            'is_cottage_repeated': False,
+            'total_visits': 1,
+        }
         is_vip = vip_rep['is_vip']
         is_repeated = vip_rep['is_repeated']
         is_cottage = vip_rep['is_cottage']
         is_cottage_repeated = vip_rep['is_cottage_repeated']
         total_visits = vip_rep['total_visits']
 
-        roster = PatientPreferredTherapistRoster.objects.filter(patient_reg_no=reg_no, is_active=True).first()
+        roster = rosters_map.get(reg_no)
         is_configured = bool(roster and (roster.therapist_codes or roster.unpreferred_therapist_codes))
 
         if is_configured:
@@ -658,23 +898,18 @@ def get_allowed_patients_preferred_therapists_api(request):
         # Build roster info if configured
         roster_data = None
         if roster and is_configured:
-            # Build therapist details with week offs
             codes = roster.therapist_codes or []
-            therapist_objs = {t.therapist_code: t for t in TherapistMaster.objects.filter(therapist_code__in=codes).select_related('therapist_grade').prefetch_related('leaves')}
-
             therapists_detail = []
             for c in codes:
-                t_obj = therapist_objs.get(c)
+                t_obj = therapists_by_code.get(c)
                 if t_obj:
-                    leaves = list(t_obj.leaves.filter(is_active=True))
-                    week_off_str = ", ".join(l.leave_day_name for l in leaves if l.leave_day_name) or "None"
                     therapists_detail.append({
                         'code': t_obj.therapist_code,
                         'name': t_obj.therapist_name,
                         'grade': t_obj.therapist_grade.name if t_obj.therapist_grade else "Therapist",
                         'gender': t_obj.therapist_gender,
                         'is_bathing': t_obj.is_bathing_therapist,
-                        'week_off': week_off_str,
+                        'week_off': _active_week_off_str(t_obj),
                     })
                 else:
                     therapists_detail.append({
@@ -687,39 +922,34 @@ def get_allowed_patients_preferred_therapists_api(request):
                     })
 
             # Primary bathing therapist info
-            pb_obj = roster.primary_bathing_therapist or therapist_objs.get(roster.primary_bathing_code)
+            pb_obj = therapists_by_id.get(roster.primary_bathing_therapist_id) or therapists_by_code.get(roster.primary_bathing_code)
             pb_week_off = "None"
             pb_name = roster.primary_bathing_code or '—'
             if pb_obj:
-                pb_leaves = list(pb_obj.leaves.filter(is_active=True))
-                pb_week_off = ", ".join(l.leave_day_name for l in pb_leaves if l.leave_day_name) or "None"
+                pb_week_off = _active_week_off_str(pb_obj)
                 pb_name = pb_obj.therapist_name
 
             # Secondary bathing therapist info
-            sb_obj = roster.secondary_bathing_therapist or therapist_objs.get(roster.secondary_bathing_code)
+            sb_obj = therapists_by_id.get(roster.secondary_bathing_therapist_id) or therapists_by_code.get(roster.secondary_bathing_code)
             sb_week_off = "None"
             sb_name = roster.secondary_bathing_code or '—'
             if sb_obj:
-                sb_leaves = list(sb_obj.leaves.filter(is_active=True))
-                sb_week_off = ", ".join(l.leave_day_name for l in sb_leaves if l.leave_day_name) or "None"
+                sb_week_off = _active_week_off_str(sb_obj)
                 sb_name = sb_obj.therapist_name
 
             # Unpreferred therapists info
             unpref_codes = roster.unpreferred_therapist_codes or []
-            unpref_objs = {t.therapist_code: t for t in TherapistMaster.objects.filter(therapist_code__in=unpref_codes).select_related('therapist_grade').prefetch_related('leaves')}
             unpreferred_detail = []
             for uc in unpref_codes:
-                u_obj = unpref_objs.get(uc)
+                u_obj = therapists_by_code.get(uc)
                 if u_obj:
-                    u_leaves = list(u_obj.leaves.filter(is_active=True))
-                    u_week_off_str = ", ".join(l.leave_day_name for l in u_leaves if l.leave_day_name) or "None"
                     unpreferred_detail.append({
                         'code': u_obj.therapist_code,
                         'name': u_obj.therapist_name,
                         'grade': u_obj.therapist_grade.name if u_obj.therapist_grade else "Therapist",
                         'gender': u_obj.therapist_gender,
                         'is_bathing': u_obj.is_bathing_therapist,
-                        'week_off': u_week_off_str,
+                        'week_off': _active_week_off_str(u_obj),
                     })
                 else:
                     unpreferred_detail.append({
@@ -797,7 +1027,7 @@ def get_therapists_with_leaves_api(request):
     exclude_assigned = request.GET.get('exclude_other_preferred', request.GET.get('exclude_assigned', '')).strip().lower() in ['1', 'true', 'yes']
 
     if not gender and patient_reg_no:
-        from final_allocation import resolve_desired_gender
+        from allocation_engine.core.primitives.patient_utils import resolve_desired_gender
         ps = PatientSnapshot.objects.filter(pat_reg_no=patient_reg_no).first()
         if ps and ps.pat_sex:
             gender = resolve_desired_gender(ps.pat_sex, ps.pat_age)

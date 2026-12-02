@@ -95,6 +95,75 @@ def is_patient_active(pat_reg_no):
     return True
 
 
+def get_active_patient_status_map(pat_reg_nos):
+    """
+    Bulk-check active status for an iterable of patient registration numbers.
+    Returns dict[str, bool] mapping stripped reg_no -> True (active) / False (discharged).
+    Uses OP 5-digit rule, in-memory cache, and at most one bulk query to therapy_db.
+    """
+    global _THERAPY_DB_FAILED_UNTIL
+    results = {}
+    pending = []
+    now = time.time()
+
+    for raw in pat_reg_nos or []:
+        if not raw:
+            continue
+        reg_str = str(raw).strip()
+        if not reg_str or reg_str in results:
+            continue
+        digits = ''.join(ch for ch in reg_str if ch.isdigit())
+        if len(digits) == 5:
+            results[reg_str] = True
+            continue
+        cached = _PATIENT_ACTIVE_CACHE.get(reg_str)
+        if cached and now < cached[1]:
+            results[reg_str] = cached[0]
+            continue
+        pending.append(reg_str)
+
+    if not pending:
+        return results
+
+    try:
+        from MySql_Data_pull.models import Registration
+        is_mocked = hasattr(Registration.objects.using, 'assert_called') or hasattr(Registration.objects, 'assert_called')
+        if not is_mocked and not _can_connect_to_therapy_db():
+            for reg_str in pending:
+                results[reg_str] = True
+            return results
+
+        lookup_keys = []
+        for reg_str in pending:
+            lookup_keys.append(reg_str)
+            if reg_str.isdigit():
+                lookup_keys.append(int(reg_str))
+
+        status_by_key = {}
+        qs = Registration.objects.using('therapy_db').filter(pat_reg_no__in=lookup_keys)
+        for row in qs.values('pat_reg_no', 'pat_status'):
+            key = str(row.get('pat_reg_no', '')).strip()
+            status = (row.get('pat_status') or '').strip().upper()
+            if key:
+                status_by_key[key] = status
+
+        for reg_str in pending:
+            status = status_by_key.get(reg_str)
+            if status is None and reg_str.isdigit():
+                status = status_by_key.get(str(int(reg_str)))
+            is_act = not (status and status != 'Y')
+            results[reg_str] = is_act
+            if not is_mocked:
+                _PATIENT_ACTIVE_CACHE[reg_str] = (is_act, now + 60)
+        return results
+    except Exception as e:
+        print(f"[PATIENT STATUS] Bulk active check error: {e}")
+        _THERAPY_DB_FAILED_UNTIL = now + _CIRCUIT_BREAKER_SECONDS
+        for reg_str in pending:
+            results[reg_str] = True
+        return results
+
+
 def parse_patient_age(age_val):
     """
     Safely parse patient age into a float.

@@ -367,8 +367,15 @@ class ContinuityMatrixDetailedReasonsTest(TestCase):
         self.assertEqual(t_info['previous_therapist_name'], self.t_green.therapist_name)
 
     def test_preference_allocation_blue(self):
-        """When therapist is assigned to a VIP/Cottage patient, status is blue."""
+        """When therapist is in an active preferred roster for a VIP/Cottage patient, status is blue."""
         day1 = date(2026, 11, 1)
+
+        PatientPreferredTherapistRoster.objects.create(
+            patient_reg_no=self.patient_vip.pat_reg_no,
+            patient_name=self.patient_vip.pat_name,
+            therapist_codes=[self.t_blue.therapist_code],
+            is_active=True,
+        )
 
         alloc = TherapyAllocation.objects.create(
             patient=self.patient_vip, therapy_name="Abhyanga",
@@ -400,3 +407,41 @@ class ContinuityMatrixDetailedReasonsTest(TestCase):
         self.assertEqual(t_info['status_label'], 'Preference Allocation')
         self.assertEqual(t_info['core_meaning'], 'Assigned specifically due to a registered preference.')
         self.assertIn('SCH_REQ_067', t_info['sub_reason_detail'])
+
+    def test_cottage_patient_without_preference_not_marked_preference_allocation(self):
+        """A Cottage/VIP patient without an active preferred therapist roster/request must show normal continuity (green), not Preference Allocation."""
+        day1 = date(2026, 11, 1)
+        day2 = date(2026, 11, 2)
+
+        cottage_patient = PatientSnapshot.objects.create(
+            pat_name="PRASANTHI ANAND", pat_reg_no="888801", pat_room_no="CT-3"
+        )
+        alloc = TherapyAllocation.objects.create(
+            patient=cottage_patient, therapy_name="Full body Sudhikalpana Kizhi",
+            therapy_code="THP01", from_date=day1, to_date=day2, days=2,
+            timeslot=self.slot1, status="scheduled"
+        )
+        for d in (day1, day2):
+            b = Booking.objects.create(
+                allocation=alloc, date=d, timeslot=self.slot1, status="scheduled"
+            )
+            BookingAssignment.objects.create(
+                booking=b, therapist_id=self.t_green.therapist_code, status="assigned"
+            )
+            TherapistBooking.objects.create(
+                therapist=self.t_green, visit=alloc, date=d, time_slot=self.slot1,
+                therapy_name="Full body Sudhikalpana Kizhi", status="BOOKED"
+            )
+
+        req = self.rf.get(f'/sheduling/scheduling/api/continuity-matrix/?from_date={day1.isoformat()}&to_date={day2.isoformat()}')
+        view_func = getattr(continuity_matrix_api, '__wrapped__', continuity_matrix_api)
+        res = view_func(req)
+        self.assertEqual(res.status_code, 200)
+
+        data = json.loads(res.content)
+        row = [r for r in data['rows'] if r['patient']['reg_no'] == '888801'][0]
+        for d in (day1, day2):
+            t_info = row['cells'][d.isoformat()]['therapists'][0]
+            self.assertEqual(t_info['status'], 'green')
+            self.assertEqual(t_info['status_label'], 'Continuity Maintained')
+            self.assertNotEqual(t_info['status'], 'blue')

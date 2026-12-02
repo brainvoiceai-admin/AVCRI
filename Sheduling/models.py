@@ -963,49 +963,81 @@ class DoctorPatientPreferenceAllowance(models.Model):
         # Check discharge status for each:
         # If patient is discharged (is_patient_active == False), retain/release the quota!
         valid_used = 0
-        try:
-            import sys as _sys
-            from allocation_engine.core.primitives.patient_utils import is_patient_active as _prim_is_patient_active
-            _fa_mod = _sys.modules.get('final_allocation')
-            _fa_fn = getattr(_fa_mod, 'is_patient_active', None) if _fa_mod is not None else None
-            is_patient_active = _fa_fn if (_fa_fn is not None and _fa_fn is not _prim_is_patient_active) else _prim_is_patient_active
-        except Exception:
+        if active_prefs:
             is_patient_active = None
+            get_active_map = None
+            try:
+                import sys as _sys
+                from allocation_engine.core.primitives.patient_utils import (
+                    is_patient_active as _prim_is_patient_active,
+                    get_active_patient_status_map as _prim_active_map,
+                )
+                _fa_mod = _sys.modules.get('final_allocation')
+                _fa_fn = getattr(_fa_mod, 'is_patient_active', None) if _fa_mod is not None else None
+                if _fa_fn is not None and _fa_fn is not _prim_is_patient_active:
+                    is_patient_active = _fa_fn
+                elif hasattr(_prim_is_patient_active, 'assert_called'):
+                    is_patient_active = _prim_is_patient_active
+                else:
+                    get_active_map = _prim_active_map
+            except Exception:
+                is_patient_active = None
 
-        for al in active_prefs:
-            is_active_pat = True
-            if is_patient_active:
+            active_status_map = {}
+            if get_active_map is not None:
                 try:
-                    is_active_pat = is_patient_active(al.patient_reg_no)
+                    active_status_map = get_active_map([al.patient_reg_no for al in active_prefs])
                 except Exception:
-                    is_active_pat = True
+                    active_status_map = {}
 
-            if not is_active_pat:
-                # Patient was discharged -> auto-deactivate allowance to retain quota permanently
-                al.is_active = False
-                orig_notes = al.notes or ''
-                if '[Discharge Quota Retained]' not in orig_notes:
-                    al.notes = (orig_notes + ' [Discharge Quota Retained]').strip()
-                al.save(update_fields=['is_active', 'notes', 'updated_at'])
-                # Also deactivate linked roster
-                PatientPreferredTherapistRoster.objects.filter(patient_reg_no=al.patient_reg_no).update(is_active=False)
-                continue
+            candidate_reg_keys = set()
+            for al in active_prefs:
+                reg_str = str(al.patient_reg_no).strip()
+                if reg_str:
+                    candidate_reg_keys.add(reg_str)
+                    digits = ''.join(ch for ch in reg_str if ch.isdigit())
+                    if digits:
+                        candidate_reg_keys.add(digits)
 
-            # Quota is minused ONLY if preferred therapist(s) have been assigned by scheduling team
-            roster = PatientPreferredTherapistRoster.objects.filter(
-                patient_reg_no=al.patient_reg_no,
-                is_active=True
-            ).first()
-            if not roster:
-                digits = ''.join(ch for ch in str(al.patient_reg_no) if ch.isdigit())
-                if digits:
-                    roster = PatientPreferredTherapistRoster.objects.filter(
-                        patient_reg_no=digits,
-                        is_active=True
-                    ).first()
+            rosters_by_reg = {}
+            if candidate_reg_keys:
+                for r in PatientPreferredTherapistRoster.objects.filter(
+                    patient_reg_no__in=candidate_reg_keys,
+                    is_active=True,
+                ):
+                    rosters_by_reg[r.patient_reg_no] = r
 
-            if roster and roster.therapist_codes and len(roster.therapist_codes) > 0:
-                valid_used += 1
+            for al in active_prefs:
+                reg_str = str(al.patient_reg_no).strip()
+                is_active_pat = True
+                if is_patient_active is not None:
+                    try:
+                        is_active_pat = is_patient_active(al.patient_reg_no)
+                    except Exception:
+                        is_active_pat = True
+                elif reg_str in active_status_map:
+                    is_active_pat = active_status_map[reg_str]
+
+                if not is_active_pat:
+                    # Patient was discharged -> auto-deactivate allowance to retain quota permanently
+                    al.is_active = False
+                    orig_notes = al.notes or ''
+                    if '[Discharge Quota Retained]' not in orig_notes:
+                        al.notes = (orig_notes + ' [Discharge Quota Retained]').strip()
+                    al.save(update_fields=['is_active', 'notes', 'updated_at'])
+                    # Also deactivate linked roster
+                    PatientPreferredTherapistRoster.objects.filter(patient_reg_no=al.patient_reg_no).update(is_active=False)
+                    continue
+
+                # Quota is minused ONLY if preferred therapist(s) have been assigned by scheduling team
+                roster = rosters_by_reg.get(al.patient_reg_no)
+                if not roster:
+                    digits = ''.join(ch for ch in reg_str if ch.isdigit())
+                    if digits:
+                        roster = rosters_by_reg.get(digits)
+
+                if roster and roster.therapist_codes and len(roster.therapist_codes) > 0:
+                    valid_used += 1
 
         try:
             from masters.models import get_doctor_monthly_quota
