@@ -657,6 +657,207 @@ def _get_patient_visit_date(reg_val):
     return None
 
 
+def _ordinal_label(n: int) -> str:
+    n = int(n)
+    if 11 <= (n % 100) <= 13:
+        suffix = 'th'
+    else:
+        suffix = {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')
+    return f"{n}{suffix}"
+
+
+def _get_configured_vamanam_timings():
+    """
+    Return ordered list of active Vamanam timing names from VamanamTimingMaster.
+    - If VamanamTimingMaster has rows configured, strictly honor only is_active=True rows.
+    - If the table is empty (never configured), fall back to the 2 default timings
+      ['05:00 AM', '05:30 AM'] matching action='vamanam_timings' and get_vamanam_timings().
+    """
+    try:
+        from masters.models import VamanamTimingMaster
+        if VamanamTimingMaster.objects.exists():
+            qs = VamanamTimingMaster.objects.filter(is_active=True).order_by('display_order', 'timing_time')
+            timings = []
+            for t in qs:
+                name_str = (t.timing_name or '').strip()
+                if not name_str and t.timing_time:
+                    name_str = t.timing_time.strftime('%I:%M %p')
+                if name_str:
+                    timings.append(name_str)
+            return timings
+    except Exception as e:
+        print(f"[VAMANAM TIMINGS] Error reading VamanamTimingMaster: {e}")
+    return ['05:00 AM', '05:30 AM']
+
+
+def _get_vamanam_slot_usage_for_date(target_d, exclude_allocation_id=None):
+    """
+    Return (active_count, used_timings_list) of non-cancelled Vamanam therapies on `target_d`.
+    Counts active per-date Booking rows first so single-date cancellations immediately free
+    that date's Vamanam timing slot, plus any active TherapyAllocation covering `target_d`
+    that has no Booking rows on `target_d`.
+    """
+    if not target_d or TherapyAllocation is None:
+        return 0, []
+
+    from masters.models import TherapyMaster
+    from reshedule import VAMANAM_THERAPY_CODE
+
+    vamanam_codes = set(
+        TherapyMaster.objects.filter(is_vamanam=True).values_list('therapy_code', flat=True)
+    )
+    vamanam_codes.add(VAMANAM_THERAPY_CODE)
+
+    seen_alloc_ids = set()
+    used_timings = []
+
+    if Booking is not None:
+        alloc_vamanam_q = (
+            Q(allocation__therapy_code__in=vamanam_codes)
+            | Q(allocation__therapy_name__icontains='vamanam')
+        )
+        bk_qs = Booking.objects.filter(
+            date=target_d,
+        ).exclude(
+            status__iexact='cancelled'
+        ).filter(alloc_vamanam_q).select_related('allocation')
+        if exclude_allocation_id:
+            bk_qs = bk_qs.exclude(allocation_id=exclude_allocation_id)
+
+        for bk in bk_qs.order_by('id'):
+            if bk.allocation_id in seen_alloc_ids:
+                continue
+            seen_alloc_ids.add(bk.allocation_id)
+            vt = (
+                getattr(bk, 'vamanam_timing', None)
+                or getattr(bk.allocation, 'vamanam_timing', None)
+                or ''
+            ).strip()
+            if vt:
+                used_timings.append(vt)
+
+    direct_alloc_q = (
+        Q(therapy_code__in=vamanam_codes)
+        | Q(therapy_name__icontains='vamanam')
+    )
+    alloc_qs = TherapyAllocation.objects.filter(
+        from_date__lte=target_d,
+        to_date__gte=target_d,
+    ).exclude(
+        status__iexact='cancelled'
+    ).filter(direct_alloc_q)
+    if exclude_allocation_id:
+        alloc_qs = alloc_qs.exclude(id=exclude_allocation_id)
+
+    alloc_ids_with_any_booking_on_date = set()
+    if Booking is not None:
+        alloc_ids_with_any_booking_on_date = set(
+            Booking.objects.filter(
+                date=target_d,
+                allocation_id__in=alloc_qs.values_list('id', flat=True),
+            ).values_list('allocation_id', flat=True)
+        )
+
+    for alloc in alloc_qs.order_by('id'):
+        if alloc.id in seen_alloc_ids or alloc.id in alloc_ids_with_any_booking_on_date:
+            continue
+        seen_alloc_ids.add(alloc.id)
+        vt = (getattr(alloc, 'vamanam_timing', None) or '').strip()
+        if vt:
+            used_timings.append(vt)
+
+    return len(seen_alloc_ids), used_timings
+
+
+def _check_vamanam_timing_slot_availability(
+    from_date,
+    to_date=None,
+    *,
+    exclude_allocation_id=None,
+    min_active_date=None,
+):
+    """
+    Validate Vamanam timing capacity across `[from_date .. to_date]` against active
+    `VamanamTimingMaster` entries. If 2 timings exist and 2 active Vamanam treatments
+    are already booked on any checked date, returns `ok=False` with a clear
+    `"3rd Vamanam slot is not available..."` message.
+    """
+    timings = _get_configured_vamanam_timings()
+    max_timings = len(timings)
+    next_slot_ordinal = _ordinal_label(max_timings + 1)
+
+    if not from_date:
+        return {
+            'ok': True,
+            'max_timings': max_timings,
+            'timings': timings,
+            'count': 0,
+            'used_timings': [],
+            'available_timings': list(timings),
+            'blocked_dates': [],
+            'next_slot_ordinal': next_slot_ordinal,
+            'message': '',
+        }
+
+    end_date = to_date if (to_date and to_date >= from_date) else from_date
+    blocked_dates = []
+    max_count = 0
+    first_day_count = 0
+    first_day_used = []
+    any_day_used = set()
+
+    cur = from_date
+    while cur <= end_date:
+        if min_active_date is None or cur >= min_active_date:
+            cnt, used = _get_vamanam_slot_usage_for_date(
+                cur, exclude_allocation_id=exclude_allocation_id
+            )
+            if cur == from_date:
+                first_day_count = cnt
+                first_day_used = list(used)
+            for u in used:
+                any_day_used.add(u.lower())
+            if cnt > max_count:
+                max_count = cnt
+            if cnt >= max_timings:
+                blocked_dates.append(cur.isoformat())
+        cur += timedelta(days=1)
+
+    available_timings = [t for t in timings if t.lower() not in any_day_used]
+    if blocked_dates:
+        dates_str = ', '.join(blocked_dates)
+        if max_timings == 0:
+            msg = f"No Vamanam slot is available for {dates_str} (no active Vamanam timings configured)."
+        else:
+            msg = (
+                f"{next_slot_ordinal} Vamanam slot is not available for {dates_str} "
+                f"(only {max_timings} Vamanam timing(s) configured)."
+            )
+        return {
+            'ok': False,
+            'max_timings': max_timings,
+            'timings': timings,
+            'count': max(first_day_count, max_count),
+            'used_timings': first_day_used,
+            'available_timings': available_timings,
+            'blocked_dates': blocked_dates,
+            'next_slot_ordinal': next_slot_ordinal,
+            'message': msg,
+        }
+
+    return {
+        'ok': True,
+        'max_timings': max_timings,
+        'timings': timings,
+        'count': first_day_count,
+        'used_timings': first_day_used,
+        'available_timings': available_timings,
+        'blocked_dates': [],
+        'next_slot_ordinal': next_slot_ordinal,
+        'message': '',
+    }
+
+
 @csrf_exempt
 def therapy_entry(request):
     """
@@ -1130,6 +1331,33 @@ def therapy_entry(request):
                             'error': 'timeslot_required',
                             'message': 'Time slot is mandatory for this treatment. Please select a time slot.'
                         }, status=400)
+
+                # Validate Vamanam timing capacity on update before mutating allocation
+                try:
+                    from reshedule import is_vamanam_treatment
+                    eff_code = payload.get('therapy_code', allocation.therapy_code)
+                    eff_name = payload.get('therapy_name', allocation.therapy_name)
+                    eff_from = parse_date(payload.get('from_date') or '') if payload.get('from_date') else allocation.from_date
+                    eff_to = parse_date(payload.get('to_date') or '') if payload.get('to_date') else allocation.to_date
+                    if not is_nurse and is_vamanam_treatment(eff_name, eff_code) and eff_from and eff_to:
+                        _, first_ed_date = _schedule_lock_upto_date()
+                        vam_check = _check_vamanam_timing_slot_availability(
+                            eff_from,
+                            eff_to,
+                            exclude_allocation_id=allocation.id,
+                            min_active_date=first_ed_date,
+                        )
+                        if not vam_check['ok']:
+                            return JsonResponse({
+                                'error': 'vamanam_timing_slot_unavailable',
+                                'message': vam_check['message'],
+                                'max_timings': vam_check['max_timings'],
+                                'count': vam_check['count'],
+                                'blocked_dates': vam_check['blocked_dates'],
+                                'next_slot_ordinal': vam_check['next_slot_ordinal'],
+                            }, status=400)
+                except Exception as vam_upd_err:
+                    print(f"[VAMANAM UPDATE VALIDATION] Error: {vam_upd_err}")
 
                 # Update therapy details
                 therapy_name_changed = False
@@ -1759,6 +1987,28 @@ def therapy_entry(request):
                         'message': 'Time slot is mandatory for this treatment. Please select a time slot.'
                     }, status=400)
 
+                # Validate Vamanam timing slot availability against VamanamTimingMaster capacity
+                if not is_nurse:
+                    try:
+                        from reshedule import is_vamanam_treatment
+                        if is_vamanam_treatment(therapy_name_val, therapy_code_val):
+                            vam_check = _check_vamanam_timing_slot_availability(
+                                fdate,
+                                tdate,
+                                min_active_date=lock_upto_date + timedelta(days=1),
+                            )
+                            if not vam_check['ok']:
+                                return JsonResponse({
+                                    'error': 'vamanam_timing_slot_unavailable',
+                                    'message': vam_check['message'],
+                                    'max_timings': vam_check['max_timings'],
+                                    'count': vam_check['count'],
+                                    'blocked_dates': vam_check['blocked_dates'],
+                                    'next_slot_ordinal': vam_check['next_slot_ordinal'],
+                                }, status=400)
+                    except Exception as vam_alloc_err:
+                        print(f"[VAMANAM ALLOCATE VALIDATION] Error: {vam_alloc_err}")
+
                 # room resolution (optional)
                 room_obj = None
                 room_no = payload.get('room_no') or payload.get('room')
@@ -2347,7 +2597,9 @@ def therapy_entry(request):
     if action == 'vamanam_timings':
         from masters.models import VamanamTimingMaster
         timings = []
+        has_configured = False
         try:
+            has_configured = VamanamTimingMaster.objects.exists()
             qs = VamanamTimingMaster.objects.filter(is_active=True).order_by('display_order', 'timing_time')
             for t in qs:
                 name_str = t.timing_name or (t.timing_time.strftime('%I:%M %p') if t.timing_time else '')
@@ -2359,7 +2611,7 @@ def therapy_entry(request):
                 })
         except Exception as e:
             print(f"Error fetching vamanam timings: {e}")
-        if not timings:
+        if not timings and not has_configured:
             timings = [
                 {'id': 1, 'timing_name': '05:00 AM', 'display_order': 1, 'timing_time': '05:00'},
                 {'id': 2, 'timing_name': '05:30 AM', 'display_order': 2, 'timing_time': '05:30'}
@@ -2369,21 +2621,28 @@ def therapy_entry(request):
     # vamanam_count_for_date
     if action == 'vamanam_count_for_date':
         target_d = parse_date(request.GET.get('date') or '')
-        count = 0
-        if target_d and TherapyAllocation is not None:
-            try:
-                from reshedule import VAMANAM_THERAPY_CODE
-                count = TherapyAllocation.objects.filter(
-                    from_date__lte=target_d,
-                    to_date__gte=target_d
-                ).exclude(
-                    status='cancelled'
-                ).filter(
-                    Q(therapy_code=VAMANAM_THERAPY_CODE) | Q(therapy_name__icontains='vamanam')
-                ).values('patient_id').distinct().count()
-            except Exception as e:
-                print(f"Error calculating vamanam count: {e}")
-        return JsonResponse({'count': count})
+        to_d = parse_date(request.GET.get('to_date') or '') or target_d
+        exclude_alloc_raw = (request.GET.get('exclude_allocation_id') or '').strip()
+        exclude_alloc_id = int(exclude_alloc_raw) if exclude_alloc_raw.isdigit() else None
+        try:
+            info = _check_vamanam_timing_slot_availability(
+                target_d,
+                to_d,
+                exclude_allocation_id=exclude_alloc_id,
+            )
+            return JsonResponse({
+                'count': info['count'],
+                'max_timings': info['max_timings'],
+                'used_timings': info['used_timings'],
+                'available_timings': info['available_timings'],
+                'is_full': not info['ok'],
+                'blocked_dates': info['blocked_dates'],
+                'next_slot_ordinal': info['next_slot_ordinal'],
+                'message': info['message'],
+            })
+        except Exception as e:
+            print(f"Error calculating vamanam count: {e}")
+            return JsonResponse({'count': 0, 'max_timings': 2, 'is_full': False, 'message': ''})
 
     # allocation_status (per-allocation bookings)
     if action == 'allocation_status':
@@ -4236,6 +4495,19 @@ def allocate_therapy(request):
                         {
                             "error": "vamanam_slot_required",
                             "message": f"Vamanam treatments are strictly restricted to Vamanam slots ({', '.join(vam_slots)}). Selected slot {slot_time_str} is not allowed.",
+                        },
+                        status=400,
+                    )
+                vam_check = _check_vamanam_timing_slot_availability(from_date, to_date)
+                if not vam_check['ok']:
+                    return JsonResponse(
+                        {
+                            "error": "vamanam_timing_slot_unavailable",
+                            "message": vam_check['message'],
+                            "max_timings": vam_check['max_timings'],
+                            "count": vam_check['count'],
+                            "blocked_dates": vam_check['blocked_dates'],
+                            "next_slot_ordinal": vam_check['next_slot_ordinal'],
                         },
                         status=400,
                     )
