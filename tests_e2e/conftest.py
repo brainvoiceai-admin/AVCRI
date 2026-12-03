@@ -37,6 +37,37 @@ def pytest_runtest_makereport(item, call):
     setattr(item, f"rep_{rep.when}", rep)
 
 
+@pytest.fixture(scope="session")
+def django_db_modify_db_settings(
+    django_db_modify_db_settings_parallel_suffix,
+    tmp_path_factory,
+):
+    """
+    Use an isolated temporary file-backed SQLite test database for Playwright E2E runs.
+
+    pytest-django's `live_server` uses Django's `ThreadedWSGIServer`. When SQLite runs
+    in-memory (`:memory:` / `file:memorydb_default?mode=memory&cache=shared`), Django
+    passes a SINGLE `sqlite3.Connection` via `connections_override` to every concurrent
+    HTTP worker thread. Concurrent browser AJAX requests (`Promise.all`, parallel table
+    refreshes) then race on that shared C-level connection (`sqlite3.InterfaceError`,
+    `IndexError` in `compiler.apply_converters`, spurious 401 session-load failures).
+
+    With a temporary file-backed SQLite DB (`is_in_memory_db() == False`), `live_server`
+    leaves `connections_override` empty so every HTTP worker thread opens its own
+    independent SQLite connection (WAL mode + 30s busy timeout), eliminating thread
+    races while remaining strictly isolated from the repository's `db.sqlite3`.
+    """
+    e2e_db_path = tmp_path_factory.mktemp("e2e_db") / "test_avcri_e2e.sqlite3"
+    db_cfg = django_settings.DATABASES["default"]
+    db_cfg.setdefault("TEST", {})["NAME"] = str(e2e_db_path)
+    options = db_cfg.setdefault("OPTIONS", {})
+    options.setdefault("timeout", 30)
+    options.setdefault(
+        "init_command",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=30000;",
+    )
+
+
 @pytest.fixture(autouse=True)
 def e2e_django_settings(settings):
     """
@@ -74,6 +105,10 @@ def verify_isolated_test_database(db):
 
     assert "sqlite3" in db_engine, f"Expected SQLite test DB, got engine={db_engine!r}"
     assert db_name, "Test database NAME must not be empty"
+    assert not connection.is_in_memory_db(), (
+        "E2E tests must use a temporary file-backed SQLite DB so ThreadedWSGIServer "
+        "does not share a single sqlite3.Connection across concurrent request threads"
+    )
 
     # Reject any direct path or URI pointing at development db.sqlite3 (case-insensitive on Windows)
     if not db_name.startswith("file:") and db_name != ":memory:":
@@ -167,6 +202,9 @@ def e2e_page(request, browser, live_server):
       Playwright traces.
     - Saves screenshot, trace zip, and error log under `test-results/e2e/` ONLY on failure.
     """
+    assert not live_server.thread.connections_override, (
+        "live_server must not share a single SQLite connection across HTTP worker threads"
+    )
     allowed_origin = urlparse(live_server.url)
     allowed_netloc = allowed_origin.netloc  # e.g. "localhost:54321"
 
