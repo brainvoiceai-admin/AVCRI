@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - '**'
+  workflow_dispatch:
 
 jobs:
   test:
@@ -40,3 +41,48 @@ jobs:
           SECRET_KEY: test-secret-key-for-ci
         run: |
           pytest -v
+
+  e2e:
+    name: Run Playwright E2E Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install System Dependencies (for pyodbc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unixodbc-dev
+
+      - name: Install Python & Playwright Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install pytest pytest-django playwright==1.51.0
+
+      - name: Install Playwright Chromium & OS Dependencies
+        run: python -m playwright install --with-deps chromium
+
+      - name: Run Playwright E2E Tests
+        env:
+          DJANGO_SETTINGS_MODULE: AVCRI.settings
+          SECRET_KEY: test-secret-key-for-ci
+        run: |
+          pytest -c pytest_e2e.ini -v --tb=short
+
+      - name: Upload E2E Failure Artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-failures
+          path: test-results/e2e/
+          if-no-files-found: ignore
+          retention-days: 7
