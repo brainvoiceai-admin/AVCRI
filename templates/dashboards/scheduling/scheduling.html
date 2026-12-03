@@ -1899,6 +1899,23 @@
                                 div.appendChild(slotBadge);
                             }
 
+                            if (cell.change_reason) {
+                                const reasonBadge = document.createElement('div');
+                                reasonBadge.innerText = cell.change_reason;
+                                reasonBadge.title = cell.change_detail || cell.change_reason;
+                                reasonBadge.style.fontSize = '10px';
+                                reasonBadge.style.color = '#6d28d9';
+                                reasonBadge.style.fontWeight = '600';
+                                reasonBadge.style.marginBottom = '3px';
+                                reasonBadge.style.marginLeft = (cellSlot && cellSlot !== row.slot) ? '4px' : '0';
+                                reasonBadge.style.background = '#f3e8ff';
+                                reasonBadge.style.border = '1px solid #ddd6fe';
+                                reasonBadge.style.borderRadius = '3px';
+                                reasonBadge.style.padding = '1px 5px';
+                                reasonBadge.style.display = 'inline-block';
+                                div.appendChild(reasonBadge);
+                            }
+
                             cell.therapists.forEach((t, index) => {
                                 const span = document.createElement('div');
                                 span.className = 'cont-therapist-pill';

@@ -611,8 +611,26 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                         print(f"[DEBUG Reschedule] Alternate slot {sv} WITHOUT continuity failed: {reason2}")
                 
                 if allocated_here:
+                    if create_bookings and booking.timeslot_id:
+                        try:
+                            TherapistBooking.objects.filter(
+                                visit=allocation,
+                                date=target_date,
+                                status='BOOKED',
+                            ).exclude(time_slot_id=booking.timeslot_id).delete()
+                        except Exception:
+                            pass
                     continue
                 else:
+                    if create_bookings:
+                        try:
+                            TherapistBooking.objects.filter(
+                                visit=allocation,
+                                date=target_date,
+                                status='BOOKED',
+                            ).delete()
+                        except Exception:
+                            pass
                     print(f"[DEBUG Reschedule] [FAIL] All alternate slots failed (both WITH and WITHOUT continuity). Original failure reason: {reason}")
                 # else fall through to return original failure reason task
             # Preferred failed and no fallback succeeded -> include the failure task (task contains reason)

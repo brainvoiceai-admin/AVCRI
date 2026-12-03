@@ -978,8 +978,8 @@ def therapy_entry(request):
                                     any_success = True
                                     # Exclude bookings marked as 'failed' by the algorithm
                                     # (e.g. insufficient therapists) — do NOT override their status
-                                    Booking.objects.filter(allocation=allocation, date=d).exclude(status='failed').update(status='scheduled')
-                                    BookingItem.objects.filter(booking__allocation=allocation, booking__date=d).exclude(status='failed').update(status='scheduled')
+                                    from allocation_engine.core.primitives.booking_persistence import finalize_complete_bookings_for_date
+                                    finalize_complete_bookings_for_date(allocation, d, include_failed=False)
                                 else:
                                     reason = None
                                     if isinstance(tasks, list):
@@ -1396,9 +1396,8 @@ def therapy_entry(request):
                                 failed_tasks = [t for t in tasks if t.get('status') == 'FAILED']
                                 if booked_tasks and not failed_tasks:
                                     any_success = True
-                                    # Exclude bookings marked as 'failed' by the algorithm
-                                    Booking.objects.filter(allocation=allocation, date=d).exclude(status='failed').update(status='scheduled')
-                                    BookingItem.objects.filter(booking__allocation=allocation, booking__date=d).exclude(status='failed').update(status='scheduled')
+                                    from allocation_engine.core.primitives.booking_persistence import finalize_complete_bookings_for_date
+                                    finalize_complete_bookings_for_date(allocation, d, include_failed=False)
                                 elif failed_tasks:
                                     # If any failed, mark as failed and store exact reason for dashboard
                                     reason = failed_tasks[0].get('reason', 'unknown')
@@ -1547,9 +1546,8 @@ def therapy_entry(request):
                                     failed_tasks = [t for t in tasks if t.get('status') == 'FAILED']
                                     if booked_tasks and not failed_tasks:
                                         date_change_success = True
-                                        # Exclude bookings marked as 'failed' by the algorithm
-                                        Booking.objects.filter(allocation=allocation, date=d).exclude(status='failed').update(status='scheduled')
-                                        BookingItem.objects.filter(booking__allocation=allocation, booking__date=d).exclude(status='failed').update(status='scheduled')
+                                        from allocation_engine.core.primitives.booking_persistence import finalize_complete_bookings_for_date
+                                        finalize_complete_bookings_for_date(allocation, d, include_failed=False)
                                         
                                         # Allocate nurses for nurse treatments
                                         try:
@@ -4544,6 +4542,35 @@ def allocate_therapy(request):
         return JsonResponse({"error": "server_error", "details": str(exc)}, status=500)
 
 
+def _has_required_therapists_for_display(booking, therapy_req):
+    """
+    Ensure a scheduled non-nurse booking has at least `req_total` therapists assigned
+    (preventing under-staffed or zero-therapist bookings from showing on the schedule).
+    """
+    req_total = int((therapy_req or {}).get("total", 1) or 0)
+    if req_total <= 0:
+        return False
+    assigned_codes = {
+        a.therapist.therapist_code
+        for a in booking.assignments.all()
+        if getattr(a, "therapist", None) and getattr(a, "status", "assigned") == "assigned"
+    }
+    if len(assigned_codes) >= req_total:
+        return True
+    if not assigned_codes and booking.allocation_id and booking.date and booking.timeslot_id:
+        from Patient.models import TherapistBooking
+        tb_codes = set(
+            TherapistBooking.objects.filter(
+                visit_id=booking.allocation_id,
+                date=booking.date,
+                time_slot_id=booking.timeslot_id,
+                status="BOOKED",
+            ).values_list("therapist__therapist_code", flat=True)
+        )
+        return len({c for c in tb_codes if c}) >= req_total
+    return False
+
+
 @scheduling_access_required
 def scheduling_dashboard(request):
     """
@@ -4699,10 +4726,10 @@ def scheduling_dashboard(request):
             is_nurse = is_nurse_treatment(booking.allocation.therapy_code, booking.allocation.therapy_name)
             therapy_req = therapist_requirements(booking.allocation)
             
-            # Skip zero-therapist therapies (not nurse treatments) - they appear only in prescription PDF
-            if not is_nurse and therapy_req.get("total", 1) == 0:
-                continue  # Skip from scheduled list
-            
+            # Skip zero-therapist or under-staffed non-nurse therapies from scheduled list
+            if not is_nurse and not _has_required_therapists_for_display(booking, therapy_req):
+                continue
+
             if is_nurse:
                 nurse_bookings.append(booking)
             else:
@@ -4718,9 +4745,9 @@ def scheduling_dashboard(request):
             is_nurse = is_nurse_treatment(booking.allocation.therapy_code, booking.allocation.therapy_name)
             therapy_req = therapist_requirements(booking.allocation)
 
-            # Skip zero-therapist therapies (not nurse treatments) - they appear only in prescription PDF
-            if not is_nurse and therapy_req.get("total", 1) == 0:
-                continue  # Skip from scheduled list
+            # Skip zero-therapist or under-staffed non-nurse therapies from scheduled list
+            if not is_nurse and not _has_required_therapists_for_display(booking, therapy_req):
+                continue
 
             if is_nurse:
                 nurse_bookings_list.append(booking)
@@ -4904,7 +4931,7 @@ def user_therapy_entry_dashboard(request):
     for booking in scheduled_bookings:
         is_nurse = is_nurse_treatment(booking.allocation.therapy_code, booking.allocation.therapy_name)
         therapy_req = therapist_requirements(booking.allocation)
-        if not is_nurse and therapy_req.get("total", 1) == 0:
+        if not is_nurse and not _has_required_therapists_for_display(booking, therapy_req):
             continue
         if is_nurse:
             nurse_bookings_list.append(booking)
@@ -5159,7 +5186,7 @@ def doctor_patients_therapy_dashboard(request):
     for booking in scheduled_bookings:
         is_nurse = is_nurse_treatment(booking.allocation.therapy_code, booking.allocation.therapy_name)
         therapy_req = therapist_requirements(booking.allocation)
-        if not is_nurse and therapy_req.get('total', 1) == 0:
+        if not is_nurse and not _has_required_therapists_for_display(booking, therapy_req):
             continue
         if is_nurse:
             nurse_bookings_list.append(booking)
@@ -5809,9 +5836,12 @@ def get_therapy_data_api(request):
                     # Keep them for 'allocated' status (used by prescription PDF) and 'draft'/'all'
                     # Note: 'allocated' status is used by prescription PDF which needs zero-therapist therapies
                     # The therapy scheduling dashboard uses 'scheduled' status, not 'allocated'
-                    if status_filter in ('scheduled', 'failed'):
+                    if status_filter == 'failed':
                         if not is_nurse and therapy_req.get("total", 1) == 0:
-                            continue  # Skip zero-therapist therapies from scheduled/failed lists
+                            continue  # Skip zero-therapist therapies from failed list
+                    elif status_filter == 'scheduled':
+                        if not is_nurse and not _has_required_therapists_for_display(booking, therapy_req):
+                            continue  # Skip zero-therapist or under-staffed bookings from scheduled list
                     
                     # For draft/all, include zero-therapist therapies
                     # Get assigned therapists for this booking
@@ -6984,9 +7014,10 @@ def reschedule_all_failed_api(request):
                     if success_tasks:
                         allocation.status = 'allocated'
                         allocation.save(update_fields=['status'])
-                        # Ensure bookings for this date are marked scheduled
+                        # Ensure bookings with complete therapists are marked scheduled
                         try:
-                            Booking.objects.filter(allocation=allocation, date=filter_date).update(status='scheduled')
+                            from allocation_engine.core.primitives.booking_persistence import finalize_complete_bookings_for_date
+                            finalize_complete_bookings_for_date(allocation, filter_date, include_failed=True)
                         except Exception:
                             pass
 

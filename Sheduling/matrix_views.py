@@ -30,7 +30,8 @@ ALL_SUB_REASONS = {
         "1. Occupied as Primary: Assigned to another patient as their regular therapist (because they were that patient's prior continuity therapist).",
         "2. Assigned Newly: Assigned to another patient as a new allocation.",
         "3. Assigned as Substitute: Covered another patient's session as an emergency/leave substitute.",
-        "4. Occupied as Bathing: Assigned as a bathing therapist to another patient at this slot."
+        "4. Occupied as Bathing: Assigned as a bathing therapist to another patient at this slot.",
+        "5. VIP Preemption / Auto-Reschedule: Reassigned to a VIP patient (SCH_REQ_067); displaced session was reassigned or automatically rescheduled."
     ],
     'red': [
         "1. Algorithm Slot Mismatch: Patient's treatment was shifted to a slot where the therapist was free, but preference/load-balancing picked someone else.",
@@ -349,6 +350,70 @@ def continuity_matrix_api(request):
             ).values_list('allocation_id', 'created_at__date')
             for aid, adate in alloc_changes:
                 manual_override_allocs.add((aid, adate))
+        except Exception:
+            pass
+
+        # VIP preemption displacement & auto-reschedule logs
+        vip_displacement_map = defaultdict(dict)  # (visit_key, date) -> {therapist_id: info_dict}
+        visit_vip_reschedule_map = {}  # (visit_key, date) -> info_dict
+        try:
+            vip_logs = SchedulingAuditLog.objects.filter(
+                schedule_date__range=[from_date, to_date],
+                change_type__in=['reschedule', 'allocation_change'],
+            ).select_related('booking').order_by('created_at')
+            for sa in vip_logs:
+                b_state = sa.before_state if isinstance(sa.before_state, dict) else {}
+                is_vip_preempt = bool(b_state.get('vip_preemption')) or ('vip' in (sa.reason or '').lower())
+                if not is_vip_preempt:
+                    continue
+                v_key = sa.allocation_id or (sa.booking.allocation_id if sa.booking else None)
+                if not v_key:
+                    continue
+                info = {
+                    'reason': sa.reason or '',
+                    'auto_rescheduled': bool(b_state.get('auto_rescheduled') or sa.change_type == 'reschedule'),
+                    'old_slot_id': b_state.get('old_slot_id'),
+                    'old_slot_label': b_state.get('old_slot_label') or sa.time_slot_label or '',
+                    'vip_patient_name': b_state.get('vip_patient_name') or '',
+                    'vip_patient_reg_no': b_state.get('vip_patient_reg_no') or '',
+                    'replaced_code': sa.replaced_therapist_code or '',
+                }
+                visit_vip_reschedule_map[(v_key, sa.schedule_date)] = info
+                if sa.replaced_therapist_code and sa.replaced_therapist_code in therapist_code_to_id:
+                    rep_tid = therapist_code_to_id[sa.replaced_therapist_code]
+                    vip_displacement_map[(v_key, sa.schedule_date)][rep_tid] = info
+        except Exception:
+            pass
+
+        try:
+            vip_hist_qs = BookingRescheduleHistory.objects.filter(
+                after_date__range=[from_date, to_date],
+                reason__icontains='VIP',
+            ).select_related('before_slot', 'after_slot').order_by('rescheduled_at')
+            for rh in vip_hist_qs:
+                v_key = rh.allocation_id
+                if not v_key:
+                    continue
+                old_slot_label = (
+                    rh.before_slot.slot_time.strftime('%I:%M %p')
+                    if rh.before_slot and getattr(rh.before_slot, 'slot_time', None)
+                    else ''
+                )
+                info = visit_vip_reschedule_map.get((v_key, rh.after_date)) or {
+                    'reason': rh.reason or '',
+                    'auto_rescheduled': True,
+                    'old_slot_id': rh.before_slot_id,
+                    'old_slot_label': old_slot_label,
+                    'vip_patient_name': '',
+                    'vip_patient_reg_no': '',
+                    'replaced_code': '',
+                }
+                visit_vip_reschedule_map[(v_key, rh.after_date)] = info
+                for bt in (rh.before_therapists or []):
+                    bcode = bt.get('code') if isinstance(bt, dict) else None
+                    if bcode and bcode in therapist_code_to_id:
+                        rep_tid = therapist_code_to_id[bcode]
+                        vip_displacement_map[(v_key, rh.after_date)].setdefault(rep_tid, info)
         except Exception:
             pass
 
@@ -717,7 +782,51 @@ def continuity_matrix_api(request):
                                     'sub_notes': f'Previous therapist {m_name} on scheduled regular weekly off day ({day_name}).'
                                 })
                             else:
-                                # 2. Check if occupied elsewhere at this slot (Purple)
+                                # 2. Check VIP preemption displacement / auto-reschedule first
+                                vip_info = vip_displacement_map.get((visit_key, date_obj), {}).get(m_id)
+                                if vip_info:
+                                    old_sid = vip_info.get('old_slot_id') or curr_time_slot_id
+                                    old_slot_label = vip_info.get('old_slot_label') or curr_slot_label
+                                    vip_label = vip_info.get('vip_patient_name') or ''
+                                    if vip_label and vip_info.get('vip_patient_reg_no'):
+                                        vip_label = f"{vip_label} ({vip_info['vip_patient_reg_no']})"
+                                    if not vip_label:
+                                        vip_slot_asgns = [
+                                            oa for oa in therapist_slot_assignments[date_obj].get(old_sid, {}).get(m_id, [])
+                                            if oa['visit_key'] != visit_key
+                                        ]
+                                        if vip_slot_asgns:
+                                            voa = vip_slot_asgns[0]
+                                            vip_label = f"{voa.get('patient_name') or 'VIP Patient'} ({voa.get('patient_reg_no') or '—'})"
+                                        else:
+                                            vip_label = 'VIP Patient'
+
+                                    auto_resch = bool(vip_info.get('auto_rescheduled')) or (old_slot_label and old_slot_label != curr_slot_label)
+                                    if auto_resch:
+                                        missing_explanations.append({
+                                            'm_id': m_id,
+                                            'm_name': m_name,
+                                            'is_bathing': m_is_b,
+                                            'status': 'purple',
+                                            'sub_code': 'vip_preemption_rescheduled',
+                                            'sub_title': 'VIP Preemption — Auto-Rescheduled',
+                                            'sub_detail': '5. VIP Preemption / Auto-Reschedule: Reassigned to a VIP patient (SCH_REQ_067); displaced session was reassigned or automatically rescheduled.',
+                                            'sub_notes': f"Previous therapist {m_name} was reassigned to VIP patient ({vip_label}) at {old_slot_label}; session was automatically rescheduled to {curr_slot_label}."
+                                        })
+                                    else:
+                                        missing_explanations.append({
+                                            'm_id': m_id,
+                                            'm_name': m_name,
+                                            'is_bathing': m_is_b,
+                                            'status': 'purple',
+                                            'sub_code': 'vip_preemption_reassigned',
+                                            'sub_title': 'VIP Preemption Reassignment',
+                                            'sub_detail': '5. VIP Preemption / Auto-Reschedule: Reassigned to a VIP patient (SCH_REQ_067); displaced session was reassigned or automatically rescheduled.',
+                                            'sub_notes': f"Previous therapist {m_name} was reassigned to VIP patient ({vip_label}) at {curr_slot_label}; session received an available replacement therapist."
+                                        })
+                                    continue
+
+                                # 3. Check if occupied elsewhere at this slot (Purple)
                                 other_asgns = therapist_slot_assignments[date_obj][curr_time_slot_id].get(m_id, [])
                                 other_filtered = [oa for oa in other_asgns if oa['visit_key'] != visit_key]
                                 
@@ -895,12 +1004,22 @@ def continuity_matrix_api(request):
                             therapist_list.append(t_data)
 
                         prev_session_set = curr_set
-                        
-                        row['cells'][d_str] = {
+
+                        cell_vip_info = visit_vip_reschedule_map.get((visit_key, date_obj))
+                        cell_payload = {
                             'therapists': therapist_list,
                             'status': 'active',
                             'slot': curr_data.get('slot_key', '')
                         }
+                        if cell_vip_info:
+                            is_auto_resch_cell = bool(cell_vip_info.get('auto_rescheduled'))
+                            cell_payload['change_reason'] = (
+                                'VIP Preemption — Auto-Rescheduled'
+                                if is_auto_resch_cell
+                                else 'VIP Preemption Reassignment'
+                            )
+                            cell_payload['change_detail'] = cell_vip_info.get('reason') or cell_payload['change_reason']
+                        row['cells'][d_str] = cell_payload
                     
                     rows.append(row)
             

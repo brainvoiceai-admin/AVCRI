@@ -746,7 +746,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         if continuity_assigned and isinstance(continuity_assigned, dict):
             print(f"[CONTINUITY PASS2] Booking {booking_id}: ENTERING continuity_assigned block!")
             # PASS 2: Use continuity therapists from PASS 1 and fill remaining slots
-            assigned_continuity = continuity_assigned.get('assigned_therapists', [])
+            assigned_continuity = list(continuity_assigned.get('assigned_therapists', []))
             remaining_req = dict(continuity_assigned.get('remaining_requirements', therapy_req))
             if 'therapy_code' not in remaining_req or not remaining_req['therapy_code']:
                 remaining_req['therapy_code'] = therapy_req.get('therapy_code') or getattr(allocation, 'therapy_code', None)
@@ -754,6 +754,38 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 remaining_req['therapy_name'] = therapy_req.get('therapy_name') or getattr(allocation, 'therapy_name', None) or therapy_name
             result_bath_assigned = continuity_assigned.get('bath_assigned', None)
             result_senior_therapist = continuity_assigned.get('senior_therapist', None)
+
+            # Drop any Pass-1 therapist that was displaced to another active allocation
+            # (e.g. via VIP preemption) between Pass 1 and Pass 2.
+            if create_bookings and allocate_slot is not None and assigned_continuity:
+                kept_continuity = []
+                for t_cont in assigned_continuity:
+                    taken_by_other = TherapistBooking.objects.filter(
+                        therapist=t_cont,
+                        date=target_date,
+                        time_slot=allocate_slot,
+                        status='BOOKED',
+                    ).exclude(visit=allocation).exclude(visit__status='cancelled').exists()
+                    if taken_by_other:
+                        print(f"[CONTINUITY PASS2] Pass-1 therapist {getattr(t_cont, 'therapist_code', '?')} was reassigned to another active allocation; dropping from continuity")
+                        if result_bath_assigned == t_cont:
+                            result_bath_assigned = None
+                        if result_senior_therapist == t_cont:
+                            result_senior_therapist = None
+                        remaining_req['total'] = int(remaining_req.get('total', 0) or 0) + 1
+                        t_grade = get_therapist_grade_name(t_cont)
+                        grade_key_map = {
+                            "Super Senior Therapist": "super_senior",
+                            "Senior Therapist": "senior",
+                            "Junior Therapist": "junior",
+                            "Trainee Therapist": "trainee",
+                        }
+                        g_key = grade_key_map.get(t_grade)
+                        if g_key:
+                            remaining_req[g_key] = int(remaining_req.get(g_key, 0) or 0) + 1
+                    else:
+                        kept_continuity.append(t_cont)
+                assigned_continuity = kept_continuity
             
             print(f"[CONTINUITY PASS2] Booking {booking.pk}: Using {len(assigned_continuity)} continuity therapists from PASS 1, filling {remaining_req.get('total', 0)} remaining slots")
             print(f"[CONTINUITY PASS2]   Continuity therapists from PASS 1: {[getattr(t, 'therapist_code', 'UNKNOWN') for t in assigned_continuity]}")
@@ -1493,16 +1525,22 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 if preferred_roster_info and needs_bath_flag:
                     try:
                         from Sheduling.preferred_therapist_service import pick_bathing_therapist_from_roster
-                        roster_bath, _ = pick_bathing_therapist_from_roster(preferred_roster_info, target_date, slot_master or allocate_slot, exclude_visit_id=allocation.id)
+                        roster_bath, _ = pick_bathing_therapist_from_roster(
+                            preferred_roster_info,
+                            target_date,
+                            slot_master or allocate_slot,
+                            exclude_visit_id=allocation.id,
+                            therapy_name=therapy_name,
+                        )
                     except Exception:
                         roster_bath = None
 
                 preferred_bathing_therapist = None
-                if bath_assigned_from_pass1 and bath_assigned_from_pass1 in assigned_therapists:
-                    preferred_bathing_therapist = bath_assigned_from_pass1
-                elif roster_bath and roster_bath in assigned_therapists:
+                if roster_bath and roster_bath in assigned_therapists:
                     preferred_bathing_therapist = roster_bath
                     print(f"[DEBUG] Special treatment: Using designated preferred roster bathing therapist {preferred_bathing_therapist.therapist_code}")
+                elif bath_assigned_from_pass1 and bath_assigned_from_pass1 in assigned_therapists:
+                    preferred_bathing_therapist = bath_assigned_from_pass1
                 elif previous_bathing_therapist and previous_bathing_therapist in assigned_therapists:
                     preferred_bathing_therapist = previous_bathing_therapist
                 
@@ -1626,17 +1664,23 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 if preferred_roster_info and needs_bath_flag:
                     try:
                         from Sheduling.preferred_therapist_service import pick_bathing_therapist_from_roster
-                        roster_bath, _ = pick_bathing_therapist_from_roster(preferred_roster_info, target_date, slot_master or allocate_slot, exclude_visit_id=allocation.id)
+                        roster_bath, _ = pick_bathing_therapist_from_roster(
+                            preferred_roster_info,
+                            target_date,
+                            slot_master or allocate_slot,
+                            exclude_visit_id=allocation.id,
+                            therapy_name=therapy_name,
+                        )
                     except Exception:
                         roster_bath = None
 
-                if bath_assigned_from_pass1 and bath_assigned_from_pass1 in assigned_therapists:
+                if roster_bath and roster_bath in assigned_therapists:
+                    bath_assigned = roster_bath
+                    print(f"[FINAL_ALLOC] ✓ Using designated preferred roster bathing therapist: {bath_assigned.therapist_code} for patient {patient_id}")
+                elif bath_assigned_from_pass1 and bath_assigned_from_pass1 in assigned_therapists:
                     # PASS 1 chose the first-day bathing therapist (or designated from roster) - keep them
                     bath_assigned = bath_assigned_from_pass1
                     print(f"[DEBUG] ✓ Using PASS 1 bathing therapist {bath_assigned.therapist_code} for patient {patient_id} (first-day continuity)")
-                elif roster_bath and roster_bath in assigned_therapists:
-                    bath_assigned = roster_bath
-                    print(f"[FINAL_ALLOC] ✓ Using designated preferred roster bathing therapist: {bath_assigned.therapist_code} for patient {patient_id}")
                 elif previous_bathing_therapist and previous_bathing_therapist in assigned_therapists:
                     # Fallback: previous day's bathing therapist (e.g. when PASS 1 didn't assign or that therapist not in list)
                     if bath_assigned != previous_bathing_therapist:
@@ -2216,11 +2260,20 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                     status='BOOKED'
                                 ).first()
                                 if tb_obj:
+                                    # Never steal a TherapistBooking that belongs to another active allocation
+                                    if (
+                                        tb_obj.visit_id is not None
+                                        and tb_obj.visit_id != allocation.id
+                                        and getattr(tb_obj.visit, 'status', None) != 'cancelled'
+                                    ):
+                                        print(f"[CONTINUITY PASS2] ✗ TherapistBooking pk={tb_obj.pk} for {t.therapist_code} belongs to active allocation {tb_obj.visit_id} — not stealing")
+                                        assigned_therapists = [at for at in assigned_therapists if at != t]
+                                        continue
                                     # Update is_bathing if needed
                                     if is_bath_for_t and hasattr(tb_obj, 'is_bathing') and not tb_obj.is_bathing:
                                         tb_obj.is_bathing = True
                                         tb_obj.save(update_fields=['is_bathing'])
-                                    # Update visit FK if needed
+                                    # Update visit FK if needed (only when unclaimed or cancelled)
                                     if tb_obj.visit_id != allocation.id:
                                         tb_obj.visit = allocation
                                         tb_obj.save(update_fields=['visit'])
@@ -2259,6 +2312,12 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                 tb_objs.append(tb_obj)
                         else:
                             tb_objs.append(SimpleNamespace(therapist_code=getattr(t,'therapist_code',str(t)), is_bathing=is_bath_for_t))
+
+                    # Enforce strict required therapist count inside the transaction before creating assignments
+                    if req_total > 0 and len(assigned_therapists) < req_total:
+                        raise RuntimeError(
+                            f"insufficient_therapists_available: only {len(assigned_therapists)}/{req_total} therapists available"
+                        )
 
                     # Clean up any extra TherapistBooking rows for this allocation/date/slot
                     # that are not part of the final assigned_therapists list. This prevents
@@ -2339,6 +2398,9 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                     therapist=therapist_obj,
                                     booking_date=target_date,
                                     booking_timeslot=slot_master,
+                                ).filter(
+                                    Q(booking__status__in=['cancelled', 'failed'])
+                                    | Q(booking__allocation__status='cancelled')
                                 ).exclude(booking=booking).first()
                                 if stale:
                                     print(f"[CONTINUITY PASS2] Found stale BookingAssignment pk={stale.pk} for therapist {t.therapist_code} "
@@ -2383,7 +2445,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                             # outer handler can roll back the atomic block and mark the booking as failed.
                             raise IncompleteAssignmentError()
                     
-                    expected_ba_count = len(assigned_therapists)
+                    expected_ba_count = max(len(assigned_therapists), int(req_total or 0))
                     # At this point, all BookingAssignment saves have succeeded (no exceptions).
                     # It is now safe to run additional queries (e.g. .count()) within this atomic block.
                     
@@ -2647,11 +2709,32 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
             print(f"[CONTINUITY PASS2]   - Success count: {ba_success_count}")
             print(f"[CONTINUITY PASS2]   - Current booking.status: {booking.status}")
             
-            # Set booking status based on BookingAssignment count
-            if actual_ba_count == expected_ba_count and expected_ba_count > 0 and ba_success_count == expected_ba_count:
-                # All therapists have BookingAssignment records - mark as scheduled
+            # Set booking status based on BookingAssignment and TherapistBooking counts
+            actual_tb_count = 0
+            if slot_master:
+                from Patient.models import TherapistBooking
+                actual_tb_count = (
+                    TherapistBooking.objects.filter(
+                        visit=allocation,
+                        date=target_date,
+                        time_slot=slot_master,
+                        status='BOOKED',
+                    )
+                    .values('therapist_id')
+                    .distinct()
+                    .count()
+                )
+            if (
+                actual_ba_count == expected_ba_count
+                and expected_ba_count > 0
+                and expected_ba_count >= int(req_total or 0)
+                and ba_success_count == expected_ba_count
+                and (int(req_total or 0) <= 0 or (actual_ba_count >= int(req_total or 0) and actual_tb_count >= int(req_total or 0)))
+            ):
+                # All therapists have BookingAssignment & TherapistBooking records - mark as scheduled
                 booking.status = 'scheduled'
-                booking.save(update_fields=['status', 'updated_at'])
+                booking.failure_reason = ''
+                booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
                 print(f"[CONTINUITY PASS2] ✓ All {expected_ba_count} therapists assigned - booking {booking_id} marked as 'scheduled'")
                 
                 # Mark task as BOOKED

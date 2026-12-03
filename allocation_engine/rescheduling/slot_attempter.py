@@ -1562,6 +1562,11 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 else:
                     tb_objs.append(SimpleNamespace(therapist_code=getattr(t,'therapist_code',str(t)), is_bathing=is_bath_for_t))
 
+            if create_bookings and req_total > 0 and (len(assigned_therapists) < req_total or len(tb_objs) < req_total):
+                raise RuntimeError(
+                    f"insufficient_therapists_available: assigned {min(len(assigned_therapists), len(tb_objs))}/{req_total}"
+                )
+
             # Clean up any extra TherapistBooking rows for this visit/date/slot that are
             # not part of the final assigned_therapists list. This prevents over-booking
             # (e.g. 5 bookings when only 3 therapists are actually required/assigned).
@@ -1601,69 +1606,65 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 except Exception:
                     pass
 
-            # mark used slot in-run if create_bookings
-            if create_bookings:
-                used_slots.append(canonical_slot)
-
-            # update booking row (ONLY when create_bookings=True; dry-run preview must NOT schedule the booking)
+            # Save slot & room first (keep status un-scheduled until all BookingAssignments are verified)
             if create_bookings:
                 try:
                     booking.timeslot = canonical_slot
                     booking.room = room_candidate or booking.room
-                    booking.status = 'scheduled'
-                    booking.failure_reason = ''
-                    booking.save(update_fields=['timeslot', 'room', 'status', 'failure_reason', 'updated_at'])
+                    booking.save(update_fields=['timeslot', 'room', 'updated_at'])
                 except Exception as e:
                     print(f"[ERROR Reschedule] Failed to update booking {booking_id}: {e}")
                     raise e
 
-            # ensure UI-visible assignments are created for scheduled bookings
+            # ensure UI-visible assignments are created and strictly verified BEFORE marking scheduled
             if create_bookings:
-                try:
-                    from Sheduling.models import BookingAssignment
-                    from Patient.models import Therapist as PatientTherapist
-                    assigned_codes = [getattr(t, 'therapist_code', None) or str(t) for t in assigned_therapists]
-                    BookingAssignment.objects.filter(booking=booking).exclude(therapist__therapist_code__in=assigned_codes).delete()
-                    for t in assigned_therapists:
-                        try:
-                            therapist_code = getattr(t, 'therapist_code', None) or str(t)
-                            # resolve to Patient.models.Therapist by code
-                            pt = PatientTherapist.objects.filter(pk=therapist_code).first()
-                            if not pt:
-                                # create minimal therapist record for display if missing
-                                pt = PatientTherapist.objects.create(
-                                    therapist_code=therapist_code,
-                                    therapist_name=getattr(t, 'therapist_name', therapist_code),
-                                    therapist_grade=get_therapist_grade_name(t) or '' ,
-                                    is_bathing_therapist=bool(getattr(t, 'is_bathing_therapist', False))
-                                )
+                from Sheduling.models import BookingAssignment
+                from Patient.models import Therapist as PatientTherapist
+                assigned_codes = [getattr(t, 'therapist_code', None) or str(t) for t in assigned_therapists]
+                BookingAssignment.objects.filter(booking=booking).exclude(therapist__therapist_code__in=assigned_codes).delete()
+                for t in assigned_therapists:
+                    therapist_code = getattr(t, 'therapist_code', None) or str(t)
+                    pt = PatientTherapist.objects.filter(pk=therapist_code).first()
+                    if not pt:
+                        pt = PatientTherapist.objects.create(
+                            therapist_code=therapist_code,
+                            therapist_name=getattr(t, 'therapist_name', therapist_code),
+                            therapist_grade=get_therapist_grade_name(t) or '',
+                            is_bathing_therapist=bool(getattr(t, 'is_bathing_therapist', False))
+                        )
 
-                            # avoid duplicates and unique constraint failures from stale/released assignments
-                            existing = BookingAssignment.objects.filter(
-                                therapist=pt,
-                                booking_date=date,
-                                booking_timeslot=canonical_slot
-                            ).first()
-                            
-                            if existing:
-                                existing.booking = booking
-                                existing.status = 'assigned'
-                                existing.assigned_for = 'booking'
-                                existing.save()
-                            else:
-                                BookingAssignment.objects.create(
-                                    booking=booking,
-                                    therapist=pt,
-                                    assigned_for='booking',
-                                    status='assigned'
-                                )
-                        except Exception as e:
-                            print(f"[ERROR BookingAssignment] Failed for therapist {getattr(t, 'therapist_code', str(t))}: {e}")
-                            continue
-                except Exception as e:
-                    # If BookingAssignment model isn't available or fails, continue; UI may fall back to related bookings
-                    print(f"[ERROR BookingAssignment] Fatal error in creating assignments: {e}")
-                    pass
+                    # avoid duplicates and unique constraint failures from stale/released assignments
+                    existing = BookingAssignment.objects.filter(
+                        therapist=pt,
+                        booking_date=date,
+                        booking_timeslot=canonical_slot
+                    ).first()
+
+                    if existing:
+                        existing.booking = booking
+                        existing.status = 'assigned'
+                        existing.assigned_for = 'booking'
+                        existing.save()
+                    else:
+                        BookingAssignment.objects.create(
+                            booking=booking,
+                            therapist=pt,
+                            assigned_for='booking',
+                            status='assigned'
+                        )
+
+                if req_total > 0:
+                    from allocation_engine.core.primitives.booking_persistence import get_booking_therapist_satisfaction
+                    satisfied, req_cnt, act_cnt = get_booking_therapist_satisfaction(booking)
+                    if not satisfied:
+                        raise RuntimeError(
+                            f"incomplete_therapist_assignment: assigned {act_cnt}/{req_cnt} required therapists"
+                        )
+
+                booking.status = 'scheduled'
+                booking.failure_reason = ''
+                booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+                used_slots.append(canonical_slot)
 
             task = {
                 "booking_id": booking_id,
