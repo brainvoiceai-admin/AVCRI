@@ -37,13 +37,54 @@ def pytest_runtest_makereport(item, call):
     setattr(item, f"rep_{rep.when}", rep)
 
 
+@pytest.fixture(scope="session")
+def django_db_modify_db_settings(
+    django_db_modify_db_settings_parallel_suffix,
+    tmp_path_factory,
+):
+    """
+    Use an isolated temporary file-backed SQLite test database for Playwright E2E runs.
+
+    pytest-django's `live_server` uses Django's `ThreadedWSGIServer`. When SQLite runs
+    in-memory (`:memory:` / `file:memorydb_default?mode=memory&cache=shared`), Django
+    passes a SINGLE `sqlite3.Connection` via `connections_override` to every concurrent
+    HTTP worker thread. Concurrent browser AJAX requests (`Promise.all`, parallel table
+    refreshes) then race on that shared C-level connection (`sqlite3.InterfaceError`,
+    `IndexError` in `compiler.apply_converters`, spurious 401 session-load failures).
+
+    With a temporary file-backed SQLite DB (`is_in_memory_db() == False`), `live_server`
+    leaves `connections_override` empty so every HTTP worker thread opens its own
+    independent SQLite connection (WAL mode + 30s busy timeout), eliminating thread
+    races while remaining strictly isolated from the repository's `db.sqlite3`.
+    """
+    e2e_db_path = tmp_path_factory.mktemp("e2e_db") / "test_avcri_e2e.sqlite3"
+    db_cfg = django_settings.DATABASES["default"]
+    db_cfg.setdefault("TEST", {})["NAME"] = str(e2e_db_path)
+    options = db_cfg.setdefault("OPTIONS", {})
+    options.setdefault("timeout", 30)
+    options.setdefault(
+        "init_command",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=30000;",
+    )
+
+
 @pytest.fixture(autouse=True)
 def e2e_django_settings(settings):
     """
-    Ensure Django serves static files directly from STATICFILES_DIRS during live_server E2E
-    runs even if local `.env` sets DEBUG=False (which otherwise requires collectstatic).
+    Configure Django for live_server E2E runs:
+    - Keep `DEBUG = False` (Django's standard test default) so `CursorDebugWrapper` is disabled;
+      with `DEBUG = True`, concurrent AJAX requests on `live_server` share one SQLite test
+      connection and can hit a Django `last_executed_query` (`SELECT QUOTE(?)`) thread race.
+    - Disable `SESSION_SAVE_EVERY_REQUEST` (while keeping Django's real DB-backed session
+      engine for login/logout) so concurrent read-only AJAX requests on `live_server`'s shared
+      SQLite test connection do not collide with `cannot start a transaction within a transaction`
+      (`SessionInterrupted` HTTP 400).
+    - Enable `WHITENOISE_USE_FINDERS = True` and `StaticFilesStorage` so local `static/`
+      assets are served directly from `STATICFILES_DIRS` without `collectstatic`.
     """
-    settings.DEBUG = True
+    settings.DEBUG = False
+    settings.SESSION_SAVE_EVERY_REQUEST = False
+    settings.WHITENOISE_USE_FINDERS = True
     settings.STATICFILES_STORAGE = "django.contrib.staticfiles.storage.StaticFilesStorage"
     existing_storages = dict(getattr(settings, "STORAGES", {}) or {})
     existing_storages["staticfiles"] = {
@@ -64,6 +105,10 @@ def verify_isolated_test_database(db):
 
     assert "sqlite3" in db_engine, f"Expected SQLite test DB, got engine={db_engine!r}"
     assert db_name, "Test database NAME must not be empty"
+    assert not connection.is_in_memory_db(), (
+        "E2E tests must use a temporary file-backed SQLite DB so ThreadedWSGIServer "
+        "does not share a single sqlite3.Connection across concurrent request threads"
+    )
 
     # Reject any direct path or URI pointing at development db.sqlite3 (case-insensitive on Windows)
     if not db_name.startswith("file:") and db_name != ":memory:":
@@ -88,6 +133,7 @@ def mock_external_services(monkeypatch):
     import reshedule
     import Sheduling.views as scheduling_views
     from allocation_engine.core.primitives import patient_utils
+    from allocation_engine.rescheduling import slot_attempter
 
     # 1. Mock external HRMS leave sync (api.py)
     monkeypatch.setattr(api, "fetch_leaves_for_date", lambda target_date, test_token=None: [])
@@ -97,18 +143,20 @@ def mock_external_services(monkeypatch):
         lambda target_date=None, save_to_db=True, **kwargs: [],
     )
 
-    # 2. Mock external SQL Server staying-room refresh in Sheduling/views.py
+    # 2. Mock external SQL Server staying-room & visit-date lookups in Sheduling/views.py
     monkeypatch.setattr(
         scheduling_views,
         "_refresh_patient_staying_rooms",
         lambda reg_nos: {"success": True, "updated": 0, "source": "mocked", "patients": []},
     )
+    monkeypatch.setattr(scheduling_views, "_get_patient_visit_date", lambda reg_val: None)
 
     # 3. Mock external SQL Server patient-active checks & socket probe
     monkeypatch.setattr(patient_utils, "_can_connect_to_therapy_db", lambda timeout=0.5: False)
     monkeypatch.setattr(patient_utils, "is_patient_active", lambda pat_reg_no: True)
     monkeypatch.setattr(final_allocation, "is_patient_active", lambda pat_reg_no: True)
     monkeypatch.setattr(reshedule, "is_patient_active", lambda pat_reg_no: True)
+    monkeypatch.setattr(slot_attempter, "is_patient_active", lambda pat_reg_no: True)
 
     # Clear cached therapy master lookups across tests for clean isolation
     from allocation_engine.core.primitives.therapy_catalog import clear_therapy_cache
@@ -154,6 +202,9 @@ def e2e_page(request, browser, live_server):
       Playwright traces.
     - Saves screenshot, trace zip, and error log under `test-results/e2e/` ONLY on failure.
     """
+    assert not live_server.thread.connections_override, (
+        "live_server must not share a single SQLite connection across HTTP worker threads"
+    )
     allowed_origin = urlparse(live_server.url)
     allowed_netloc = allowed_origin.netloc  # e.g. "localhost:54321"
 

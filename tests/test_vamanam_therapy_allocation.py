@@ -1738,6 +1738,290 @@ class TestVamanamTherapyQAScenarios(TestCase):
             1,
         )
 
+    # ------------------------------------------------------------------
+    # Scenario 9: 3rd Vamanam blocked on Add Therapy page when only 2 timings exist
+    # ------------------------------------------------------------------
+    def test_vamanam_9_third_treatment_blocked_on_add_therapy_when_only_2_timings_configured(self):
+        """
+        Scenario 9: When only 2 active Vamanam timings exist (05:00 AM, 05:30 AM — no 3rd timing):
+        - Patient 1 and Patient 2 succeed via Add Therapy (`action=allocate`).
+        - `vamanam_count_for_date` reports `is_full=True` with `"3rd Vamanam slot is not available"`.
+        - Attempting to add Patient 3 via `therapy_entry?action=allocate` OR `/sheduling/api/allocate_therapy/`
+          is rejected with HTTP 400 (`vamanam_timing_slot_unavailable`) and `"3rd Vamanam slot is not available"`.
+        - Editing Patient 2 on the same date (`action=update_therapy`) still succeeds (self-excluded),
+          while moving a 3rd patient's Vamanam onto that full date is rejected.
+        """
+        import json
+        from unittest.mock import patch
+        from Sheduling.views import allocate_therapy, therapy_entry
+
+        # Disable the 3rd timing so only 2 active Vamanam timings exist
+        self.timing_0600.is_active = False
+        self.timing_0600.save(update_fields=["is_active"])
+
+        def _post_allocate(patient_idx, timing, d=None):
+            d_iso = (d or self.target_date).isoformat()
+            req = self.rf.post(
+                "/sheduling/therapy-entry/?action=allocate",
+                data=json.dumps({
+                    "patient_reg_no": self.patients[patient_idx].pat_reg_no,
+                    "patient_name": self.patients[patient_idx].pat_name,
+                    "patient_sex": self.patients[patient_idx].pat_sex,
+                    "patient_age": self.patients[patient_idx].pat_age,
+                    "patient_room_no": self.patients[patient_idx].pat_room_no,
+                    "therapy_code": self.vamanam_therapy.therapy_code,
+                    "therapy_name": self.vamanam_therapy.therapy_name,
+                    "slot": "06:30",
+                    "vamanam_timing": timing,
+                    "from_date": d_iso,
+                    "to_date": d_iso,
+                    "items_groups": [],
+                }),
+                content_type="application/json",
+            )
+            req.user = self.user
+            with patch("final_allocation.is_patient_active", return_value=True):
+                return therapy_entry(req)
+
+        # 1st and 2nd Vamanam treatments succeed
+        res1 = _post_allocate(0, "05:00 AM")
+        self.assertEqual(res1.status_code, 201, res1.content)
+        res2 = _post_allocate(1, "05:30 AM")
+        self.assertEqual(res2.status_code, 201, res2.content)
+        alloc2_id = json.loads(res2.content)["allocation_id"]
+
+        # vamanam_count_for_date signals full capacity with clear 3rd-slot message
+        cnt_req = self.rf.get(
+            f"/sheduling/therapy-entry/?action=vamanam_count_for_date&date={self.target_date.isoformat()}"
+        )
+        cnt_req.user = self.user
+        cnt_data = json.loads(therapy_entry(cnt_req).content)
+        self.assertEqual(cnt_data["count"], 2)
+        self.assertEqual(cnt_data["max_timings"], 2)
+        self.assertTrue(cnt_data["is_full"])
+        self.assertIn("3rd Vamanam slot is not available", cnt_data["message"])
+
+        # 3rd Vamanam via Add Therapy endpoint MUST be blocked with HTTP 400
+        res3 = _post_allocate(2, "05:30 AM")
+        self.assertEqual(res3.status_code, 400)
+        res3_data = json.loads(res3.content)
+        self.assertEqual(res3_data.get("error"), "vamanam_timing_slot_unavailable")
+        self.assertIn("3rd Vamanam slot is not available", res3_data.get("message", ""))
+        self.assertFalse(
+            TherapyAllocation.objects.filter(patient=self.patients[2]).exists()
+        )
+
+        # 3rd Vamanam via /sheduling/api/allocate_therapy/ MUST also be blocked
+        api_req = self.rf.post(
+            "/sheduling/api/allocate_therapy/",
+            data=json.dumps({
+                "patient_reg_no": self.patients[2].pat_reg_no,
+                "patient_name": self.patients[2].pat_name,
+                "therapy_code": self.vamanam_therapy.therapy_code,
+                "therapy_name": self.vamanam_therapy.therapy_name,
+                "from_date": self.target_date.isoformat(),
+                "to_date": self.target_date.isoformat(),
+                "timeslot": "06:30",
+            }),
+            content_type="application/json",
+        )
+        api_req.user = self.user
+        api_res = allocate_therapy(api_req)
+        self.assertEqual(api_res.status_code, 400)
+        api_data = json.loads(api_res.content)
+        self.assertEqual(api_data.get("error"), "vamanam_timing_slot_unavailable")
+        self.assertIn("3rd Vamanam slot is not available", api_data.get("message", ""))
+
+        # Editing Patient 2 on the same date must still succeed (self-excluded)
+        upd_ok_req = self.rf.post(
+            "/sheduling/therapy-entry/?action=update_therapy",
+            data=json.dumps({
+                "allocation_id": alloc2_id,
+                "slot": "06:30",
+                "vamanam_timing": "05:30 AM",
+                "from_date": self.target_date.isoformat(),
+                "to_date": self.target_date.isoformat(),
+                "notes": "Updated note on existing 2nd Vamanam",
+            }),
+            content_type="application/json",
+        )
+        upd_ok_req.user = self.user
+        upd_ok_res = therapy_entry(upd_ok_req)
+        self.assertEqual(upd_ok_res.status_code, 200, upd_ok_res.content)
+
+        # Moving a Vamanam from day2 onto the already-full target_date must be rejected
+        res_day2 = _post_allocate(2, "05:00 AM", d=self.day2)
+        self.assertEqual(res_day2.status_code, 201, res_day2.content)
+        alloc_day2_id = json.loads(res_day2.content)["allocation_id"]
+
+        upd_block_req = self.rf.post(
+            "/sheduling/therapy-entry/?action=update_therapy",
+            data=json.dumps({
+                "allocation_id": alloc_day2_id,
+                "slot": "06:30",
+                "from_date": self.target_date.isoformat(),
+                "to_date": self.target_date.isoformat(),
+            }),
+            content_type="application/json",
+        )
+        upd_block_req.user = self.user
+        upd_block_res = therapy_entry(upd_block_req)
+        self.assertEqual(upd_block_res.status_code, 400)
+        self.assertIn("3rd Vamanam slot is not available", json.loads(upd_block_res.content).get("message", ""))
+
+    # ------------------------------------------------------------------
+    # Scenario 10: Cancelling one of 2 Vamanam bookings frees the timing slot
+    # ------------------------------------------------------------------
+    def test_vamanam_10_cancellation_frees_vamanam_timing_slot_on_add_therapy(self):
+        """
+        Scenario 10: With 2 timings configured, once 2 Vamanam patients are booked, cancelling
+        Patient 1 frees the 05:00 AM timing so Patient 3 can be added via Add Therapy.
+        """
+        import json
+        from unittest.mock import patch
+        from Sheduling.views import therapy_entry
+
+        self.timing_0600.is_active = False
+        self.timing_0600.save(update_fields=["is_active"])
+
+        alloc1, _ = self._create_draft_vamanam(0, vamanam_timing="05:00 AM")
+        self._create_draft_vamanam(1, vamanam_timing="05:30 AM")
+
+        # Cancel Patient 1 on target_date
+        cancel_req = self.rf.post(
+            "/sheduling/therapy-entry/?action=cancel_therapy",
+            data=json.dumps({
+                "allocation_id": alloc1.id,
+                "cancel_from": self.target_date.isoformat(),
+                "cancel_to": self.target_date.isoformat(),
+                "reason": "Patient postponed Vamanam",
+            }),
+            content_type="application/json",
+        )
+        cancel_req.user = self.user
+        self.assertEqual(therapy_entry(cancel_req).status_code, 200)
+
+        # Count drops to 1 and 05:00 AM is available again
+        cnt_req = self.rf.get(
+            f"/sheduling/therapy-entry/?action=vamanam_count_for_date&date={self.target_date.isoformat()}"
+        )
+        cnt_req.user = self.user
+        cnt_data = json.loads(therapy_entry(cnt_req).content)
+        self.assertEqual(cnt_data["count"], 1)
+        self.assertFalse(cnt_data["is_full"])
+        self.assertEqual(cnt_data["available_timings"], ["05:00 AM"])
+
+        # Adding Patient 3 via Add Therapy now succeeds
+        add3_req = self.rf.post(
+            "/sheduling/therapy-entry/?action=allocate",
+            data=json.dumps({
+                "patient_reg_no": self.patients[2].pat_reg_no,
+                "patient_name": self.patients[2].pat_name,
+                "patient_sex": self.patients[2].pat_sex,
+                "patient_age": self.patients[2].pat_age,
+                "patient_room_no": self.patients[2].pat_room_no,
+                "therapy_code": self.vamanam_therapy.therapy_code,
+                "therapy_name": self.vamanam_therapy.therapy_name,
+                "slot": "06:30",
+                "vamanam_timing": "05:00 AM",
+                "from_date": self.target_date.isoformat(),
+                "to_date": self.target_date.isoformat(),
+                "items_groups": [],
+            }),
+            content_type="application/json",
+        )
+        add3_req.user = self.user
+        with patch("final_allocation.is_patient_active", return_value=True):
+            add3_res = therapy_entry(add3_req)
+        self.assertEqual(add3_res.status_code, 201, add3_res.content)
+
+    # ------------------------------------------------------------------
+    # Scenario 11: When 3rd timing IS configured, 3rd Vamanam is allowed &
+    #              allocated to Primary room first, then Secondary (TR-9)
+    # ------------------------------------------------------------------
+    def test_vamanam_11_third_timing_configured_allows_3rd_and_allocates_primary_then_secondary(self):
+        """
+        Scenario 11: With 3 active Vamanam timings configured (05:00, 05:30, 06:00):
+        - Adding 3 Vamanam treatments via Add Therapy succeeds; adding a 4th is blocked
+          with `"4th Vamanam slot is not available"`.
+        - Scheduling all 3 allocates Primary rooms (TR-11, TR-12) first and Secondary
+          Vamanam room (TR-9) for the 3rd patient when Primary rooms are filled.
+        - If a Primary room is still available (e.g., 1st patient cancelled), the newly added
+          Vamanam receives the available Primary room before Secondary TR-9.
+        """
+        import json
+        from unittest.mock import patch
+        from final_allocation import bulk_allocate_for_date
+        from Sheduling.views import therapy_entry
+
+        # All 3 timings active (05:00 AM, 05:30 AM, 06:00 AM)
+        self.timing_0600.is_active = True
+        self.timing_0600.save(update_fields=["is_active"])
+
+        def _add_vamanam(patient_idx, timing, d):
+            req = self.rf.post(
+                "/sheduling/therapy-entry/?action=allocate",
+                data=json.dumps({
+                    "patient_reg_no": self.patients[patient_idx].pat_reg_no,
+                    "patient_name": self.patients[patient_idx].pat_name,
+                    "patient_sex": self.patients[patient_idx].pat_sex,
+                    "patient_age": self.patients[patient_idx].pat_age,
+                    "patient_room_no": self.patients[patient_idx].pat_room_no,
+                    "therapy_code": self.vamanam_therapy.therapy_code,
+                    "therapy_name": self.vamanam_therapy.therapy_name,
+                    "slot": "06:30",
+                    "vamanam_timing": timing,
+                    "from_date": d.isoformat(),
+                    "to_date": d.isoformat(),
+                    "items_groups": [],
+                }),
+                content_type="application/json",
+            )
+            req.user = self.user
+            with patch("final_allocation.is_patient_active", return_value=True):
+                return therapy_entry(req)
+
+        # Part A: Add 3 Vamanam patients on target_date -> all 3 allowed; 4th blocked
+        r1 = _add_vamanam(0, "05:00 AM", self.target_date)
+        r2 = _add_vamanam(1, "05:30 AM", self.target_date)
+        r3 = _add_vamanam(2, "06:00 AM", self.target_date)
+        self.assertEqual(r1.status_code, 201, r1.content)
+        self.assertEqual(r2.status_code, 201, r2.content)
+        self.assertEqual(r3.status_code, 201, r3.content)
+
+        r4 = _add_vamanam(3, "06:00 AM", self.target_date)
+        self.assertEqual(r4.status_code, 400)
+        self.assertIn("4th Vamanam slot is not available", json.loads(r4.content).get("message", ""))
+
+        # Schedule target_date -> Primary rooms TR-11 & TR-12 filled first, 3rd gets Secondary TR-9
+        with patch("final_allocation.is_patient_active", return_value=True):
+            bulk_res = bulk_allocate_for_date(self.target_date.isoformat())
+        self.assertTrue(bulk_res.get("success"))
+
+        alloc_ids = [json.loads(r.content)["allocation_id"] for r in (r1, r2, r3)]
+        bks = [Booking.objects.get(allocation_id=aid, date=self.target_date) for aid in alloc_ids]
+        for bk in bks:
+            self.assertEqual(bk.status, "scheduled", f"Vamanam failed: {bk.failure_reason}")
+        self.assertEqual({bk.room.room_no for bk in bks}, {"TR-11", "TR-12", "TR-9"})
+        # First 2 get Primary rooms; 3rd gets Secondary TR-9 when Primary is filled
+        self.assertEqual({bks[0].room.room_no, bks[1].room.room_no}, {"TR-11", "TR-12"})
+        self.assertEqual(bks[2].room.room_no, "TR-9")
+        self.assertEqual(bks[2].room.vamanam_room_type, "secondary")
+
+        # Part B: On day2, if only 1 Primary room is occupied, the next Vamanam gets the free Primary room
+        self._create_scheduled_vamanam(0, self.tr11, vamanam_timing="05:00 AM", booking_date=self.day2)
+        d2_r2 = _add_vamanam(1, "05:30 AM", self.day2)
+        self.assertEqual(d2_r2.status_code, 201, d2_r2.content)
+        d2_alloc2_id = json.loads(d2_r2.content)["allocation_id"]
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            d2_res = bulk_allocate_for_date(self.day2.isoformat())
+        self.assertTrue(d2_res.get("success"))
+        d2_bk2 = Booking.objects.get(allocation_id=d2_alloc2_id, date=self.day2)
+        self.assertEqual(d2_bk2.status, "scheduled")
+        self.assertEqual(d2_bk2.room.room_no, "TR-12")
+        self.assertEqual(d2_bk2.room.vamanam_room_type, "primary")
+
 
 
 
