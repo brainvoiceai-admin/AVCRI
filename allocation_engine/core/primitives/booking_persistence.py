@@ -477,8 +477,12 @@ def get_booking_therapist_satisfaction(booking):
 
     allocation = booking.allocation
     try:
-        from Sheduling.nurse_allocation import is_nurse_treatment
-        if is_nurse_treatment(getattr(allocation, "therapy_code", None), getattr(allocation, "therapy_name", None)):
+        from masters.models import NurseTreatmentMaster
+        t_code = getattr(allocation, "therapy_code", None)
+        t_name = getattr(allocation, "therapy_name", None)
+        if t_code and NurseTreatmentMaster.objects.filter(treatment_code=t_code, is_active=True).exists():
+            return (True, 0, 0)
+        if t_name and NurseTreatmentMaster.objects.filter(name__iexact=t_name, is_active=True).exists():
             return (True, 0, 0)
     except Exception:
         pass
