@@ -257,7 +257,8 @@ def create_therapist_booking_safe(
 
             needs_save = False
             update_fields = []
-            if (refresh and tb.visit != visit and visit is not None) or (not refresh and not created and tb.visit is None and visit is not None):
+            can_claim_visit = tb.visit is None or getattr(tb.visit, 'status', None) == 'cancelled'
+            if (refresh and tb.visit != visit and visit is not None and can_claim_visit) or (not refresh and not created and tb.visit is None and visit is not None):
                 tb.visit = visit
                 update_fields.append('visit')
                 if refresh and patient_id:
@@ -459,3 +460,118 @@ def safe_cancel_patient_bookings(
                 **slot_filter,
             )
         )
+
+
+def get_booking_therapist_satisfaction(booking):
+    """
+    Verify whether a non-nurse booking has ALL required therapists assigned.
+
+    Returns `(satisfied: bool, required_count: int, actual_count: int)` where
+    `actual_count` is `min(distinct_booking_assignments, distinct_therapist_bookings)`.
+    If fewer than `required_count` therapists (including 0) are linked when
+    `required_count > 0`, returns `satisfied=False` so partial/empty bookings
+    are never marked or left as `'scheduled'`.
+    """
+    if not booking or not getattr(booking, "allocation", None):
+        return (False, 0, 0)
+
+    allocation = booking.allocation
+    try:
+        from masters.models import NurseTreatmentMaster
+        t_code = getattr(allocation, "therapy_code", None)
+        t_name = getattr(allocation, "therapy_name", None)
+        if t_code and NurseTreatmentMaster.objects.filter(treatment_code=t_code, is_active=True).exists():
+            return (True, 0, 0)
+        if t_name and NurseTreatmentMaster.objects.filter(name__iexact=t_name, is_active=True).exists():
+            return (True, 0, 0)
+    except Exception:
+        pass
+
+    from allocation_engine.core.primitives.therapy_catalog import therapist_requirements
+    req = therapist_requirements(allocation) or {}
+    req_total = int(req.get("total", 1) or 0)
+    if req_total <= 0:
+        return (True, 0, 0)
+
+    from Sheduling.models import BookingAssignment
+    from Patient.models import TherapistBooking
+
+    ba_count = (
+        BookingAssignment.objects.filter(booking=booking, status="assigned")
+        .values("therapist_id")
+        .distinct()
+        .count()
+    )
+    if getattr(booking, "timeslot_id", None) and getattr(booking, "date", None):
+        tb_count = (
+            TherapistBooking.objects.filter(
+                visit=allocation,
+                date=booking.date,
+                time_slot_id=booking.timeslot_id,
+                status="BOOKED",
+            )
+            .values("therapist_id")
+            .distinct()
+            .count()
+        )
+    else:
+        tb_count = 0
+
+    actual_count = min(ba_count, tb_count)
+    return (actual_count >= req_total, req_total, actual_count)
+
+
+def cleanup_failed_booking_resources(booking, failure_reason=None):
+    """
+    Release any partial TherapistBooking, RoomBooking, and BookingAssignment rows
+    attached to `booking` on its date/slot and mark the booking as `'failed'`.
+    """
+    if not booking or not getattr(booking, "pk", None):
+        return
+
+    from Sheduling.models import BookingAssignment
+
+    if getattr(booking, "allocation", None) and getattr(booking, "date", None):
+        safe_cancel_patient_bookings(
+            booking.allocation,
+            booking_ids=[booking.pk],
+            dates=[booking.date],
+            timeslot=getattr(booking, "timeslot", None),
+        )
+
+    BookingAssignment.objects.filter(booking=booking).delete()
+
+    update_fields = ["status", "room", "updated_at"]
+    booking.status = "failed"
+    booking.room = None
+    if failure_reason is not None:
+        booking.failure_reason = str(failure_reason)[:512]
+        update_fields.append("failure_reason")
+    booking.save(update_fields=update_fields)
+
+
+def finalize_complete_bookings_for_date(allocation, target_date, include_failed=False):
+    """
+    Mark bookings for `(allocation, target_date)` as `'scheduled'` ONLY when all
+    required therapists (`get_booking_therapist_satisfaction`) are assigned; any
+    non-failed booking missing required therapists is cleaned up and marked `'failed'`.
+    """
+    from Sheduling.models import Booking, BookingItem
+
+    qs = Booking.objects.filter(allocation=allocation, date=target_date).exclude(status="cancelled")
+    if not include_failed:
+        qs = qs.exclude(status="failed")
+
+    for bk in qs:
+        satisfied, req_cnt, act_cnt = get_booking_therapist_satisfaction(bk)
+        if satisfied:
+            bk.status = "scheduled"
+            bk.failure_reason = ""
+            bk.save(update_fields=["status", "failure_reason", "updated_at"])
+            BookingItem.objects.filter(booking=bk).exclude(status="failed").update(status="scheduled")
+        else:
+            cleanup_failed_booking_resources(
+                bk,
+                failure_reason=f"insufficient_therapists_available: Assigned {act_cnt}/{req_cnt} required therapists",
+            )
+            BookingItem.objects.filter(booking=bk).update(status="failed")

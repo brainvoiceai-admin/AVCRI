@@ -540,6 +540,46 @@ def bulk_allocate_for_date(target_date_str):
         pass2_booking_count += allocation_bookings.count()
         
         print(f"[CONTINUITY PASS2] Processing allocation {allocation.id} ({allocation_bookings.count()} bookings)")
+
+        if not allocation_bookings.exists():
+            # An earlier VIP preemption during Pass 1 or Pass 2 may have already resolved
+            # this allocation's bookings (e.g. replaced therapist & marked 'scheduled', or marked 'failed').
+            # Re-running expand_therapies_for_visit would wipe out the replacement and steal back
+            # the displaced therapist using stale booking_continuity_map entries.
+            resolved_bks = list(
+                Booking.objects.filter(allocation=allocation, date=target_date).exclude(status='cancelled')
+            )
+            scheduled_bks = [bk for bk in resolved_bks if bk.status == 'scheduled']
+            failed_bks = [bk for bk in resolved_bks if bk.status == 'failed']
+            if scheduled_bks:
+                successful_count += 1
+                results.append({
+                    'allocation_id': allocation.id,
+                    'patient_name': str(allocation.patient),
+                    'therapy_name': allocation.therapy_name,
+                    'status': 'success',
+                    'booked_tasks': len(scheduled_bks),
+                    'failed_tasks': len(failed_bks),
+                })
+            else:
+                failed_count += 1
+                reason = (
+                    failed_bks[0].failure_reason
+                    if failed_bks and failed_bks[0].failure_reason
+                    else 'No draft bookings remaining'
+                )
+                results.append({
+                    'allocation_id': allocation.id,
+                    'patient_name': str(allocation.patient),
+                    'therapy_name': allocation.therapy_name,
+                    'status': 'failed',
+                    'reason': reason,
+                })
+            print(
+                f"[CONTINUITY PASS2] Skipping allocation {allocation.id} — no draft bookings remaining "
+                f"(scheduled={len(scheduled_bks)}, failed={len(failed_bks)})"
+            )
+            continue
         
         # Check if this therapy requires zero therapists (total_no_of_therapist = 0)
         # Note: This does NOT include nurse treatments - they go through normal flow to allocate nurses
@@ -597,20 +637,28 @@ def bulk_allocate_for_date(target_date_str):
                     'reason': tasks['error']
                 })
             else:
-                # Process algorithm results
-                success_tasks = [t for t in tasks if t.get('status') == 'BOOKED']
-                failed_tasks = [t for t in tasks if t.get('status') == 'FAILED']
-                
                 # Update booking statuses based on task results
                 from Sheduling.models import Booking
+                from allocation_engine.core.primitives.booking_persistence import (
+                    get_booking_therapist_satisfaction,
+                    cleanup_failed_booking_resources,
+                )
                 for task in tasks:
                     booking_id = task.get('booking_id')
                     if booking_id:
                         try:
                             booking = Booking.objects.get(id=booking_id, allocation=allocation, date=target_date)
                             if task.get('status') == 'BOOKED':
-                                booking.status = 'scheduled'
-                                booking.save(update_fields=['status', 'updated_at'])
+                                satisfied, req_cnt, act_cnt = get_booking_therapist_satisfaction(booking)
+                                if satisfied:
+                                    booking.status = 'scheduled'
+                                    booking.failure_reason = ''
+                                    booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+                                else:
+                                    fail_msg = f"insufficient_therapists_available: Assigned {act_cnt}/{req_cnt} required therapists"
+                                    cleanup_failed_booking_resources(booking, failure_reason=fail_msg)
+                                    task['status'] = 'FAILED'
+                                    task['reason'] = fail_msg
                             elif task.get('status') == 'FAILED' and booking.status == 'draft':
                                 booking.status = 'failed'
                                 booking.failure_reason = (str(task.get('reason') or ''))[:512]
@@ -619,6 +667,9 @@ def bulk_allocate_for_date(target_date_str):
                             pass
                         except Exception as e:
                             print(f"Error updating booking {booking_id} status: {e}")
+
+                success_tasks = [t for t in tasks if t.get('status') == 'BOOKED']
+                failed_tasks = [t for t in tasks if t.get('status') == 'FAILED']
                 
                 if success_tasks:
                     successful_count += 1

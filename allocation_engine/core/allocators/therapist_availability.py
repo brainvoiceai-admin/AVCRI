@@ -12,10 +12,67 @@ Encapsulates all therapist eligibility checks:
 - Daily session count (cap 5 standard / 6 overtime) and difficulty-category load balancing
 """
 
+from contextlib import contextmanager
+import threading
+
 from allocation_engine.core.primitives.shift_utils import (
     _shift_eligibility_sets_for_slot,
     _shift_enforcement_enabled,
 )
+
+_vip_slot_res_local = threading.local()
+
+
+def _get_vip_slot_reservations():
+    res = getattr(_vip_slot_res_local, "reservations", None)
+    if res is None:
+        res = {}
+        _vip_slot_res_local.reservations = res
+    return res
+
+
+@contextmanager
+def vip_slot_reservation(target_date, slot_obj, therapist_objs):
+    """
+    Temporarily reserve (target_date, slot_id) for therapist_objs while a displaced
+    non-VIP booking is auto-rescheduled before the caller creates the VIP TherapistBooking.
+    """
+    slot_id = getattr(slot_obj, "id", None) if slot_obj is not None else None
+    if isinstance(therapist_objs, (list, tuple, set, frozenset)):
+        items = therapist_objs
+    else:
+        items = (therapist_objs,)
+    codes = {
+        str(getattr(obj, "therapist_code", None) or obj or "").strip()
+        for obj in items
+        if obj is not None
+    }
+    codes.discard("")
+    if not target_date or not slot_id or not codes:
+        yield
+        return
+    reservations = _get_vip_slot_reservations()
+    key = (target_date, slot_id)
+    bucket = reservations.setdefault(key, set())
+    newly_added = codes - bucket
+    bucket.update(newly_added)
+    try:
+        yield
+    finally:
+        bucket.difference_update(newly_added)
+        if not bucket:
+            reservations.pop(key, None)
+
+
+def is_therapist_reserved_for_vip(therapist, target_date, slot_obj) -> bool:
+    """Return True if therapist is temporarily reserved for a VIP preemption at (date, slot)."""
+    slot_id = getattr(slot_obj, "id", None) if slot_obj is not None else None
+    t_code = (
+        str(getattr(therapist, "therapist_code", None) or therapist or "").strip()
+    )
+    if not target_date or not slot_id or not t_code:
+        return False
+    return t_code in _get_vip_slot_reservations().get((target_date, slot_id), ())
 
 
 def get_therapist_gender(therapist):
@@ -126,7 +183,11 @@ class TherapistAvailabilityContext:
         except Exception:
             self.weekly_leave_therapist_ids = set()
 
-        # Preload booked therapists for slot
+        # Preload booked therapists for slot & daily session counts
+        self.refresh_bookings()
+
+    def refresh_bookings(self) -> None:
+        """Reload slot booking and daily session count caches after in-run mutations (e.g. VIP displacement)."""
         try:
             from Patient.models import TherapistBooking
             self.booked_therapist_ids = set(
@@ -139,7 +200,6 @@ class TherapistAvailabilityContext:
         except Exception:
             self.booked_therapist_ids = set()
 
-        # Preload daily session counts
         try:
             from django.db.models import Count
             from Patient.models import TherapistBooking
@@ -214,7 +274,9 @@ class TherapistAvailabilityContext:
         return False
 
     def is_booked_at_slot(self, therapist) -> bool:
-        """Return True if therapist already has a BOOKED TherapistBooking at (date, time_slot)."""
+        """Return True if therapist already has a BOOKED TherapistBooking or VIP reservation at (date, time_slot)."""
+        if is_therapist_reserved_for_vip(therapist, self.date, self.time_slot):
+            return True
         t_id = getattr(therapist, 'id', None)
         if t_id is not None and hasattr(self, 'booked_therapist_ids'):
             return t_id in self.booked_therapist_ids

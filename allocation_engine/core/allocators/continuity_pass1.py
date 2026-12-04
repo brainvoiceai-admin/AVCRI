@@ -616,6 +616,34 @@ def assign_continuity_therapists_pass1(
             return True
         return False
 
+    def _try_vip_displace_pass1(target_t) -> bool:
+        if not allow_vip_mutation:
+            return False
+        from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
+        cur_excl = set()
+        if preferred_roster_info:
+            cur_excl.update(preferred_roster_info.get('therapist_codes', []))
+        cur_excl.update(
+            getattr(a, 'therapist_code', '')
+            for a in assigned_continuity
+            if getattr(a, 'therapist_code', None)
+        )
+        cur_excl.add(getattr(target_t, 'therapist_code', ''))
+        for (tid, sid) in locked_therapist_slots:
+            if sid == getattr(slot_master, 'id', None):
+                t_lock = TherapistMaster.objects.filter(id=tid).first()
+                if t_lock and t_lock.therapist_code:
+                    cur_excl.add(t_lock.therapist_code)
+        return bool(
+            displace_non_vip_therapist_for_slot(
+                target_t,
+                target_date,
+                slot_master,
+                exclude_therapist_codes=cur_excl,
+                vip_patient=getattr(allocation, 'patient', None),
+            )
+        )
+
     for t in continuity_therapists:
         if len(assigned_continuity) >= req_total:
             break
@@ -626,10 +654,21 @@ def assign_continuity_therapists_pass1(
 
         lock_key = (t.id, slot_master.id)
         if lock_key in locked_therapist_slots:
-            continue
+            if _try_vip_displace_pass1(t):
+                if hasattr(locked_therapist_slots, 'discard'):
+                    locked_therapist_slots.discard(lock_key)
+            else:
+                continue
 
         if therapist_on_leave(t):
             continue
+
+        try:
+            from allocation_engine.core.allocators.therapist_availability import is_therapist_reserved_for_vip
+            if is_therapist_reserved_for_vip(t, target_date, slot_master):
+                continue
+        except Exception:
+            pass
 
         if shift_filter_enabled and t.id in mapped_ids and t.id not in eligible_ids:
             continue
@@ -637,27 +676,7 @@ def assign_continuity_therapists_pass1(
         if TherapistBooking.objects.filter(
             therapist=t, date=target_date, time_slot=slot_master, status='BOOKED'
         ).exists():
-            if allow_vip_mutation:
-                from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
-                cur_excl = set()
-                if preferred_roster_info:
-                    cur_excl.update(preferred_roster_info.get('therapist_codes', []))
-                cur_excl.update(
-                    getattr(a, 'therapist_code', '')
-                    for a in assigned_continuity
-                    if getattr(a, 'therapist_code', None)
-                )
-                cur_excl.add(getattr(t, 'therapist_code', ''))
-                for (tid, sid) in locked_therapist_slots:
-                    if sid == getattr(slot_master, 'id', None):
-                        t_lock = TherapistMaster.objects.filter(id=tid).first()
-                        if t_lock and t_lock.therapist_code:
-                            cur_excl.add(t_lock.therapist_code)
-                if not displace_non_vip_therapist_for_slot(
-                    t, target_date, slot_master, exclude_therapist_codes=cur_excl
-                ):
-                    continue
-            else:
+            if not _try_vip_displace_pass1(t):
                 continue
 
         if desired_gender and get_therapist_gender(t) != desired_gender:

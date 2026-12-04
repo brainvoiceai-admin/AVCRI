@@ -225,14 +225,18 @@ def allocate_therapists(
             return False
         from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
 
-        return bool(
+        displaced = bool(
             displace_non_vip_therapist_for_slot(
                 target_t,
                 date,
                 time_slot,
                 exclude_therapist_codes=_get_vip_displacement_exclusions(target_t),
+                vip_patient=patient_id,
             )
         )
+        if displaced:
+            avail_ctx.refresh_bookings()
+        return displaced
 
     def check_grade_availability(grade, gender_filter, is_helping=False):
         """Check how many therapists of a specific grade and gender are available."""
@@ -546,6 +550,8 @@ def allocate_therapists(
                 picked_bath, bath_role = pick_bathing_therapist_from_roster(
                     preferred_roster_info, date, time_slot, **picker_kwargs
                 )
+                if is_vip and config.allow_vip_displacement:
+                    avail_ctx.refresh_bookings()
                 if picked_bath and picked_bath not in allocated:
                     bath_avail = True
                     if avail_ctx.is_on_leave(picked_bath):
