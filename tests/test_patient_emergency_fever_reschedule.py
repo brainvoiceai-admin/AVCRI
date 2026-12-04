@@ -1,5 +1,6 @@
 import json
 from datetime import date, time, timedelta
+from unittest.mock import patch
 from django.test import TestCase, Client
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -12,7 +13,7 @@ from masters.models import (
     EmergencyLeave,
     TherapyMaster
 )
-from Patient.models import TreatmentRoom, RoomName, TherapistBooking, Therapist
+from Patient.models import TreatmentRoom, RoomName, RoomBooking, TherapistBooking, Therapist
 from Sheduling.models import (
     PatientSnapshot,
     TherapyAllocation,
@@ -353,3 +354,391 @@ class TestPatientEmergencyFeverReschedule(TestCase):
         self.assertIn("2:30 PM", audit.time_slot_label)
         self.assertEqual(audit.reason, "Patient had high fever at 08:00 AM; rescheduled to 02:30 PM")
         self.assertEqual(audit.changed_by, self.user)
+
+    def _seed_scheduled_morning_booking(self, target_date, room=None):
+        """Seed a fully booked morning treatment (Booking + RoomBooking + TherapistBookings + Assignments)."""
+        room = room or self.room1
+        alloc = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=self.therapy.therapy_code,
+            therapy_name=self.therapy.therapy_name,
+            timeslot=self.morning_slot,
+            room=room,
+            from_date=target_date,
+            to_date=target_date,
+            days=1,
+            status="scheduled",
+            allocated_by=self.user,
+        )
+        booking = Booking.objects.create(
+            allocation=alloc,
+            date=target_date,
+            timeslot=self.morning_slot,
+            room=room,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy.therapy_name,
+        )
+        RoomBooking.objects.create(
+            room=room,
+            date=target_date,
+            time_slot=self.morning_slot,
+            therapy_name=self.therapy.therapy_name,
+            patient_id=self.patient.id,
+            visit=booking,
+            therapy=alloc,
+            status="BOOKED",
+        )
+        pt1 = Therapist.objects.get(therapist_code=self.t1.therapist_code)
+        pt2 = Therapist.objects.get(therapist_code=self.t2.therapist_code)
+        BookingAssignment.objects.create(
+            booking=booking,
+            therapist=pt1,
+            booking_date=target_date,
+            booking_timeslot=self.morning_slot,
+            status="assigned",
+        )
+        BookingAssignment.objects.create(
+            booking=booking,
+            therapist=pt2,
+            booking_date=target_date,
+            booking_timeslot=self.morning_slot,
+            status="assigned",
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t1,
+            date=target_date,
+            time_slot=self.morning_slot,
+            therapy_name=self.therapy.therapy_name,
+            patient_id=self.patient.id,
+            visit=alloc,
+            status="BOOKED",
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t2,
+            date=target_date,
+            time_slot=self.morning_slot,
+            therapy_name=self.therapy.therapy_name,
+            patient_id=self.patient.id,
+            visit=alloc,
+            status="BOOKED",
+        )
+        return alloc, booking
+
+    def test_scenario_1_reschedule_morning_treatment_to_afternoon_with_room_and_replacement(self):
+        """
+        Scenario 1: Reschedule a morning treatment (08:30) to an afternoon slot (16:00)
+        when one original therapist is busy at 16:00 and room changes from TR-1 to TR-2.
+        Verifies RoomBooking, TherapistBooking, BookingAssignment, and Booking are all
+        moved cleanly from morning to afternoon with replacement therapist auto-assigned.
+        """
+        target_date = timezone.localdate() + timedelta(days=5)
+        alloc, b_morning = self._seed_scheduled_morning_booking(target_date, room=self.room1)
+
+        # Occupy T2 at afternoon_slot2 (16:00) so T1 is retained and T3 replaces T2
+        other_pat = PatientSnapshot.objects.create(
+            pat_reg_no="IP-FEVER-OTH1", pat_name="Other Afternoon Patient", pat_sex="Male"
+        )
+        other_alloc = TherapyAllocation.objects.create(
+            patient=other_pat,
+            therapy_name="Other Afternoon Therapy",
+            status="scheduled",
+            from_date=target_date,
+            to_date=target_date,
+            days=1,
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t2,
+            date=target_date,
+            time_slot=self.afternoon_slot2,
+            visit=other_alloc,
+            status="BOOKED",
+        )
+
+        resp = self.client.post(
+            "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+            data=json.dumps({
+                "booking_id": b_morning.id,
+                "target_slot_id": self.afternoon_slot2.id,
+                "target_room_id": self.room2.pk,
+                "reason": "Morning fever - moved to 4:00 PM afternoon slot",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content.decode("utf-8", errors="replace"))
+        payload = resp.json()
+        self.assertTrue(payload["success"])
+        self.assertEqual(payload["new_slot"], "4:00 PM")
+        self.assertEqual(payload["room"], "TR-2")
+        self.assertEqual(payload["retained_therapists_count"], 1)
+        self.assertEqual(payload["replacement_therapists_count"], 1)
+
+        b_morning.refresh_from_db()
+        self.assertEqual(b_morning.timeslot_id, self.afternoon_slot2.id)
+        self.assertEqual(b_morning.room_id, self.room2.pk)
+        self.assertEqual(b_morning.status, "scheduled")
+
+        # Old morning RoomBooking & TherapistBookings removed
+        self.assertFalse(
+            RoomBooking.objects.filter(visit=b_morning, date=target_date, time_slot=self.morning_slot).exists()
+        )
+        self.assertFalse(
+            TherapistBooking.objects.filter(visit=alloc, date=target_date, time_slot=self.morning_slot).exists()
+        )
+
+        # New afternoon RoomBooking created in TR-2 at 16:00
+        new_rb = RoomBooking.objects.filter(
+            visit=b_morning, date=target_date, time_slot=self.afternoon_slot2, status="BOOKED"
+        ).first()
+        self.assertIsNotNone(new_rb)
+        self.assertEqual(new_rb.room_id, self.room2.pk)
+
+        # New afternoon assignments & TherapistBookings: T1 retained + T3 replacement
+        new_asgns = BookingAssignment.objects.filter(
+            booking=b_morning, booking_timeslot=self.afternoon_slot2, status="assigned"
+        )
+        self.assertEqual(
+            {a.therapist.therapist_code for a in new_asgns},
+            {self.t1.therapist_code, self.t3.therapist_code},
+        )
+        new_tbs = TherapistBooking.objects.filter(
+            visit=alloc, date=target_date, time_slot=self.afternoon_slot2, status="BOOKED"
+        )
+        self.assertEqual(
+            {tb.therapist.therapist_code for tb in new_tbs},
+            {self.t1.therapist_code, self.t3.therapist_code},
+        )
+
+    def test_scenario_2_shows_available_slots_and_therapists_for_emergency_reschedule(self):
+        """
+        Scenario 2: Verify patient-emergency-afternoon-slots API displays available
+        afternoon slots, room availability, original therapists, retained available
+        therapists, unavailable therapist reasons, replacement therapist counts,
+        and marks slots infeasible when therapist capacity is exhausted.
+        """
+        target_date = timezone.localdate() + timedelta(days=6)
+        alloc, b_morning = self._seed_scheduled_morning_booking(target_date, room=self.room1)
+
+        # Book T2 at 16:00 on another patient -> at 16:00, T1 retained + T3 available as replacement
+        other_pat = PatientSnapshot.objects.create(
+            pat_reg_no="IP-FEVER-OTH2", pat_name="Other Patient S2", pat_sex="Male"
+        )
+        other_alloc = TherapyAllocation.objects.create(
+            patient=other_pat,
+            therapy_name="Other Therapy S2",
+            status="scheduled",
+            from_date=target_date,
+            to_date=target_date,
+            days=1,
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t2,
+            date=target_date,
+            time_slot=self.afternoon_slot2,
+            visit=other_alloc,
+            status="BOOKED",
+        )
+
+        resp = self.client.get(
+            f"/sheduling/scheduling/api/patient-emergency-afternoon-slots/?booking_id={b_morning.id}"
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["current_slot"]["label"], "8:30 AM")
+        self.assertEqual(data["current_slot"]["room_no"], "TR-1")
+        self.assertEqual(
+            {t["code"] for t in data["original_therapists"]},
+            {self.t1.therapist_code, self.t2.therapist_code},
+        )
+
+        afternoon_slots = data["afternoon_slots"]
+        returned_slot_ids = {s["slot_id"] for s in afternoon_slots}
+        self.assertNotIn(self.morning_slot.id, returned_slot_ids, "Morning slot must not be listed as afternoon option")
+        self.assertIn(self.afternoon_slot1.id, returned_slot_ids)
+        self.assertIn(self.afternoon_slot2.id, returned_slot_ids)
+
+        slot_1430 = next(s for s in afternoon_slots if s["slot_id"] == self.afternoon_slot1.id)
+        self.assertEqual(slot_1430["slot_time"], "2:30 PM")
+        self.assertTrue(slot_1430["is_feasible"])
+        self.assertTrue(slot_1430["room_available"])
+        self.assertEqual(slot_1430["room_no"], "TR-1")
+        self.assertEqual(slot_1430["match_count"], 2)
+        self.assertEqual(slot_1430["total_required"], 2)
+        self.assertEqual(slot_1430["shortage"], 0)
+        self.assertTrue(slot_1430["is_max_match"])
+        self.assertEqual(
+            {t["code"] for t in slot_1430["retained_therapists"]},
+            {self.t1.therapist_code, self.t2.therapist_code},
+        )
+        self.assertEqual(slot_1430["unavailable_orig_therapists"], [])
+
+        slot_1600 = next(s for s in afternoon_slots if s["slot_id"] == self.afternoon_slot2.id)
+        self.assertEqual(slot_1600["slot_time"], "4:00 PM")
+        self.assertTrue(slot_1600["is_feasible"])
+        self.assertTrue(slot_1600["room_available"])
+        self.assertEqual(slot_1600["match_count"], 1)
+        self.assertEqual(slot_1600["shortage"], 1)
+        self.assertEqual(slot_1600["replacements_available_count"], 1)
+        self.assertFalse(slot_1600["is_max_match"])
+        self.assertEqual([t["code"] for t in slot_1600["retained_therapists"]], [self.t1.therapist_code])
+        self.assertEqual(len(slot_1600["unavailable_orig_therapists"]), 1)
+        self.assertEqual(slot_1600["unavailable_orig_therapists"][0]["code"], self.t2.therapist_code)
+        self.assertIn("4:00 PM", slot_1600["unavailable_orig_therapists"][0]["reason"])
+
+        # Now also book replacement therapist T3 at 16:00 -> 16:00 becomes infeasible
+        TherapistBooking.objects.create(
+            therapist=self.t3,
+            date=target_date,
+            time_slot=self.afternoon_slot2,
+            visit=other_alloc,
+            status="BOOKED",
+        )
+        resp2 = self.client.get(
+            f"/sheduling/scheduling/api/patient-emergency-afternoon-slots/?booking_id={b_morning.id}"
+        )
+        self.assertEqual(resp2.status_code, 200)
+        slots_after = resp2.json()["afternoon_slots"]
+        slot_1430_after = next(s for s in slots_after if s["slot_id"] == self.afternoon_slot1.id)
+        slot_1600_after = next(s for s in slots_after if s["slot_id"] == self.afternoon_slot2.id)
+        self.assertTrue(slot_1430_after["is_feasible"])
+        self.assertEqual(slot_1600_after["replacements_available_count"], 0)
+        self.assertFalse(slot_1600_after["is_feasible"])
+
+    def test_scenario_3_rescheduled_treatment_shows_in_scheduled_therapy_session(self):
+        """
+        Scenario 3: After emergency rescheduling a morning treatment (08:30) to
+        afternoon (14:30), verify it appears in the Scheduled Therapies API
+        (`/sheduling/scheduling/api/therapy-data/` for both status=scheduled and
+        status=allocated) with the new afternoon timeslot, room, therapists, and
+        is_rescheduled=True.
+        """
+        target_date = timezone.localdate() + timedelta(days=7)
+        alloc, b_morning = self._seed_scheduled_morning_booking(target_date, room=self.room1)
+
+        confirm_resp = self.client.post(
+            "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+            data=json.dumps({
+                "booking_id": b_morning.id,
+                "target_slot_id": self.afternoon_slot1.id,
+                "target_room_id": self.room2.pk,
+                "reason": "Fever emergency reschedule to afternoon",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(confirm_resp.status_code, 200)
+        self.assertTrue(confirm_resp.json()["success"])
+
+        with patch("final_allocation.is_patient_active", return_value=True), \
+             patch("allocation_engine.core.primitives.patient_utils.is_patient_active", return_value=True):
+            for status_param in ("scheduled", "allocated"):
+                resp = self.client.get(
+                    f"/sheduling/scheduling/api/therapy-data/?date={target_date.isoformat()}&status={status_param}"
+                )
+                self.assertEqual(resp.status_code, 200, resp.content.decode("utf-8", errors="replace"))
+                payload = resp.json()
+                self.assertTrue(payload["success"])
+                rows = [r for r in payload["data"] if r["booking_id"] == b_morning.id]
+                self.assertEqual(
+                    len(rows),
+                    1,
+                    f"Rescheduled booking must appear once in status={status_param} list, got {payload['data']}",
+                )
+                row = rows[0]
+                self.assertEqual(row["timeslot"], "14:30")
+                self.assertEqual(row["status"], "scheduled")
+                self.assertEqual(row["booking_status"], "scheduled")
+                self.assertTrue(row["is_rescheduled"])
+                self.assertEqual(row["room_no"], "TR-2")
+                therapist_codes = {t.get("code") for t in row["therapists"]}
+                self.assertEqual(therapist_codes, {self.t1.therapist_code, self.t2.therapist_code})
+
+    def test_scenario_4_therapy_change_log_and_audit_log_correctly_shown(self):
+        """
+        Scenario 4: After confirming a patient emergency reschedule (08:30 TR-1 ->
+        14:30 TR-2), verify BOTH:
+        1. Therapy Change Log API (`/sheduling/scheduling/api/therapy-change-log/`)
+           correctly shows Slot / Time (08:30 AM -> 02:30 PM, changed=True) and
+           Room (TR-1 -> TR-2, changed=True).
+        2. Scheduling Audit Logs API (`/sheduling/scheduling/api/audit-logs-data/`)
+           correctly returns the `patient_emergency_reschedule` log entry with full
+           before/after state, reason, and user details.
+        """
+        target_date = timezone.localdate() + timedelta(days=8)
+        alloc, b_morning = self._seed_scheduled_morning_booking(target_date, room=self.room1)
+        reason_text = "Patient developed morning fever; shifted to 2:30 PM"
+
+        confirm_resp = self.client.post(
+            "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+            data=json.dumps({
+                "booking_id": b_morning.id,
+                "target_slot_id": self.afternoon_slot1.id,
+                "target_room_id": self.room2.pk,
+                "reason": reason_text,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(confirm_resp.status_code, 200)
+        self.assertTrue(confirm_resp.json()["success"])
+
+        # 1. Verify Therapy Change Log API
+        cl_resp = self.client.get(
+            "/sheduling/scheduling/api/therapy-change-log/",
+            data={
+                "allocation_id": str(alloc.id),
+                "booking_id": str(b_morning.id),
+                "date": target_date.isoformat(),
+            },
+        )
+        self.assertEqual(cl_resp.status_code, 200, cl_resp.content.decode("utf-8", errors="replace"))
+        cl_payload = cl_resp.json()
+        self.assertEqual(cl_payload["allocation_id"], alloc.id)
+        self.assertEqual(cl_payload["patient_reg_no"], self.patient.pat_reg_no)
+        self.assertEqual(cl_payload["therapy_name"], self.therapy.therapy_name)
+        self.assertEqual(len(cl_payload["change_log"]), 1)
+
+        entry = cl_payload["change_log"][0]
+        self.assertEqual(entry["booking_id"], b_morning.id)
+        changes_by_field = {c["field"]: c for c in entry["changes"]}
+        self.assertEqual(changes_by_field["Slot / Time"]["before"], "08:30 AM")
+        self.assertEqual(changes_by_field["Slot / Time"]["after"], "02:30 PM")
+        self.assertTrue(changes_by_field["Slot / Time"]["changed"])
+        self.assertEqual(changes_by_field["Room"]["before"], "TR-1")
+        self.assertEqual(changes_by_field["Room"]["after"], "TR-2")
+        self.assertTrue(changes_by_field["Room"]["changed"])
+
+        # 2. Verify Scheduling Audit Logs API (list + detail)
+        audit_list_resp = self.client.get(
+            "/sheduling/scheduling/api/audit-logs-data/",
+            data={
+                "date": target_date.isoformat(),
+                "change_type": "patient_emergency_reschedule",
+                "patient": self.patient.pat_reg_no,
+            },
+        )
+        self.assertEqual(audit_list_resp.status_code, 200, audit_list_resp.content.decode("utf-8", errors="replace"))
+        audit_list = audit_list_resp.json()
+        self.assertTrue(audit_list["success"])
+        self.assertEqual(audit_list["total_found"], 1)
+        log_summary = audit_list["logs"][0]
+        self.assertEqual(log_summary["change_type"], "patient_emergency_reschedule")
+        self.assertEqual(log_summary["patient_reg_no"], self.patient.pat_reg_no)
+        self.assertEqual(log_summary["room_number"], "TR-2")
+        self.assertIn("8:30 AM", log_summary["time_slot_label"])
+        self.assertIn("2:30 PM", log_summary["time_slot_label"])
+        self.assertEqual(log_summary["reason"], reason_text)
+        self.assertEqual(log_summary["changed_by_name"], self.user.username)
+
+        # Fetch full detail record via log_id
+        detail_resp = self.client.get(
+            f"/sheduling/scheduling/api/audit-logs-data/?log_id={log_summary['id']}"
+        )
+        self.assertEqual(detail_resp.status_code, 200)
+        detail = detail_resp.json()["log"]
+        self.assertEqual(detail["before_state"]["slot"], "8:30 AM")
+        self.assertEqual(detail["before_state"]["room"], "TR-1")
+        self.assertEqual(len(detail["before_state"]["therapists"]), 2)
+        self.assertEqual(detail["after_state"]["slot"], "2:30 PM")
+        self.assertEqual(detail["after_state"]["room"], "TR-2")
+        self.assertEqual(len(detail["after_state"]["therapists"]), 2)
+        self.assertEqual(detail["after_state"]["retained_count"], 2)
+        self.assertEqual(detail["after_state"]["replaced_count"], 0)

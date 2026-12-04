@@ -20,22 +20,47 @@ Requirements Verified:
    - slot_master_toggle_vasthi toggles is_vasthi_slot.
 """
 
+import json
 import pytest
-from datetime import date, time
+from datetime import date, time, timedelta
+from unittest.mock import patch
 from django.test import TestCase, Client
 from django.urls import reverse
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 
-from masters.models import TherapyMaster, SlotMaster, TherapyGroup
-from Patient.models import TreatmentRoom, RoomName, RoomBooking
-from Sheduling.models import PatientSnapshot
+from masters.models import (
+    TherapyMaster,
+    SlotMaster,
+    TherapyGroup,
+    TherapistGrade,
+    TherapistMaster,
+)
+from Patient.models import (
+    TreatmentRoom,
+    RoomName,
+    RoomBooking,
+    TherapistBooking,
+    AllocationAttempt,
+)
+from Sheduling.models import (
+    PatientSnapshot,
+    TherapyAllocation,
+    Booking,
+    FinalScheduleRun,
+    TherapistContinuityPlan,
+)
+from allocation_engine.core.allocators.slot_policy import get_allowed_slot_values
 from reshedule import (
     is_vasthi_treatment,
     get_vasthi_slots,
     allocate_vasthi_treatment_room,
     allocate_treatment_room as reshedule_allocate_treatment_room,
 )
-from final_allocation import allocate_treatment_room as final_allocate_treatment_room
+from final_allocation import (
+    allocate_treatment_room as final_allocate_treatment_room,
+    bulk_allocate_for_date,
+)
 
 
 @pytest.mark.django_db
@@ -421,4 +446,614 @@ class TestVasthiTherapyAllocation(TestCase):
             self.assertFalse(s.get("is_vamanam_slot"))
         self.assertTrue(any(s.get("start_time") == "08:30" for s in reg_slots))
         self.assertTrue(any(s.get("start_time") == "10:00" for s in reg_slots))
+
+
+@pytest.mark.django_db(transaction=True)
+class TestVasthiSchedulingRulesScenarios(TestCase):
+    """
+    End-to-end tests for Vasthi scheduling rules:
+    1. Turn on 08:30 as Vasthi slot & mark treatment as Vasthi in Therapy Master ->
+       Add Therapy page only shows Vasthi slots when selected.
+    2. Vasthi should be scheduled to Vasthi slot only (08:30 when 08:30 is turned on).
+    3. Cancel a Vasthi treatment for a patient at 08:30 and re-add the same Vasthi
+       treatment at 08:30 -> allocated to 08:30 slot.
+    4. Resume a cancelled Vasthi treatment -> allocated to Vasthi slot (08:30).
+    """
+
+    def setUp(self):
+        # Slots: 08:30 (Vasthi), 10:00 (normal), 14:30 (normal)
+        self.slot_0830, _ = SlotMaster.objects.get_or_create(
+            slot_number=2,
+            defaults={
+                "slot_time": time(8, 30),
+                "slot_name": "08:30 AM",
+                "is_active": True,
+                "is_vasthi_slot": True,
+                "is_vamanam_slot": False,
+            },
+        )
+        self.slot_0830.slot_time = time(8, 30)
+        self.slot_0830.is_active = True
+        self.slot_0830.is_vasthi_slot = True
+        self.slot_0830.is_vamanam_slot = False
+        self.slot_0830.save()
+
+        self.slot_1000, _ = SlotMaster.objects.get_or_create(
+            slot_number=3,
+            defaults={
+                "slot_time": time(10, 0),
+                "slot_name": "10:00 AM",
+                "is_active": True,
+                "is_vasthi_slot": False,
+                "is_vamanam_slot": False,
+            },
+        )
+        self.slot_1000.slot_time = time(10, 0)
+        self.slot_1000.is_active = True
+        self.slot_1000.is_vasthi_slot = False
+        self.slot_1000.is_vamanam_slot = False
+        self.slot_1000.save()
+
+        self.slot_1430, _ = SlotMaster.objects.get_or_create(
+            slot_number=5,
+            defaults={
+                "slot_time": time(14, 30),
+                "slot_name": "02:30 PM",
+                "is_active": True,
+                "is_vasthi_slot": False,
+                "is_vamanam_slot": False,
+            },
+        )
+        self.slot_1430.slot_time = time(14, 30)
+        self.slot_1430.is_active = True
+        self.slot_1430.is_vasthi_slot = False
+        self.slot_1430.is_vamanam_slot = False
+        self.slot_1430.save()
+
+        # Ensure no other active slot is accidentally marked as Vasthi
+        SlotMaster.objects.exclude(pk=self.slot_0830.pk).update(is_vasthi_slot=False)
+
+        # Rooms (DS-1 maps to TR-1, TR-2, TR-3, TR-4, TR-7, TR-8)
+        for rno in ("TR-1", "TR-2"):
+            rn, _ = RoomName.objects.get_or_create(name=f"Room {rno}", defaults={"is_active": True})
+            room, _ = TreatmentRoom.objects.get_or_create(
+                room_no=rno,
+                defaults={"room_name": rn, "floor": "G", "is_active": True},
+            )
+            room.is_active = True
+            room.save()
+
+        # Therapist grade & active therapists
+        self.grade, _ = TherapistGrade.objects.get_or_create(
+            name="Senior Therapist",
+            defaults={"display_order": 1, "is_active": True},
+        )
+        self.th1, _ = TherapistMaster.objects.get_or_create(
+            therapist_code="TH_VASTHI_1",
+            defaults={
+                "therapist_name": "Vasthi Therapist One",
+                "therapist_gender": "Male",
+                "therapist_grade": self.grade,
+                "employee_code": "EMP_VASTHI_1",
+                "is_bathing_therapist": True,
+                "is_active": True,
+            },
+        )
+        self.th2, _ = TherapistMaster.objects.get_or_create(
+            therapist_code="TH_VASTHI_2",
+            defaults={
+                "therapist_name": "Vasthi Therapist Two",
+                "therapist_gender": "Male",
+                "therapist_grade": self.grade,
+                "employee_code": "EMP_VASTHI_2",
+                "is_bathing_therapist": True,
+                "is_active": True,
+            },
+        )
+
+        # Therapies:
+        # 1) Custom therapy with neutral name (not containing "vasthi") to verify dynamic master toggle
+        self.custom_therapy, _ = TherapyMaster.objects.get_or_create(
+            therapy_code="THEB_VST_CUSTOM",
+            defaults={
+                "therapy_name": "Custom Detox Protocol",
+                "therapy_category": "Medium",
+                "therapy_duration": "45",
+                "bathing_required": "No",
+                "treatment_room_required": "Yes",
+                "no_of_senior_therapist": 1,
+                "total_no_of_therapist": 1,
+                "is_vasthi": False,
+                "is_active": True,
+            },
+        )
+        self.custom_therapy.is_vasthi = False
+        self.custom_therapy.therapy_group = None
+        self.custom_therapy.no_of_senior_therapist = 1
+        self.custom_therapy.total_no_of_therapist = 1
+        self.custom_therapy.treatment_room_required = "Yes"
+        self.custom_therapy.bathing_required = "No"
+        self.custom_therapy.is_active = True
+        self.custom_therapy.save()
+
+        # 2) Standard Vasthi therapy
+        self.grp_vasthi, _ = TherapyGroup.objects.get_or_create(name="Vasthi", defaults={"is_active": True})
+        self.kashaya_therapy, _ = TherapyMaster.objects.get_or_create(
+            therapy_code="THEB_VST_KASH",
+            defaults={
+                "therapy_name": "Kashayavasthi Rule Test",
+                "therapy_group": self.grp_vasthi,
+                "therapy_category": "Medium",
+                "therapy_duration": "45",
+                "bathing_required": "No",
+                "treatment_room_required": "Yes",
+                "no_of_senior_therapist": 1,
+                "total_no_of_therapist": 1,
+                "is_vasthi": True,
+                "is_active": True,
+            },
+        )
+        self.kashaya_therapy.is_vasthi = True
+        self.kashaya_therapy.no_of_senior_therapist = 1
+        self.kashaya_therapy.total_no_of_therapist = 1
+        self.kashaya_therapy.treatment_room_required = "Yes"
+        self.kashaya_therapy.bathing_required = "No"
+        self.kashaya_therapy.is_active = True
+        self.kashaya_therapy.save()
+
+        # Admin user & authenticated client
+        User = get_user_model()
+        self.admin_user, _ = User.objects.get_or_create(
+            username="vasthi_sched_admin",
+            defaults={"is_staff": True, "is_superuser": True, "role": "super_admin"},
+        )
+        self.admin_user.role = "super_admin"
+        self.admin_user.set_password("pass123")
+        self.admin_user.save()
+
+        self.client = Client()
+        self.client.force_login(self.admin_user)
+
+        # Always use future dates so _schedule_lock_upto_date() never blocks cancel/allocate
+        self.future_base = timezone.localdate() + timedelta(days=10)
+
+    def tearDown(self):
+        TherapistContinuityPlan.objects.filter(date__gte=self.future_base).delete()
+        AllocationAttempt.objects.filter(date__gte=self.future_base).delete()
+        RoomBooking.objects.filter(date__gte=self.future_base).delete()
+        TherapistBooking.objects.filter(date__gte=self.future_base).delete()
+        Booking.objects.filter(date__gte=self.future_base).delete()
+        FinalScheduleRun.objects.filter(run_date__gte=self.future_base).delete()
+        TherapyAllocation.objects.filter(patient__pat_reg_no__startswith="PAT-VST-").delete()
+        PatientSnapshot.objects.filter(pat_reg_no__startswith="PAT-VST-").delete()
+
+    def _post_therapy_entry(self, action, payload):
+        url = reverse("patient_therapy") + f"?action={action}"
+        with patch("final_allocation.is_patient_active", return_value=True), \
+             patch("reshedule.is_patient_active", return_value=True), \
+             patch("allocation_engine.core.primitives.patient_utils.is_patient_active", return_value=True), \
+             patch("Sheduling.nurse_allocation.allocate_nurses_for_date", return_value=None):
+            return self.client.post(url, data=json.dumps(payload), content_type="application/json")
+
+    def _run_bulk(self, target_date):
+        with patch("final_allocation.is_patient_active", return_value=True), \
+             patch("allocation_engine.core.primitives.patient_utils.is_patient_active", return_value=True):
+            return bulk_allocate_for_date(target_date.isoformat())
+
+    # ------------------------------------------------------------------
+    # Scenario 1: Turn on 08:30 as Vasthi slot & mark treatment as Vasthi
+    #             -> Add Therapy page shows ONLY Vasthi slots
+    # ------------------------------------------------------------------
+    def test_scenario_1_toggle_0830_vasthi_slot_and_therapy_shows_only_vasthi_slots_on_add_therapy(self):
+        """
+        Scenario 1:
+        - Start with 08:30 NOT marked as Vasthi slot and custom therapy NOT marked as Vasthi.
+        - Turn ON 08:30 via slot_master_toggle_vasthi.
+        - Mark custom treatment as Vasthi via therapy_master_toggle_vasthi.
+        - On Add Therapy page:
+          * search_therapies flags the therapy with is_vasthi=True.
+          * action=slots (both by therapy_code/therapy_name and filter_type=vasthi_only)
+            returns ONLY the 08:30 Vasthi slot (excluding 10:00 and 14:30).
+        """
+        # Start with both toggles OFF
+        self.slot_0830.is_vasthi_slot = False
+        self.slot_0830.save(update_fields=["is_vasthi_slot"])
+        self.custom_therapy.is_vasthi = False
+        self.custom_therapy.save(update_fields=["is_vasthi"])
+
+        # 1. Turn ON 08:30 as Vasthi slot in Slot Master
+        slot_toggle_url = reverse("slot_master_toggle_vasthi", kwargs={"pk": self.slot_0830.pk})
+        slot_resp = self.client.post(slot_toggle_url, HTTP_X_REQUESTED_WITH="XMLHttpRequest")
+        self.assertEqual(slot_resp.status_code, 200)
+        self.assertTrue(slot_resp.json()["is_vasthi_slot"])
+        self.slot_0830.refresh_from_db()
+        self.assertTrue(self.slot_0830.is_vasthi_slot)
+
+        # 2. Mark treatment as Vasthi in Therapy Master
+        th_toggle_url = reverse("therapy_master_toggle_vasthi", kwargs={"pk": self.custom_therapy.pk})
+        th_resp = self.client.post(th_toggle_url, HTTP_X_REQUESTED_WITH="XMLHttpRequest")
+        self.assertEqual(th_resp.status_code, 200)
+        self.assertTrue(th_resp.json()["is_vasthi"])
+        self.custom_therapy.refresh_from_db()
+        self.assertTrue(self.custom_therapy.is_vasthi)
+
+        # 3. Verify Add Therapy search_therapies reports is_vasthi=True for the selected treatment
+        search_url = reverse("patient_therapy") + "?action=search_therapies&q=Custom Detox"
+        search_resp = self.client.get(search_url)
+        self.assertEqual(search_resp.status_code, 200)
+        matched = next(
+            (t for t in search_resp.json() if t.get("therapy_code") == self.custom_therapy.therapy_code),
+            None,
+        )
+        self.assertIsNotNone(matched)
+        self.assertTrue(matched["is_vasthi"])
+
+        # 4. Selecting this treatment on Add Therapy -> slots API returns ONLY Vasthi slot (08:30)
+        slots_by_therapy_url = (
+            reverse("patient_therapy")
+            + f"?action=slots&therapy_code={self.custom_therapy.therapy_code}"
+            + f"&therapy_name={self.custom_therapy.therapy_name}"
+        )
+        res_by_therapy = self.client.get(slots_by_therapy_url)
+        self.assertEqual(res_by_therapy.status_code, 200)
+        returned_times = [s["start_time"] for s in res_by_therapy.json().get("slots", [])]
+        self.assertEqual(
+            returned_times,
+            ["08:30"],
+            f"Add Therapy slots for a Vasthi treatment must show ONLY 08:30 Vasthi slot, got {returned_times}",
+        )
+
+        # Also verify filter_type=vasthi_only used by Add Therapy JS
+        slots_vasthi_only_url = reverse("patient_therapy") + "?action=slots&filter_type=vasthi_only"
+        res_vasthi_only = self.client.get(slots_vasthi_only_url)
+        self.assertEqual(res_vasthi_only.status_code, 200)
+        vasthi_only_slots = res_vasthi_only.json().get("slots", [])
+        self.assertEqual([s["start_time"] for s in vasthi_only_slots], ["08:30"])
+        self.assertTrue(all(s["is_vasthi_slot"] for s in vasthi_only_slots))
+
+    # ------------------------------------------------------------------
+    # Scenario 2: Vasthi should be scheduled to Vasthi slot only (08:30)
+    # ------------------------------------------------------------------
+    def test_scenario_2_vasthi_scheduled_to_vasthi_slot_only(self):
+        """
+        Scenario 2:
+        With 08:30 turned on as the Vasthi slot:
+        - Submitting a Vasthi therapy on Add Therapy (even if a non-Vasthi slot 10:00
+          is posted) normalizes to 08:30 and bulk_allocate_for_date schedules it to 08:30.
+        - A draft Vasthi booking seeded on non-Vasthi slot 10:00 is forced by
+          bulk_allocate_for_date onto 08:30 (Booking, RoomBooking, TherapistBooking all 08:30).
+        - Slot policy restricts Vasthi treatments strictly to ['08:30'].
+        """
+        target_d1 = self.future_base + timedelta(days=1)
+        target_d2 = self.future_base + timedelta(days=2)
+
+        # Mark custom therapy as Vasthi
+        self.custom_therapy.is_vasthi = True
+        self.custom_therapy.save(update_fields=["is_vasthi"])
+
+        # Part A: Add Therapy action=allocate with non-Vasthi slot '10:00' -> normalized to 08:30
+        resp = self._post_therapy_entry(
+            "allocate",
+            {
+                "patient_reg_no": "PAT-VST-S2A",
+                "patient_name": "Vasthi Patient S2A",
+                "patient_sex": "Male",
+                "patient_age": "40",
+                "patient_room_no": "DS-1",
+                "therapy_code": self.custom_therapy.therapy_code,
+                "therapy_name": self.custom_therapy.therapy_name,
+                "from_date": target_d1.isoformat(),
+                "to_date": target_d1.isoformat(),
+                "timeslot": "10:00",  # non-Vasthi slot should be forced to 08:30
+            },
+        )
+        self.assertEqual(resp.status_code, 201, f"Allocate failed: {resp.content}")
+        alloc_id = resp.json()["allocation_id"]
+        alloc = TherapyAllocation.objects.get(pk=alloc_id)
+        self.assertEqual(alloc.timeslot_id, self.slot_0830.id)
+
+        bk1 = Booking.objects.get(allocation=alloc, date=target_d1)
+        self.assertEqual(bk1.timeslot_id, self.slot_0830.id)
+
+        bulk_res1 = self._run_bulk(target_d1)
+        self.assertTrue(bulk_res1["success"])
+        self.assertEqual(bulk_res1["successful"], 1)
+
+        bk1.refresh_from_db()
+        self.assertEqual(bk1.status, "scheduled")
+        self.assertEqual(bk1.timeslot_id, self.slot_0830.id)
+        self.assertTrue(
+            RoomBooking.objects.filter(visit=bk1, date=target_d1, time_slot=self.slot_0830, status="BOOKED").exists()
+        )
+        self.assertTrue(
+            TherapistBooking.objects.filter(visit=alloc, date=target_d1, time_slot=self.slot_0830, status="BOOKED").exists()
+        )
+
+        # Part B: Draft Vasthi booking directly seeded on non-Vasthi slot 10:00 -> bulk_allocate_for_date moves to 08:30
+        pat2 = PatientSnapshot.objects.create(
+            pat_reg_no="PAT-VST-S2B",
+            pat_name="Vasthi Patient S2B",
+            pat_sex="Male",
+            pat_age="42",
+            pat_room_no="DS-1",
+        )
+        alloc2 = TherapyAllocation.objects.create(
+            patient=pat2,
+            therapy_code=self.kashaya_therapy.therapy_code,
+            therapy_name=self.kashaya_therapy.therapy_name,
+            from_date=target_d2,
+            to_date=target_d2,
+            days=1,
+            timeslot=self.slot_1000,  # non-Vasthi slot
+            status="draft",
+        )
+        bk2 = Booking.objects.create(
+            allocation=alloc2,
+            date=target_d2,
+            timeslot=self.slot_1000,  # non-Vasthi slot
+            status="draft",
+            snapshot_therapy_name=self.kashaya_therapy.therapy_name,
+        )
+
+        bulk_res2 = self._run_bulk(target_d2)
+        self.assertTrue(bulk_res2["success"])
+        self.assertEqual(bulk_res2["successful"], 1)
+
+        bk2.refresh_from_db()
+        self.assertEqual(bk2.status, "scheduled")
+        self.assertEqual(
+            bk2.timeslot_id,
+            self.slot_0830.id,
+            "Vasthi draft booking on 10:00 must be scheduled strictly to Vasthi slot 08:30",
+        )
+        self.assertTrue(
+            RoomBooking.objects.filter(visit=bk2, date=target_d2, time_slot=self.slot_0830, status="BOOKED").exists()
+        )
+        self.assertTrue(
+            TherapistBooking.objects.filter(visit=alloc2, date=target_d2, time_slot=self.slot_0830, status="BOOKED").exists()
+        )
+
+        # Part C: Slot policy restricts allowed slots to Vasthi slot only
+        allowed = get_allowed_slot_values(
+            "IP",
+            "Medium",
+            therapy_name=self.kashaya_therapy.therapy_name,
+            therapy_code=self.kashaya_therapy.therapy_code,
+        )
+        self.assertEqual(allowed, ["08:30"])
+
+    # ------------------------------------------------------------------
+    # Scenario 3: Cancel Vasthi at 08:30 and re-add same Vasthi at 08:30
+    #             -> allocated to 08:30 slot
+    # ------------------------------------------------------------------
+    def test_scenario_3_cancel_vasthi_at_0830_and_readd_same_vasthi_at_0830(self):
+        """
+        Scenario 3:
+        - Patient is scheduled for a Vasthi treatment at 08:30 (FinalScheduleRun exists).
+        - Cancel that Vasthi treatment via action=cancel_therapy.
+        - Re-add the exact same Vasthi treatment for the same patient at 08:30 via action=allocate.
+        - Expected: The newly added Vasthi treatment is allocated (scheduled) cleanly to 08:30.
+        """
+        target_d = self.future_base + timedelta(days=5)
+        FinalScheduleRun.objects.get_or_create(run_date=target_d)
+
+        payload = {
+            "patient_reg_no": "PAT-VST-S3",
+            "patient_name": "Vasthi Cancel Readd Patient",
+            "patient_sex": "Male",
+            "patient_age": "45",
+            "patient_room_no": "DS-1",
+            "therapy_code": self.kashaya_therapy.therapy_code,
+            "therapy_name": self.kashaya_therapy.therapy_name,
+            "from_date": target_d.isoformat(),
+            "to_date": target_d.isoformat(),
+            "timeslot": "08:30",
+        }
+
+        # 1. Initial add + auto-allocation at 08:30
+        add1_resp = self._post_therapy_entry("allocate", payload)
+        self.assertEqual(add1_resp.status_code, 201, f"Initial allocate failed: {add1_resp.content}")
+        alloc1_id = add1_resp.json()["allocation_id"]
+        bk1 = Booking.objects.get(allocation_id=alloc1_id, date=target_d)
+        self.assertEqual(bk1.status, "scheduled")
+        self.assertEqual(bk1.timeslot_id, self.slot_0830.id)
+
+        # 2. Cancel the Vasthi treatment at 08:30
+        cancel_resp = self._post_therapy_entry(
+            "cancel_therapy",
+            {
+                "allocation_id": alloc1_id,
+                "cancel_from": target_d.isoformat(),
+                "cancel_to": target_d.isoformat(),
+                "reason": "Patient requested cancellation",
+            },
+        )
+        self.assertEqual(cancel_resp.status_code, 200, f"Cancel failed: {cancel_resp.content}")
+        bk1.refresh_from_db()
+        self.assertEqual(bk1.status, "cancelled")
+        self.assertIsNone(bk1.room)
+        self.assertFalse(
+            RoomBooking.objects.filter(
+                visit=bk1, date=target_d, time_slot=self.slot_0830, status="BOOKED"
+            ).exists()
+        )
+        self.assertFalse(
+            TherapistBooking.objects.filter(
+                visit_id=alloc1_id, date=target_d, time_slot=self.slot_0830, status="BOOKED"
+            ).exists()
+        )
+
+        # 3. Re-add the SAME Vasthi treatment for the SAME patient at 08:30
+        add2_resp = self._post_therapy_entry("allocate", payload)
+        self.assertEqual(add2_resp.status_code, 201, f"Re-add allocate failed: {add2_resp.content}")
+        add2_data = add2_resp.json()
+        self.assertFalse(add2_data.get("deduplicated", False), "Must create a new allocation after cancellation")
+        alloc2_id = add2_data["allocation_id"]
+        self.assertNotEqual(alloc2_id, alloc1_id)
+
+        bk2 = Booking.objects.get(allocation_id=alloc2_id, date=target_d)
+        self.assertEqual(
+            bk2.status,
+            "scheduled",
+            f"Re-added Vasthi booking should be scheduled at 08:30, failure_reason={bk2.failure_reason!r}",
+        )
+        self.assertEqual(bk2.timeslot_id, self.slot_0830.id)
+        self.assertIsNotNone(bk2.room)
+        self.assertTrue(
+            RoomBooking.objects.filter(
+                visit=bk2, date=target_d, time_slot=self.slot_0830, status="BOOKED"
+            ).exists()
+        )
+        self.assertTrue(
+            TherapistBooking.objects.filter(
+                visit_id=alloc2_id, date=target_d, time_slot=self.slot_0830, status="BOOKED"
+            ).exists()
+        )
+
+    # ------------------------------------------------------------------
+    # Scenario 4: Resume a cancelled Vasthi treatment -> allocated to Vasthi slot
+    # ------------------------------------------------------------------
+    def test_scenario_4_resume_vasthi_treatment_allocates_to_vasthi_slot(self):
+        """
+        Scenario 4:
+        - Path A (FinalScheduleRun exists): Schedule Vasthi at 08:30 -> cancel ->
+          resume_therapy immediately allocates the resumed booking to the Vasthi slot (08:30).
+        - Path B (Before FinalScheduleRun): Cancel draft Vasthi -> resume_therapy restores
+          draft -> bulk_allocate_for_date schedules it to the Vasthi slot (08:30).
+        """
+        # --- Path A: Immediate allocation on resume when FinalScheduleRun exists ---
+        d_live = self.future_base + timedelta(days=8)
+        FinalScheduleRun.objects.get_or_create(run_date=d_live)
+
+        add_resp = self._post_therapy_entry(
+            "allocate",
+            {
+                "patient_reg_no": "PAT-VST-S4A",
+                "patient_name": "Vasthi Resume Live Patient",
+                "patient_sex": "Male",
+                "patient_age": "48",
+                "patient_room_no": "DS-1",
+                "therapy_code": self.kashaya_therapy.therapy_code,
+                "therapy_name": self.kashaya_therapy.therapy_name,
+                "from_date": d_live.isoformat(),
+                "to_date": d_live.isoformat(),
+                "timeslot": "08:30",
+            },
+        )
+        self.assertEqual(add_resp.status_code, 201)
+        alloc_live_id = add_resp.json()["allocation_id"]
+        bk_live = Booking.objects.get(allocation_id=alloc_live_id, date=d_live)
+        self.assertEqual(bk_live.status, "scheduled")
+        self.assertEqual(bk_live.timeslot_id, self.slot_0830.id)
+
+        # Cancel
+        cancel_resp = self._post_therapy_entry(
+            "cancel_therapy",
+            {
+                "allocation_id": alloc_live_id,
+                "cancel_from": d_live.isoformat(),
+                "cancel_to": d_live.isoformat(),
+                "reason": "Temporary hold",
+            },
+        )
+        self.assertEqual(cancel_resp.status_code, 200)
+        bk_live.refresh_from_db()
+        self.assertEqual(bk_live.status, "cancelled")
+
+        # Resume -> should auto-allocate strictly to Vasthi slot (08:30)
+        resume_resp = self._post_therapy_entry(
+            "resume_therapy",
+            {
+                "allocation_id": alloc_live_id,
+                "resume_date": d_live.isoformat(),
+            },
+        )
+        self.assertEqual(resume_resp.status_code, 200, f"Resume failed: {resume_resp.content}")
+
+        bk_live.refresh_from_db()
+        self.assertEqual(
+            bk_live.status,
+            "scheduled",
+            f"Resumed Vasthi booking must be allocated, failure_reason={bk_live.failure_reason!r}",
+        )
+        self.assertEqual(bk_live.timeslot_id, self.slot_0830.id)
+        self.assertIsNotNone(bk_live.room)
+        self.assertTrue(
+            RoomBooking.objects.filter(
+                visit=bk_live, date=d_live, time_slot=self.slot_0830, status="BOOKED"
+            ).exists()
+        )
+        self.assertTrue(
+            TherapistBooking.objects.filter(
+                visit_id=alloc_live_id, date=d_live, time_slot=self.slot_0830, status="BOOKED"
+            ).exists()
+        )
+
+        # --- Path B: Resume before FinalScheduleRun -> draft -> bulk_allocate_for_date ---
+        d_draft = self.future_base + timedelta(days=9)
+        add_draft_resp = self._post_therapy_entry(
+            "allocate",
+            {
+                "patient_reg_no": "PAT-VST-S4B",
+                "patient_name": "Vasthi Resume Draft Patient",
+                "patient_sex": "Male",
+                "patient_age": "50",
+                "patient_room_no": "DS-1",
+                "therapy_code": self.kashaya_therapy.therapy_code,
+                "therapy_name": self.kashaya_therapy.therapy_name,
+                "from_date": d_draft.isoformat(),
+                "to_date": d_draft.isoformat(),
+                "timeslot": "08:30",
+            },
+        )
+        self.assertEqual(add_draft_resp.status_code, 201)
+        alloc_draft_id = add_draft_resp.json()["allocation_id"]
+        bk_draft = Booking.objects.get(allocation_id=alloc_draft_id, date=d_draft)
+        self.assertEqual(bk_draft.status, "draft")
+
+        # Cancel then resume
+        self.assertEqual(
+            self._post_therapy_entry(
+                "cancel_therapy",
+                {
+                    "allocation_id": alloc_draft_id,
+                    "cancel_from": d_draft.isoformat(),
+                    "cancel_to": d_draft.isoformat(),
+                    "reason": "Temporary hold before schedule run",
+                },
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self._post_therapy_entry(
+                "resume_therapy",
+                {
+                    "allocation_id": alloc_draft_id,
+                    "resume_date": d_draft.isoformat(),
+                },
+            ).status_code,
+            200,
+        )
+        bk_draft.refresh_from_db()
+        self.assertEqual(bk_draft.status, "draft")
+
+        # Run Final Schedule -> allocated to 08:30 Vasthi slot
+        res_draft = self._run_bulk(d_draft)
+        self.assertTrue(res_draft["success"])
+        self.assertEqual(res_draft["successful"], 1)
+
+        bk_draft.refresh_from_db()
+        self.assertEqual(bk_draft.status, "scheduled")
+        self.assertEqual(bk_draft.timeslot_id, self.slot_0830.id)
+        self.assertIsNotNone(bk_draft.room)
+        self.assertTrue(
+            RoomBooking.objects.filter(
+                visit=bk_draft, date=d_draft, time_slot=self.slot_0830, status="BOOKED"
+            ).exists()
+        )
+        self.assertTrue(
+            TherapistBooking.objects.filter(
+                visit_id=alloc_draft_id, date=d_draft, time_slot=self.slot_0830, status="BOOKED"
+            ).exists()
+        )
 
