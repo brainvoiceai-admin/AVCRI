@@ -2384,6 +2384,15 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                             # Check if assignment already exists for THIS booking
                             existing = BookingAssignment.objects.filter(booking=booking, therapist=therapist_obj).first()
                             if existing:
+                                if (
+                                    existing.status != 'assigned'
+                                    or existing.booking_date != target_date
+                                    or existing.booking_timeslot_id != getattr(slot_master, 'pk', None)
+                                ):
+                                    existing.status = 'assigned'
+                                    existing.booking_date = target_date
+                                    existing.booking_timeslot = slot_master
+                                    existing.save(update_fields=['status', 'booking_date', 'booking_timeslot'])
                                 ba_obj = existing
                                 ba_created = False
                                 print(f"[CONTINUITY PASS2] BookingAssignment already exists: pk={ba_obj.pk} for therapist {t.therapist_code}")

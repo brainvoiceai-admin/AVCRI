@@ -674,7 +674,7 @@ def reallocate_patient_future_bookings(patient_id):
 
                 ba_count = 0
                 for t in allocated_therapists:
-                    create_therapist_booking_safe(
+                    tb_obj, _ = create_therapist_booking_safe(
                         therapist=t,
                         date=booking.date,
                         time_slot=booking.timeslot,
@@ -682,6 +682,8 @@ def reallocate_patient_future_bookings(patient_id):
                         therapy_name=alloc.therapy_name,
                         patient_id=patient_id_str
                     )
+                    if not tb_obj or (alloc and tb_obj.visit_id != alloc.id):
+                        continue
                     try:
                         therapist_obj, _ = Therapist.objects.get_or_create(
                             therapist_code=t.therapist_code,
@@ -704,13 +706,20 @@ def reallocate_patient_future_bookings(patient_id):
                     except Exception as ba_err:
                         print(f"[REALLOCATE PREF] Error creating BookingAssignment for therapist {getattr(t, 'therapist_code', 'unknown')}: {ba_err}")
 
-                if ba_count >= req_total:
+                from allocation_engine.core.primitives.booking_persistence import (
+                    get_booking_therapist_satisfaction,
+                    cleanup_failed_booking_resources,
+                )
+                satisfied, req_cnt, act_cnt = get_booking_therapist_satisfaction(booking)
+                if satisfied and ba_count >= req_total:
                     booking.status = 'scheduled'
-                    booking.save(update_fields=['status', 'updated_at'])
-                else:
-                    booking.status = 'failed'
-                    booking.failure_reason = 'insufficient_therapists_assigned'
+                    booking.failure_reason = ''
                     booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+                else:
+                    cleanup_failed_booking_resources(
+                        booking,
+                        failure_reason=f'insufficient_therapists_assigned ({act_cnt}/{req_cnt})',
+                    )
             else:
                 TherapistBooking.objects.filter(
                     visit_id=alloc.id,

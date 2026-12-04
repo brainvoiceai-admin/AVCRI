@@ -48,6 +48,10 @@ ALL_SUB_REASONS = {
         "1. Patient / VIP Preference: Assigned per VIP/Cottage patient's preferred choice (SCH_REQ_067).",
         "2. Doctor Preference: Assigned per Doctor's explicit order (DOC_REQ_008).",
         "3. Language Match: Assigned to satisfy patient language preference."
+    ],
+    'preferred_reassigned': [
+        "1. Preferred Therapist Reassignment: Previous therapist was assigned as preferred therapist for another specific/VIP patient, so this patient received a replacement therapist.",
+        "2. Preferred Therapist Auto-Reschedule: Previous therapist was assigned as preferred therapist for another specific/VIP patient, so this session was automatically rescheduled with a replacement therapist."
     ]
 }
 
@@ -57,7 +61,8 @@ STATUS_LABELS = {
     'violet': "Conflict / Assigned Elsewhere",
     'red': "Avoidable Break / Unassigned",
     'gray': "Unavailable / On Leave",
-    'blue': "Preference Allocation"
+    'blue': "Preference Allocation",
+    'preferred_reassigned': "Preferred Therapist Reassignment (Replaced)"
 }
 
 CORE_MEANINGS = {
@@ -66,7 +71,8 @@ CORE_MEANINGS = {
     'violet': "Previous therapist is on duty, but occupied with another patient.",
     'red': "Previous therapist is free and available, but was not assigned.",
     'gray': "Previous therapist is legitimately not in the active pool.",
-    'blue': "Assigned specifically due to a registered preference."
+    'blue': "Assigned specifically due to a registered preference.",
+    'preferred_reassigned': "Previous therapist was assigned as preferred therapist for another specific patient, so a replacement therapist was assigned."
 }
 
 @api_access_required
@@ -292,26 +298,82 @@ def continuity_matrix_api(request):
         except Exception:
             pass
 
+        vip_snapshot_regs = set()
+        try:
+            for reg_val in PatientSnapshot.objects.filter(is_vip=True).values_list('pat_reg_no', flat=True):
+                rc = normalize_patient_reg_no(reg_val)
+                if rc:
+                    vip_snapshot_regs.add(rc)
+                    digits = ''.join(ch for ch in rc if ch.isdigit())
+                    if digits:
+                        vip_snapshot_regs.add(digits)
+        except Exception:
+            pass
+
+        def _is_vip_patient(reg_no='', pat_obj=None, visit_obj=None):
+            if visit_obj and getattr(visit_obj, 'is_vip', False):
+                return True
+            if pat_obj and getattr(pat_obj, 'is_vip', False):
+                return True
+            rc = normalize_patient_reg_no(reg_no)
+            if not rc:
+                return False
+            digits = ''.join(ch for ch in rc if ch.isdigit())
+            return (
+                (rc in vip_profile_regs)
+                or (rc in vip_snapshot_regs)
+                or (bool(digits) and (digits in vip_regs or digits in vip_snapshot_regs))
+            )
+
         # Workload counts & occupation mappings
         all_active_tb = TherapistBooking.objects.filter(
             date__range=[from_date, to_date]
         ).exclude(status__icontains='fail').exclude(status__icontains='cancel').select_related('visit__patient', 'therapist')
 
+        missing_pat_ids = set()
+        tb_list = list(all_active_tb)
+        for b in tb_list:
+            if not (b.visit and b.visit.patient) and b.patient_id:
+                missing_pat_ids.add(b.patient_id)
+        snapshot_by_id = {}
+        if missing_pat_ids:
+            try:
+                snapshot_by_id = {
+                    ps.id: ps
+                    for ps in PatientSnapshot.objects.filter(id__in=list(missing_pat_ids))
+                }
+            except Exception:
+                snapshot_by_id = {}
+
         daily_therapist_counts = defaultdict(lambda: defaultdict(int))  # date -> therapist_id -> count
         therapist_slot_assignments = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))  # date -> slot_id -> therapist_id -> [booking_info]
         therapist_patient_dates = defaultdict(set)  # (therapist_id, patient_reg_clean) -> set of dates
 
-        for b in all_active_tb:
+        for b in tb_list:
             daily_therapist_counts[b.date][b.therapist_id] += 1
             
             p_name = ''
             p_reg = ''
+            p_room = ''
+            p_id_val = ''
+            pat_obj = None
             if b.visit and b.visit.patient:
-                p_name = b.visit.patient.pat_name or ''
-                p_reg = b.visit.patient.pat_reg_no or ''
+                pat_obj = b.visit.patient
+                p_id_val = pat_obj.id
+                p_name = pat_obj.pat_name or ''
+                p_reg = pat_obj.pat_reg_no or ''
+                p_room = pat_obj.pat_room_no or ''
             elif b.patient_id:
-                p_name = f"ID {b.patient_id}"
-                p_reg = str(b.patient_id)
+                pat_obj = snapshot_by_id.get(b.patient_id)
+                if pat_obj:
+                    p_id_val = pat_obj.id
+                    p_name = pat_obj.pat_name or ''
+                    p_reg = pat_obj.pat_reg_no or ''
+                    p_room = pat_obj.pat_room_no or ''
+                else:
+                    p_id_val = b.patient_id
+                    p_name = f"ID {b.patient_id}"
+                    p_reg = str(b.patient_id)
             
             p_reg_clean = normalize_patient_reg_no(p_reg)
             if p_reg_clean:
@@ -323,8 +385,11 @@ def continuity_matrix_api(request):
             v_key = b.visit_id if b.visit_id is not None else f"no_visit_{b.patient_id}_{b.therapy_name}"
             therapist_slot_assignments[b.date][b.time_slot_id][b.therapist_id].append({
                 'visit_key': v_key,
+                'patient_id': p_id_val,
                 'patient_name': p_name,
                 'patient_reg_no': p_reg,
+                'room_no': p_room,
+                'is_vip': _is_vip_patient(p_reg, pat_obj=pat_obj, visit_obj=b.visit),
                 'is_bathing': bool(b.is_bathing),
                 'therapy_name': b.therapy_name or ''
             })
@@ -493,7 +558,7 @@ def continuity_matrix_api(request):
             # 3. Patient / VIP Preference (SCH_REQ_067) — ONLY when an actual preferred roster/request includes this therapist
             has_pref_req = any(_req_includes_therapist(req) for req in matched_pref_reqs)
             if has_roster or has_pref_req:
-                is_vip = (reg_clean in vip_profile_regs) or (digits in vip_regs)
+                is_vip = _is_vip_patient(reg_clean)
                 is_cottage = is_cottage_room(room_no)
                 vip_tag = "VIP" if is_vip else ("Cottage" if is_cottage else "Preferred Roster")
                 return (
@@ -639,6 +704,7 @@ def continuity_matrix_api(request):
                     
                     baseline_set = None
                     prev_session_set = None
+                    prev_session_slot_id = None
                     
                     for d_str in date_cols:
                         curr_data = dates_data.get(d_str, {'therapists': {}, 'slot_key': ''})
@@ -782,24 +848,40 @@ def continuity_matrix_api(request):
                                     'sub_notes': f'Previous therapist {m_name} on scheduled regular weekly off day ({day_name}).'
                                 })
                             else:
-                                # 2. Check VIP preemption displacement / auto-reschedule first
+                                # 2. Check VIP / Preferred Therapist preemption displacement or auto-reschedule
                                 vip_info = vip_displacement_map.get((visit_key, date_obj), {}).get(m_id)
                                 if vip_info:
                                     old_sid = vip_info.get('old_slot_id') or curr_time_slot_id
                                     old_slot_label = vip_info.get('old_slot_label') or curr_slot_label
-                                    vip_label = vip_info.get('vip_patient_name') or ''
-                                    if vip_label and vip_info.get('vip_patient_reg_no'):
-                                        vip_label = f"{vip_label} ({vip_info['vip_patient_reg_no']})"
-                                    if not vip_label:
+                                    vip_name_val = vip_info.get('vip_patient_name') or ''
+                                    vip_reg_val = vip_info.get('vip_patient_reg_no') or ''
+                                    if not vip_name_val:
                                         vip_slot_asgns = [
                                             oa for oa in therapist_slot_assignments[date_obj].get(old_sid, {}).get(m_id, [])
                                             if oa['visit_key'] != visit_key
                                         ]
+                                        if not vip_slot_asgns:
+                                            for _sid, _tmap in therapist_slot_assignments[date_obj].items():
+                                                for oa in _tmap.get(m_id, []):
+                                                    if oa['visit_key'] != visit_key and oa.get('is_vip'):
+                                                        vip_slot_asgns.append(oa)
+                                                        break
+                                                if vip_slot_asgns:
+                                                    break
                                         if vip_slot_asgns:
                                             voa = vip_slot_asgns[0]
-                                            vip_label = f"{voa.get('patient_name') or 'VIP Patient'} ({voa.get('patient_reg_no') or '—'})"
-                                        else:
-                                            vip_label = 'VIP Patient'
+                                            vip_name_val = voa.get('patient_name') or 'VIP Patient'
+                                            vip_reg_val = voa.get('patient_reg_no') or ''
+
+                                    if vip_name_val and vip_reg_val:
+                                        vip_label = f"{vip_name_val} ({vip_reg_val})"
+                                        short_target_label = f"{vip_name_val} ({vip_reg_val})"
+                                    elif vip_name_val:
+                                        vip_label = vip_name_val
+                                        short_target_label = vip_name_val
+                                    else:
+                                        vip_label = 'VIP / Specific Patient'
+                                        short_target_label = 'VIP Patient'
 
                                     auto_resch = bool(vip_info.get('auto_rescheduled')) or (old_slot_label and old_slot_label != curr_slot_label)
                                     if auto_resch:
@@ -818,19 +900,77 @@ def continuity_matrix_api(request):
                                             'm_id': m_id,
                                             'm_name': m_name,
                                             'is_bathing': m_is_b,
-                                            'status': 'purple',
-                                            'sub_code': 'vip_preemption_reassigned',
-                                            'sub_title': 'VIP Preemption Reassignment',
-                                            'sub_detail': '5. VIP Preemption / Auto-Reschedule: Reassigned to a VIP patient (SCH_REQ_067); displaced session was reassigned or automatically rescheduled.',
-                                            'sub_notes': f"Previous therapist {m_name} was reassigned to VIP patient ({vip_label}) at {curr_slot_label}; session received an available replacement therapist."
+                                            'status': 'preferred_reassigned',
+                                            'sub_code': 'preferred_therapist_reassigned',
+                                            'sub_title': 'Assigned as Preferred Therapist (Replaced)',
+                                            'sub_detail': (
+                                                f"Previously assigned therapist {m_name} was assigned as preferred therapist "
+                                                f"for VIP patient {vip_label} at {curr_slot_label}, so got replaced with {{replacement}}."
+                                            ),
+                                            'sub_notes': (
+                                                f"Previously assigned therapist {m_name} was assigned as preferred therapist "
+                                                f"for {vip_label} at {curr_slot_label}; replaced with {{replacement}}."
+                                            ),
+                                            'target_patient_label': short_target_label,
+                                            'auto_rescheduled': False,
                                         })
                                     continue
 
-                                # 3. Check if occupied elsewhere at this slot (Purple)
+                                # 3. Check if occupied elsewhere at this slot (or previous session slot if shifted)
                                 other_asgns = therapist_slot_assignments[date_obj][curr_time_slot_id].get(m_id, [])
                                 other_filtered = [oa for oa in other_asgns if oa['visit_key'] != visit_key]
-                                
-                                if other_filtered:
+                                shifted_slot_used = False
+                                if not other_filtered and prev_session_slot_id and prev_session_slot_id != curr_time_slot_id:
+                                    other_filtered = [
+                                        oa for oa in therapist_slot_assignments[date_obj].get(prev_session_slot_id, {}).get(m_id, [])
+                                        if oa['visit_key'] != visit_key
+                                    ]
+                                    if other_filtered:
+                                        shifted_slot_used = True
+
+                                # 3a. Check if m_id was assigned as preferred therapist for that other specific/VIP patient
+                                self_is_pref, _, _, _, _ = check_therapist_preference(p_info, m_id, m_code, t_name)
+                                pref_other_match = None
+                                if not self_is_pref and other_filtered:
+                                    for oa in other_filtered:
+                                        other_p_info = {
+                                            'id': oa.get('patient_id', ''),
+                                            'reg_no': oa.get('patient_reg_no', ''),
+                                            'room_no': oa.get('room_no', ''),
+                                        }
+                                        other_is_pref, _, _, _, _ = check_therapist_preference(
+                                            other_p_info, m_id, m_code, oa.get('therapy_name', '')
+                                        )
+                                        if other_is_pref:
+                                            pref_other_match = oa
+                                            break
+
+                                if pref_other_match:
+                                    other_p_name = pref_other_match.get('patient_name') or 'another patient'
+                                    other_p_reg = pref_other_match.get('patient_reg_no') or '—'
+                                    other_is_vip = bool(pref_other_match.get('is_vip')) or _is_vip_patient(other_p_reg)
+                                    pat_role_tag = "VIP patient" if other_is_vip else "specific patient"
+                                    target_lbl = f"{other_p_name} ({other_p_reg})" if other_p_reg != '—' else other_p_name
+                                    slot_desc = "previous slot" if shifted_slot_used else curr_slot_label
+                                    missing_explanations.append({
+                                        'm_id': m_id,
+                                        'm_name': m_name,
+                                        'is_bathing': m_is_b,
+                                        'status': 'preferred_reassigned',
+                                        'sub_code': 'preferred_therapist_reassigned',
+                                        'sub_title': 'Assigned as Preferred Therapist (Replaced)',
+                                        'sub_detail': (
+                                            f"Previously assigned therapist {m_name} was assigned as preferred therapist "
+                                            f"for {pat_role_tag} {target_lbl} at {slot_desc}, so got replaced with {{replacement}}."
+                                        ),
+                                        'sub_notes': (
+                                            f"Previously assigned therapist {m_name} was assigned as preferred therapist "
+                                            f"for {pat_role_tag} {target_lbl} at {slot_desc}; replaced with {{replacement}}."
+                                        ),
+                                        'target_patient_label': target_lbl,
+                                        'auto_rescheduled': shifted_slot_used,
+                                    })
+                                elif other_filtered and not shifted_slot_used:
                                     oa = other_filtered[0]
                                     other_p_name = oa['patient_name'] or 'another patient'
                                     other_p_reg = oa['patient_reg_no'] or '—'
@@ -978,13 +1118,19 @@ def continuity_matrix_api(request):
 
                                 if matched_exp:
                                     status_key = matched_exp['status']
+                                    sub_detail_val = matched_exp['sub_detail']
+                                    sub_notes_val = matched_exp['sub_notes']
+                                    if '{replacement}' in sub_detail_val:
+                                        sub_detail_val = sub_detail_val.replace('{replacement}', t_name_disp)
+                                    if '{replacement}' in sub_notes_val:
+                                        sub_notes_val = sub_notes_val.replace('{replacement}', t_name_disp)
                                     t_data['status'] = status_key
                                     t_data['status_label'] = STATUS_LABELS[status_key]
                                     t_data['core_meaning'] = CORE_MEANINGS[status_key]
                                     t_data['sub_reason_code'] = matched_exp['sub_code']
                                     t_data['sub_reason_title'] = matched_exp['sub_title']
-                                    t_data['sub_reason_detail'] = matched_exp['sub_detail']
-                                    t_data['sub_reason_notes'] = matched_exp['sub_notes']
+                                    t_data['sub_reason_detail'] = sub_detail_val
+                                    t_data['sub_reason_notes'] = sub_notes_val
                                     t_data['continuity_score'] = "0%"
                                     t_data['previous_therapist_name'] = matched_exp['m_name']
                                     t_data['all_sub_reasons'] = ALL_SUB_REASONS[status_key]
@@ -1004,14 +1150,30 @@ def continuity_matrix_api(request):
                             therapist_list.append(t_data)
 
                         prev_session_set = curr_set
+                        prev_session_slot_id = curr_time_slot_id
 
+                        preferred_replaced_therapists = [
+                            td for td in therapist_list if td.get('status') == 'preferred_reassigned'
+                        ]
                         cell_vip_info = visit_vip_reschedule_map.get((visit_key, date_obj))
                         cell_payload = {
                             'therapists': therapist_list,
                             'status': 'active',
                             'slot': curr_data.get('slot_key', '')
                         }
-                        if cell_vip_info:
+                        if preferred_replaced_therapists:
+                            first_pr = preferred_replaced_therapists[0]
+                            prev_t = first_pr.get('previous_therapist_name') or 'Previous therapist'
+                            target_lbl = ''
+                            for exp in missing_explanations:
+                                if exp.get('status') == 'preferred_reassigned' and exp.get('m_name') == prev_t:
+                                    target_lbl = exp.get('target_patient_label') or ''
+                                    break
+                            for_clause = f" for {target_lbl}" if target_lbl else " for specific patient"
+                            cell_payload['change_reason'] = f"Replaced: {prev_t} assigned as preferred therapist{for_clause}"
+                            cell_payload['change_detail'] = first_pr.get('sub_reason_detail') or cell_payload['change_reason']
+                            cell_payload['change_color'] = 'blue'
+                        elif cell_vip_info:
                             is_auto_resch_cell = bool(cell_vip_info.get('auto_rescheduled'))
                             cell_payload['change_reason'] = (
                                 'VIP Preemption — Auto-Rescheduled'
