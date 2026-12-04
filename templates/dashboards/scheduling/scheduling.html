@@ -1161,6 +1161,10 @@
                                 style="display:inline-flex; align-items:center; gap:6px; padding:4px 12px; border-radius:20px; font-size:12px; font-weight:600; background:#fffbeb; color:#b45309; border:1px solid #fcd34d;">
                                 🟠 Preference Allocation
                             </span>
+                            <span class="cont-legend-chip" title="Preferred Therapist Reassignment (Replaced): Previous therapist was assigned as preferred therapist for another specific/VIP patient, so this patient received a replacement therapist."
+                                style="display:inline-flex; align-items:center; gap:6px; padding:4px 12px; border-radius:20px; font-size:12px; font-weight:600; background:#eff6ff; color:#1d4ed8; border:1px solid #93c5fd;">
+                                🔵 Preferred Therapist Reassignment (Replaced)
+                            </span>
                         </div>
 
                         <div class="filters">
@@ -1899,7 +1903,8 @@
                                 div.appendChild(slotBadge);
                             }
 
-                            if (cell.change_reason) {
+                            const isBlueReason = cell.change_color === 'blue' || (cell.therapists || []).some(th => th.status === 'preferred_reassigned');
+                            if (cell.change_reason && !isBlueReason) {
                                 const reasonBadge = document.createElement('div');
                                 reasonBadge.innerText = cell.change_reason;
                                 reasonBadge.title = cell.change_detail || cell.change_reason;
@@ -1941,6 +1946,9 @@
                                 } else if (t.status === 'blue') {
                                     span.style.color = '#d97706';  // Amber/Orange text (distinct from violet/purple)
                                     span.style.fontWeight = '600';
+                                } else if (t.status === 'preferred_reassigned') {
+                                    span.style.color = '#2563eb';  // Blue text for preferred therapist replacement
+                                    span.style.fontWeight = '600';
                                 }
 
                                 // Add bathing indicator
@@ -1953,7 +1961,8 @@
 
                                 // Rich hover tooltip
                                 const reasonText = t.sub_reason_title ? ` (${t.sub_reason_title})` : '';
-                                span.title = `${t.status_label || ''}${reasonText}\n${t.core_meaning || ''}\n👉 Click or touch for full continuity analysis`;
+                                const detailTooltip = t.sub_reason_notes || t.core_meaning || '';
+                                span.title = `${t.status_label || ''}${reasonText}\n${detailTooltip}\n👉 Click or touch for full continuity analysis`;
 
                                 // Interactive hover effects
                                 span.addEventListener('mouseenter', () => {
@@ -2117,6 +2126,7 @@
                         red: [220, 38, 38],       // #dc2626
                         gray: [107, 114, 128],   // #6b7280
                         blue: [217, 119, 6],     // #d97706 (Amber/Orange for Preference Allocation)
+                        preferred_reassigned: [37, 99, 235], // #2563eb (Blue for Preferred Therapist Reassignment)
                     };
 
                     const doc = new window.jspdf.jsPDF('l', 'pt', 'a4');
@@ -3692,6 +3702,15 @@
                 badgeBg: '#fef3c7',
                 label: 'Preference Allocation',
                 meaning: 'Assigned specifically due to a registered preference.'
+            },
+            preferred_reassigned: {
+                icon: '🔵',
+                color: '#2563eb',
+                bg: '#eff6ff',
+                border: '#bfdbfe',
+                badgeBg: '#dbeafe',
+                label: 'Preferred Therapist Reassignment (Replaced)',
+                meaning: 'Previous therapist was assigned as preferred therapist for another specific patient, so a replacement therapist was assigned.'
             }
         };
 

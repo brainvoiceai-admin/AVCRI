@@ -7,7 +7,7 @@ from Sheduling.matrix_views import continuity_matrix_api, ALL_SUB_REASONS, STATU
 from Sheduling.models import (
     PatientSnapshot, TherapyAllocation, Booking, BookingAssignment,
     DoctorPatientPreferenceAllowance, PatientPreferredTherapistRoster,
-    TherapistPreferenceRequest
+    TherapistPreferenceRequest, SchedulingAuditLog
 )
 from masters.models import (
     SlotMaster, TherapistGrade, TherapistMaster, TherapyMaster,
@@ -83,7 +83,7 @@ class ContinuityMatrixDetailedReasonsTest(TestCase):
 
     def test_constants_completeness(self):
         """Verify that ALL 5 status categories have complete labels, meanings, and sub-reasons."""
-        expected_statuses = ['green', 'purple', 'red', 'gray', 'blue']
+        expected_statuses = ['green', 'purple', 'red', 'gray', 'blue', 'preferred_reassigned']
         for st in expected_statuses:
             self.assertIn(st, STATUS_LABELS)
             self.assertIn(st, CORE_MEANINGS)
@@ -445,3 +445,159 @@ class ContinuityMatrixDetailedReasonsTest(TestCase):
             self.assertEqual(t_info['status'], 'green')
             self.assertEqual(t_info['status_label'], 'Continuity Maintained')
             self.assertNotEqual(t_info['status'], 'blue')
+
+    def test_normal_patient_replaced_when_therapist_assigned_as_vip_preferred_blue(self):
+        """When P1 (VIP with preferred therapist T1) gets T1 on Day 2, normal patient P2 who had T1 on Day 1 shows blue preferred-therapist replacement reason."""
+        day1 = date(2026, 11, 1)
+        day2 = date(2026, 11, 2)
+
+        # P1 is VIP with Pizhichil and preferred therapist t_blue (T1)
+        PatientPreferredTherapistRoster.objects.create(
+            patient_reg_no=self.patient_vip.pat_reg_no,
+            patient_name=self.patient_vip.pat_name,
+            therapist_codes=[self.t_blue.therapist_code],
+            is_active=True,
+        )
+
+        # P2 (normal patient) had t_blue on Day 1
+        alloc_p2 = TherapyAllocation.objects.create(
+            patient=self.patient_normal, therapy_name="Abhyanga",
+            therapy_code="THP01", from_date=day1, to_date=day2, days=2,
+            timeslot=self.slot1, status="scheduled"
+        )
+        b_p2_d1 = Booking.objects.create(
+            allocation=alloc_p2, date=day1, timeslot=self.slot1, status="scheduled"
+        )
+        BookingAssignment.objects.create(
+            booking=b_p2_d1, therapist_id=self.t_blue.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_blue, visit=alloc_p2, date=day1, time_slot=self.slot1,
+            therapy_name="Abhyanga", status="BOOKED"
+        )
+
+        # On Day 2, P1 (VIP) gets t_blue for Pizhichil at slot1
+        alloc_p1 = TherapyAllocation.objects.create(
+            patient=self.patient_vip, therapy_name="Pizhichil",
+            therapy_code="THP_PIZ", from_date=day2, to_date=day2, days=1,
+            timeslot=self.slot1, status="scheduled", is_vip=True
+        )
+        b_p1_d2 = Booking.objects.create(
+            allocation=alloc_p1, date=day2, timeslot=self.slot1, status="scheduled", is_vip=True
+        )
+        BookingAssignment.objects.create(
+            booking=b_p1_d2, therapist_id=self.t_blue.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_blue, visit=alloc_p1, date=day2, time_slot=self.slot1,
+            therapy_name="Pizhichil", status="BOOKED"
+        )
+
+        # On Day 2, P2 (normal patient) receives replacement therapist t_red at slot1
+        b_p2_d2 = Booking.objects.create(
+            allocation=alloc_p2, date=day2, timeslot=self.slot1, status="scheduled"
+        )
+        BookingAssignment.objects.create(
+            booking=b_p2_d2, therapist_id=self.t_red.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_red, visit=alloc_p2, date=day2, time_slot=self.slot1,
+            therapy_name="Abhyanga", status="BOOKED"
+        )
+
+        req = self.rf.get(f'/sheduling/scheduling/api/continuity-matrix/?from_date={day1.isoformat()}&to_date={day2.isoformat()}')
+        view_func = getattr(continuity_matrix_api, '__wrapped__', continuity_matrix_api)
+        res = view_func(req)
+        self.assertEqual(res.status_code, 200)
+
+        data = json.loads(res.content)
+        row_p2 = [r for r in data['rows'] if r['patient']['reg_no'] == self.patient_normal.pat_reg_no][0]
+        p2_day2_cell = row_p2['cells'][day2.isoformat()]
+        t_info = p2_day2_cell['therapists'][0]
+
+        self.assertEqual(t_info['status'], 'preferred_reassigned')
+        self.assertEqual(t_info['previous_therapist_name'], self.t_blue.therapist_name)
+        self.assertIn('preferred therapist', t_info['sub_reason_detail'].lower())
+        self.assertIn(self.patient_vip.pat_name, t_info['sub_reason_detail'])
+        self.assertIn(self.t_red.therapist_name, t_info['sub_reason_detail'])
+        self.assertEqual(p2_day2_cell.get('change_color'), 'blue')
+        self.assertIn('preferred therapist', p2_day2_cell.get('change_reason', '').lower())
+        self.assertIn(self.patient_vip.pat_name, p2_day2_cell.get('change_reason', ''))
+
+        # P1 still retains Preference Allocation ('blue')
+        row_p1 = [r for r in data['rows'] if r['patient']['reg_no'] == self.patient_vip.pat_reg_no][0]
+        p1_day2_t = row_p1['cells'][day2.isoformat()]['therapists'][0]
+        self.assertEqual(p1_day2_t['status'], 'blue')
+
+    def test_vip_preemption_audit_log_uses_blue_preferred_reason(self):
+        """When VIP preemption displacement is logged in SchedulingAuditLog, P2's continuity break uses blue preferred_reassigned status."""
+        day1 = date(2026, 11, 1)
+        day2 = date(2026, 11, 2)
+
+        alloc_p2 = TherapyAllocation.objects.create(
+            patient=self.patient_normal, therapy_name="Abhyanga",
+            therapy_code="THP01", from_date=day1, to_date=day2, days=2,
+            timeslot=self.slot1, status="scheduled"
+        )
+        b_p2_d1 = Booking.objects.create(
+            allocation=alloc_p2, date=day1, timeslot=self.slot1, status="scheduled"
+        )
+        BookingAssignment.objects.create(
+            booking=b_p2_d1, therapist_id=self.t_blue.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_blue, visit=alloc_p2, date=day1, time_slot=self.slot1,
+            therapy_name="Abhyanga", status="BOOKED"
+        )
+
+        b_p2_d2 = Booking.objects.create(
+            allocation=alloc_p2, date=day2, timeslot=self.slot1, status="scheduled"
+        )
+        BookingAssignment.objects.create(
+            booking=b_p2_d2, therapist_id=self.t_red.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_red, visit=alloc_p2, date=day2, time_slot=self.slot1,
+            therapy_name="Abhyanga", status="BOOKED"
+        )
+
+        SchedulingAuditLog.objects.create(
+            booking=b_p2_d2,
+            allocation=alloc_p2,
+            change_type='allocation_change',
+            patient_name=self.patient_normal.pat_name,
+            patient_reg_no=self.patient_normal.pat_reg_no,
+            therapy_name="Abhyanga",
+            therapy_code="THP01",
+            schedule_date=day2,
+            time_slot_label="09:00 AM",
+            replaced_therapist_code=self.t_blue.therapist_code,
+            replaced_therapist_name=self.t_blue.therapist_name,
+            replacement_therapist_code=self.t_red.therapist_code,
+            replacement_therapist_name=self.t_red.therapist_name,
+            before_state={
+                'vip_preemption': True,
+                'auto_rescheduled': False,
+                'vip_patient_name': self.patient_vip.pat_name,
+                'vip_patient_reg_no': self.patient_vip.pat_reg_no,
+                'old_slot_id': self.slot1.id,
+                'old_slot_label': '09:00 AM',
+            },
+            after_state={'vip_preemption': True},
+            reason="VIP preferred therapist preemption",
+        )
+
+        req = self.rf.get(f'/sheduling/scheduling/api/continuity-matrix/?from_date={day1.isoformat()}&to_date={day2.isoformat()}')
+        view_func = getattr(continuity_matrix_api, '__wrapped__', continuity_matrix_api)
+        res = view_func(req)
+        self.assertEqual(res.status_code, 200)
+
+        data = json.loads(res.content)
+        row_p2 = [r for r in data['rows'] if r['patient']['reg_no'] == self.patient_normal.pat_reg_no][0]
+        p2_day2_cell = row_p2['cells'][day2.isoformat()]
+        t_info = p2_day2_cell['therapists'][0]
+
+        self.assertEqual(t_info['status'], 'preferred_reassigned')
+        self.assertEqual(p2_day2_cell.get('change_color'), 'blue')
+        self.assertIn('preferred therapist', t_info['sub_reason_detail'].lower())
+        self.assertIn(self.t_red.therapist_name, t_info['sub_reason_detail'])

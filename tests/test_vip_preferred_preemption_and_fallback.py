@@ -1140,3 +1140,63 @@ def test_strict_therapist_count_blocks_partial_or_zero_therapist_scheduled_statu
     assert bk.status == "failed"
 
 
+@pytest.mark.django_db
+def test_vip_displacement_never_leaves_scheduled_booking_with_partial_therapists(vip_preempt_env):
+    """
+    If a non-VIP scheduled booking requiring 3 therapists (currently 3/3) has 1 therapist
+    displaced by VIP and no replacement is available, displace_non_vip_therapist_for_slot
+    must NEVER leave it in 'scheduled' status with 2/3 therapists — it must auto-reschedule
+    or fail cleanly with 0 partial assignments.
+    """
+    from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
+
+    env = vip_preempt_env
+    slot = env["slot"]
+    target_date = date.today() + timedelta(days=1)
+
+    t1 = env["t_pref_primary"]
+    t2 = env["t_other_1"]
+    t3 = env["t_other_2"]
+    # Disable t_pref_sec and t_other_3 so no 3rd replacement therapist exists when VIP takes t1
+    env["t_pref_sec"].is_active = False
+    env["t_pref_sec"].save(update_fields=["is_active"])
+    env["t_other_3"].is_active = False
+    env["t_other_3"].save(update_fields=["is_active"])
+
+    th1, _ = Therapist.objects.get_or_create(therapist_code=t1.therapist_code, defaults={"therapist_name": t1.therapist_name})
+    th2, _ = Therapist.objects.get_or_create(therapist_code=t2.therapist_code, defaults={"therapist_name": t2.therapist_name})
+    th3, _ = Therapist.objects.get_or_create(therapist_code=t3.therapist_code, defaults={"therapist_name": t3.therapist_name})
+
+    # Active 3-therapist non-VIP booking (3/3 satisfied)
+    pat = PatientSnapshot.objects.create(
+        pat_reg_no="ACTIVE_3T_DISP", pat_name="Active Three Therapist", pat_sex="Female", pat_age=50, pat_room_no="NR-10"
+    )
+    alloc = TherapyAllocation.objects.create(
+        patient=pat, therapy_name=env["therapy_3_hard"].therapy_name,
+        therapy_code=env["therapy_3_hard"].therapy_code, timeslot=slot,
+        room=env["room_1"], from_date=target_date, to_date=target_date, days=1,
+    )
+    bk = Booking.objects.create(
+        allocation=alloc, date=target_date, timeslot=slot, room=env["room_1"], status="scheduled"
+    )
+    for t_m, th_p, is_b in [(t1, th1, True), (t2, th2, False), (t3, th3, False)]:
+        TherapistBooking.objects.create(
+            therapist=t_m, date=target_date, time_slot=slot,
+            therapy_name=env["therapy_3_hard"].therapy_name, patient_id=pat.id, visit=alloc,
+            is_bathing=is_b, status="BOOKED",
+        )
+        BookingAssignment.objects.create(
+            booking=bk, therapist=th_p, status="assigned", booking_date=target_date, booking_timeslot=slot
+        )
+
+    # Displace t1: only t2 and t3 remain (2/3), so it must NOT stay 'scheduled' with 2 therapists
+    freed = displace_non_vip_therapist_for_slot(t1, target_date, slot)
+    assert freed is True
+    bk.refresh_from_db()
+    assert bk.status == "failed"
+    assert BookingAssignment.objects.filter(booking=bk, status="assigned").count() == 0
+    assert TherapistBooking.objects.filter(visit=alloc, date=target_date, status="BOOKED").count() == 0
+    assert not TherapistBooking.objects.filter(therapist=t1, date=target_date, time_slot=slot, status="BOOKED").exists()
+
+
+

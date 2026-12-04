@@ -1706,18 +1706,33 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
         # Conflicting patient is also VIP, cannot displace
         return False
 
-    # Find the conflicting BookingAssignment & Booking
-    conf_ba = BookingAssignment.objects.filter(
-        booking_date=target_date,
-        booking_timeslot=slot_master,
-        therapist__therapist_code=therapist_master.therapist_code
-    ).first()
-    conf_booking = getattr(conf_ba, 'booking', None)
-    if not conf_booking and conflict_tb.visit:
+    from django.db.models import Q
+
+    # Find the conflicting Booking & BookingAssignment (prefer active booking on conflict_tb.visit)
+    conf_booking = None
+    if conflict_tb.visit:
         conf_booking = Booking.objects.filter(
             allocation=conflict_tb.visit,
-            date=target_date
-        ).exclude(status='cancelled').first()
+            date=target_date,
+            timeslot=slot_master,
+        ).exclude(status__in=['cancelled', 'failed']).first()
+        if not conf_booking:
+            conf_booking = Booking.objects.filter(
+                allocation=conflict_tb.visit,
+                date=target_date,
+            ).exclude(status__in=['cancelled', 'failed']).first()
+
+    conf_ba_qs = BookingAssignment.objects.filter(
+        booking_date=target_date,
+        booking_timeslot=slot_master,
+        therapist__therapist_code=therapist_master.therapist_code,
+        status='assigned',
+    ).exclude(booking__status__in=['cancelled', 'failed'])
+    if conf_booking:
+        conf_ba = conf_ba_qs.filter(booking=conf_booking).first() or conf_ba_qs.first()
+    else:
+        conf_ba = conf_ba_qs.first()
+        conf_booking = getattr(conf_ba, 'booking', None)
 
     # Find replacement therapist for non-VIP booking
     t_gender = getattr(therapist_master, 'therapist_gender', 'Female')
@@ -1817,6 +1832,15 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
             vip_name = getattr(vip_patient.patient, 'pat_name', '') or ''
             vip_reg = getattr(vip_patient.patient, 'pat_reg_no', '') or ''
 
+    from allocation_engine.core.allocators.therapist_availability import vip_slot_reservation
+    from allocation_engine.core.primitives.booking_persistence import get_booking_therapist_satisfaction
+
+    pre_satisfied, pre_req_cnt, pre_act_cnt = (
+        get_booking_therapist_satisfaction(conf_booking)
+        if (conf_booking and not was_draft_booking)
+        else (False, 0, 0)
+    )
+
     # Release therapist_master from non-VIP booking
     conflict_tb.delete()
     BookingAssignment.objects.filter(
@@ -1825,14 +1849,11 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
         therapist__therapist_code=therapist_master.therapist_code
     ).delete()
 
-    from allocation_engine.core.allocators.therapist_availability import vip_slot_reservation
-    from allocation_engine.core.primitives.booking_persistence import get_booking_therapist_satisfaction
-
     with vip_slot_reservation(target_date, slot_master, caller_reserved_codes):
         if replacement and conf_booking:
             # Assign replacement to non-VIP booking
             from allocation_engine.core.primitives.booking_persistence import create_therapist_booking_safe
-            new_tb, _ = create_therapist_booking_safe(
+            new_tb, new_tb_created = create_therapist_booking_safe(
                 therapist=replacement,
                 date=target_date,
                 time_slot=slot_master,
@@ -1841,8 +1862,8 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
                 visit=old_visit,
                 is_bathing=is_bath
             )
-            if not new_tb:
-                # If safe creation blocked due to omission/limit, do not assign
+            if not new_tb or (old_visit and new_tb.visit_id != old_visit.id):
+                # If safe creation blocked due to omission/limit/conflict, do not assign
                 replacement = None
             else:
                 try:
@@ -1854,51 +1875,85 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
                             'is_bathing_therapist': getattr(replacement, 'is_bathing_therapist', False)
                         }
                     )
+                    # Only clear stale/cancelled/failed or same-booking assignments — never steal from another active booking
                     BookingAssignment.objects.filter(
                         therapist=th_patient,
                         booking_date=target_date,
                         booking_timeslot=slot_master
+                    ).filter(
+                        Q(booking=conf_booking)
+                        | Q(booking__status__in=['cancelled', 'failed'])
+                        | Q(booking__allocation__status='cancelled')
                     ).delete()
-                    BookingAssignment.objects.create(
-                        booking=conf_booking,
+                    active_other_ba = BookingAssignment.objects.filter(
                         therapist=th_patient,
-                        role=conf_ba.role if conf_ba else ('Bathing' if is_bath else 'Assistant'),
-                        status='assigned',
                         booking_date=target_date,
-                        booking_timeslot=slot_master
-                    )
-                    if not was_draft_booking:
-                        conf_booking.status = 'scheduled'
-                        conf_booking.failure_reason = ""
-                        conf_booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
-                    after_therapists = [
-                        {
-                            'code': a.therapist.therapist_code,
-                            'name': a.therapist.therapist_name or a.therapist.therapist_code,
-                        }
-                        for a in BookingAssignment.objects.filter(booking=conf_booking, status='assigned').select_related('therapist')
-                        if getattr(a, 'therapist', None)
-                    ]
-                    t_old_label = getattr(therapist_master, 'therapist_name', None) or therapist_master.therapist_code
-                    t_new_label = getattr(replacement, 'therapist_name', None) or replacement.therapist_code
-                    _log_vip_displacement_audit(
-                        conf_booking=conf_booking,
-                        allocation=old_visit,
-                        target_date=target_date,
-                        old_slot=before_slot,
-                        therapist_master=therapist_master,
-                        replacement_therapist=replacement,
-                        before_therapists=before_therapists,
-                        after_therapists=after_therapists,
-                        reason_text=f"VIP preferred therapist preemption: {t_old_label} reassigned to VIP patient; replaced with {t_new_label}.",
-                        auto_rescheduled=False,
-                        was_draft=was_draft_booking,
-                        vip_name=vip_name,
-                        vip_reg=vip_reg,
-                    )
-                    print(f"[VIP PREEMPTION] Displaced {therapist_master.therapist_code} from non-VIP booking {conf_booking.id}; assigned new therapist {replacement.therapist_code} (was_draft={was_draft_booking}).")
+                        booking_timeslot=slot_master,
+                        status='assigned',
+                    ).exclude(booking=conf_booking).exists()
+                    if active_other_ba:
+                        if new_tb_created:
+                            new_tb.delete()
+                        replacement = None
+                    else:
+                        new_ba = BookingAssignment.objects.create(
+                            booking=conf_booking,
+                            therapist=th_patient,
+                            role=conf_ba.role if conf_ba else ('Bathing' if is_bath else 'Assistant'),
+                            status='assigned',
+                            booking_date=target_date,
+                            booking_timeslot=slot_master
+                        )
+                        if not was_draft_booking:
+                            satisfied, req_cnt, act_cnt = get_booking_therapist_satisfaction(conf_booking)
+                            if (pre_satisfied and not satisfied) or (act_cnt < pre_act_cnt):
+                                print(
+                                    f"[VIP PREEMPTION] Booking {conf_booking.id} dropped therapists "
+                                    f"({act_cnt}/{req_cnt}, was {pre_act_cnt}/{pre_req_cnt}) after replacing "
+                                    f"{therapist_master.therapist_code} — falling back to auto-reschedule."
+                                )
+                                new_ba.delete()
+                                if new_tb_created:
+                                    new_tb.delete()
+                                replacement = None
+                        if replacement:
+                            if not was_draft_booking:
+                                conf_booking.status = 'scheduled'
+                                conf_booking.failure_reason = ""
+                                conf_booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+                            after_therapists = [
+                                {
+                                    'code': a.therapist.therapist_code,
+                                    'name': a.therapist.therapist_name or a.therapist.therapist_code,
+                                }
+                                for a in BookingAssignment.objects.filter(booking=conf_booking, status='assigned').select_related('therapist')
+                                if getattr(a, 'therapist', None)
+                            ]
+                            t_old_label = getattr(therapist_master, 'therapist_name', None) or therapist_master.therapist_code
+                            t_new_label = getattr(replacement, 'therapist_name', None) or replacement.therapist_code
+                            _log_vip_displacement_audit(
+                                conf_booking=conf_booking,
+                                allocation=old_visit,
+                                target_date=target_date,
+                                old_slot=before_slot,
+                                therapist_master=therapist_master,
+                                replacement_therapist=replacement,
+                                before_therapists=before_therapists,
+                                after_therapists=after_therapists,
+                                reason_text=f"VIP preferred therapist preemption: {t_old_label} reassigned to VIP patient; replaced with {t_new_label}.",
+                                auto_rescheduled=False,
+                                was_draft=was_draft_booking,
+                                vip_name=vip_name,
+                                vip_reg=vip_reg,
+                            )
+                            print(f"[VIP PREEMPTION] Displaced {therapist_master.therapist_code} from non-VIP booking {conf_booking.id}; assigned new therapist {replacement.therapist_code} (was_draft={was_draft_booking}).")
                 except Exception as e:
                     print(f"[WARN] Error assigning replacement in BookingAssignment: {e}")
+                    if new_tb_created and new_tb and new_tb.pk:
+                        try:
+                            new_tb.delete()
+                        except Exception:
+                            pass
                     replacement = None
 
         if not replacement and conf_booking and not was_draft_booking:
@@ -2263,7 +2318,18 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
                     therapist=th_patient,
                     booking_date=b_date,
                     booking_timeslot=slot
+                ).filter(
+                    Q(booking=booking)
+                    | Q(booking__status__in=['cancelled', 'failed'])
+                    | Q(booking__allocation__status='cancelled')
                 ).delete()
+                if BookingAssignment.objects.filter(
+                    therapist=th_patient,
+                    booking_date=b_date,
+                    booking_timeslot=slot,
+                    status='assigned',
+                ).exclude(booking=booking).exists():
+                    continue
                 BookingAssignment.objects.create(
                     booking=booking,
                     therapist=th_patient,
@@ -2274,11 +2340,15 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
                 )
                 tb_created_count += 1
 
-            if tb_created_count >= needed_total and BookingAssignment.objects.filter(booking=booking, status='assigned').count() >= needed_total:
+            from allocation_engine.core.primitives.booking_persistence import (
+                get_booking_therapist_satisfaction,
+                cleanup_failed_booking_resources,
+            )
+            satisfied, _, _ = get_booking_therapist_satisfaction(booking)
+            if satisfied and tb_created_count >= needed_total:
                 booking.status = 'scheduled'
                 booking.failure_reason = ""
             else:
-                from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
                 cleanup_failed_booking_resources(booking, failure_reason="Therapist omitted treatment or unavailable")
                 continue
             booking.save(update_fields=['status', 'failure_reason'])
