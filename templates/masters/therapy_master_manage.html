@@ -22,6 +22,9 @@
         <div class="d-flex justify-content-between align-items-center mb-4">
             <h2><i class="fas fa-spa text-primary"></i> Therapy Master Management</h2>
             <div>
+                <a href="{% url 'export_master_excel' 'therapy' %}" class="btn btn-outline-success">
+                    <i class="fas fa-file-excel me-2"></i>Download Excel
+                </a>
                 <button type="button" class="btn btn-info" data-bs-toggle="modal" data-bs-target="#bulkUploadModal">
                     <i class="fas fa-file-excel me-2"></i>Bulk Upload Excel
                 </button>

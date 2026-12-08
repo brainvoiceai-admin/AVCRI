@@ -90,9 +90,16 @@
                             </div>
                         </div>
                         
-                        <a href="{% url table.url %}" class="btn btn-primary w-100">
-                            <i class="fas fa-arrow-right me-2"></i>Manage {{ table.name }}
-                        </a>
+                        <div class="d-grid gap-2">
+                            <a href="{% url table.url %}" class="btn btn-primary w-100">
+                                <i class="fas fa-arrow-right me-2"></i>Manage {{ table.name }}
+                            </a>
+                            {% if table.export_type %}
+                            <a href="{% url 'export_master_excel' table.export_type %}" class="btn btn-outline-success btn-sm w-100">
+                                <i class="fas fa-file-excel me-2"></i>Download Excel
+                            </a>
+                            {% endif %}
+                        </div>
                     </div>
                 </div>
             </div>

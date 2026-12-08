@@ -191,4 +191,6 @@ urlpatterns = [
     path('bulk-upload/', views.bulk_upload_master, name='bulk_upload_master'),
     # Download Template
     path('download-template/<str:master_type>/', views.download_master_template, name='download_master_template'),
+    # Export Master Data to Excel (Unified endpoint for all masters)
+    path('export-excel/<str:master_type>/', views.export_master_excel, name='export_master_excel'),
 ]
