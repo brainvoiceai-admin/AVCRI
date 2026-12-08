@@ -199,9 +199,11 @@ class CustomUser(AbstractUser):
                 raise ValidationError({'mobile': 'A user with this mobile number already exists.'})
     
     def has_module_access(self, module_name):
-        """Check if user has access to a specific module"""
+        """Check if user has access to a specific module (case-insensitive)."""
+        if not module_name:
+            return False
         accessible_modules = self.get_accessible_modules()
-        return accessible_modules.filter(name=module_name).exists()
+        return accessible_modules.filter(name__iexact=module_name).exists()
 
 class AuditLog(models.Model):
     """Model to track system audit logs"""

@@ -26,7 +26,7 @@ from .serializers import (
     ForecastRunCreateSerializer, PredictionSummarySerializer
 )
 from .forecast import run_prophet_for_date_range
-from authentication.decorators import admin_required, role_required
+from authentication.decorators import admin_required, role_required, module_access_required
 
 VALID = ("daily", "weekly", "monthly")
 
@@ -383,7 +383,7 @@ class ExportPredictionsAPIView(APIView):
 
 
 @login_required
-@admin_required
+@module_access_required('demand_prediction')
 def prediction_dashboard(request):
     """Main prediction dashboard view"""
     return render(request, "predictor/dashboard.html", {})

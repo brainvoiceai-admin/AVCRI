@@ -1,4 +1,4 @@
-from django.http import JsonResponse, HttpResponse
+from django.http import JsonResponse, HttpResponse, HttpResponseForbidden
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.contrib.auth.decorators import login_required
@@ -51,6 +51,75 @@ def _log_master_audit(request, action, object_type, object_id, description, addi
             )
     except Exception:
         pass
+
+
+_MASTER_TYPE_TO_MODULE = {
+    'therapy': 'therapy_master_manage',
+    'therapymaster': 'therapy_master_manage',
+    'therapy_group': 'therapy_group_manage',
+    'therapygroup': 'therapy_group_manage',
+    'item': 'item_master_manage',
+    'itemmaster': 'item_master_manage',
+    'item_group': 'item_group_manage',
+    'itemgroup': 'item_group_manage',
+    'slot': 'slot_master_manage',
+    'slotmaster': 'slot_master_manage',
+    'shift': 'shift_master_manage',
+    'shiftmaster': 'shift_master_manage',
+    'ingredient': 'ingredient_master_manage',
+    'ingredientmaster': 'ingredient_master_manage',
+    'treatmentroom': 'treatment_room_master_manage',
+    'treatment_room': 'treatment_room_master_manage',
+    'procured': 'procured_manage',
+    'oilclass': 'oilclass_manage',
+    'oil_class': 'oilclass_manage',
+    'usagetype': 'usagetype_manage',
+    'usage_type': 'usagetype_manage',
+    'prescriptionusage': 'prescription_usage_manage',
+    'prescription_usage': 'prescription_usage_manage',
+    'prescriptiontime': 'prestime_manage',
+    'prescription_time': 'prestime_manage',
+    'prescriptionscope': 'prescope_manage',
+    'prescription_scope': 'prescope_manage',
+    'unitno': 'unit_list',
+    'unit_no': 'unit_list',
+    'nursetreatment': 'nursetreatment_manage',
+    'nurse_treatment': 'nursetreatment_manage',
+    'nursemaster': 'nursemaster_manage',
+    'nurse_master': 'nursemaster_manage',
+    'therapist': 'therapist_master_manage',
+    'therapistmaster': 'therapist_master_manage',
+    'therapist_leave': 'therapist_master_manage',
+    'therapistgrade': 'therapistgrade_manage',
+    'therapist_grade': 'therapistgrade_manage',
+    'roomname': 'roomname_manage',
+    'room_name': 'roomname_manage',
+    'floor': 'floor_manage',
+}
+
+
+def _master_module_access(*module_names):
+    """Require any of the specified master module(s) or `master_management_dashboard`."""
+    return module_access_required((*module_names, 'master_management_dashboard'))
+
+
+def _has_master_type_access(user, master_type):
+    """Check if user has module permission for the master identified by `master_type`."""
+    if not getattr(user, 'is_authenticated', False):
+        return False
+    if getattr(user, 'role', None) == 'super_admin':
+        return True
+    if user.has_module_access('master_management_dashboard'):
+        return True
+    key = (master_type or '').strip().lower()
+    mod_name = _MASTER_TYPE_TO_MODULE.get(key)
+    if not mod_name:
+        return False
+    if user.has_module_access(mod_name):
+        return True
+    if mod_name == 'procured_manage' and user.has_module_access('master_tables'):
+        return True
+    return False
 
 
 def generate_unique_code(prefix, model_class, field_name):
@@ -162,14 +231,15 @@ def get_master_data(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 @login_required
-@super_admin_required
 @require_http_methods(["POST"])
 @csrf_exempt
 def create_master_item(request):
-    """API endpoint to create master items (Super Admin only)"""
+    """API endpoint to create master items (requires the target master's module permission)."""
     try:
         data = json.loads(request.body)
         master_type = data.get('type', '')
+        if not _has_master_type_access(request.user, master_type):
+            return JsonResponse({'error': 'Access denied: You do not have permission to manage this master.'}, status=403)
         
         if master_type == 'therapy':
             # Validate required fields (all except therapy_group)
@@ -270,14 +340,15 @@ def create_master_item(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 @login_required
-@super_admin_required
 @require_http_methods(["PUT"])
 @csrf_exempt
 def update_master_item(request, item_id):
-    """API endpoint to update master items (Super Admin only)"""
+    """API endpoint to update master items (requires the target master's module permission)."""
     try:
         data = json.loads(request.body)
         master_type = data.get('type', '')
+        if not _has_master_type_access(request.user, master_type):
+            return JsonResponse({'error': 'Access denied: You do not have permission to manage this master.'}, status=403)
         
         if master_type == 'therapy':
             item = TherapyMaster.objects.get(id=item_id)
@@ -390,14 +461,15 @@ def update_master_item(request, item_id):
         return JsonResponse({'error': str(e)}, status=500)
 
 @login_required
-@super_admin_required
 @require_http_methods(["DELETE"])
 @csrf_exempt
 def delete_master_item(request, item_id):
-    """API endpoint to delete master items (Super Admin only)"""
+    """API endpoint to delete master items (requires the target master's module permission)."""
     try:
         data = json.loads(request.body)
         master_type = data.get('type', '')
+        if not _has_master_type_access(request.user, master_type):
+            return JsonResponse({'error': 'Access denied: You do not have permission to manage this master.'}, status=403)
         
         if master_type == 'therapy':
             item = TherapyMaster.objects.get(id=item_id)
@@ -419,6 +491,8 @@ def delete_master_item(request, item_id):
         return JsonResponse({'error': str(e)}, status=500)
 
 # Class-based views for master management
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('procured_manage', 'master_tables'), name='dispatch')
 class ProcuredManagementView(ListView):
     model = Procured
     template_name = 'masters/procured_manage.html'
@@ -476,6 +550,8 @@ class ProcuredManagementView(ListView):
         
         return redirect('procured_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('procured_manage', 'master_tables'), name='dispatch')
 class ProcuredUpdateView(UpdateView):
     model = Procured
     fields = ['name', 'is_active']
@@ -488,7 +564,7 @@ class ProcuredUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('procured_manage', 'master_tables')
 def procured_delete(request, pk):
     """Delete a procurement source - function-based view to handle GET requests properly"""
     procured = get_object_or_404(Procured, pk=pk)
@@ -499,7 +575,7 @@ def procured_delete(request, pk):
     return redirect('procured_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('procured_manage', 'master_tables')
 def procured_enable(request, pk):
     """Enable a procurement source"""
     procured = get_object_or_404(Procured, pk=pk)
@@ -510,7 +586,7 @@ def procured_enable(request, pk):
     return redirect('procured_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('procured_manage', 'master_tables')
 def procured_disable(request, pk):
     """Disable a procurement source"""
     procured = get_object_or_404(Procured, pk=pk)
@@ -520,6 +596,8 @@ def procured_disable(request, pk):
     messages.success(request, f'Procurement source "{procured.name}" disabled successfully.')
     return redirect('procured_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('oilclass_manage'), name='dispatch')
 class OilClassManagementView(ListView):
     model = OilClass
     template_name = 'masters/oilclass_manage.html'
@@ -574,6 +652,8 @@ class OilClassManagementView(ListView):
         
         return redirect('oilclass_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('oilclass_manage'), name='dispatch')
 class OilClassUpdateView(UpdateView):
     model = OilClass
     fields = ['name', 'is_active']
@@ -586,7 +666,7 @@ class OilClassUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('oilclass_manage')
 def oil_class_delete(request, pk):
     """Delete an oil class - function-based view to handle GET requests properly"""
     oil_class = get_object_or_404(OilClass, pk=pk)
@@ -597,7 +677,7 @@ def oil_class_delete(request, pk):
     return redirect('oilclass_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('oilclass_manage')
 def oil_class_enable(request, pk):
     """Enable an oil class"""
     oil_class = get_object_or_404(OilClass, pk=pk)
@@ -608,7 +688,7 @@ def oil_class_enable(request, pk):
     return redirect('oilclass_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('oilclass_manage')
 def oil_class_disable(request, pk):
     """Disable an oil class"""
     oil_class = get_object_or_404(OilClass, pk=pk)
@@ -618,6 +698,8 @@ def oil_class_disable(request, pk):
     messages.success(request, f'Oil class "{oil_class.name}" disabled successfully.')
     return redirect('oilclass_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('usagetype_manage'), name='dispatch')
 class UsageTypeManagementView(ListView):
     model = UsageType
     template_name = 'masters/usagetype_manage.html'
@@ -680,6 +762,8 @@ class UsageTypeManagementView(ListView):
         
         return redirect('usagetype_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('usagetype_manage'), name='dispatch')
 class UsageTypeUpdateView(UpdateView):
     model = UsageType
     fields = ['name', 'is_active']
@@ -692,7 +776,7 @@ class UsageTypeUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('usagetype_manage')
 def usage_type_delete(request, pk):
     """Delete a usage type - function-based view to handle GET requests properly"""
     usage_type = get_object_or_404(UsageType, pk=pk)
@@ -703,7 +787,7 @@ def usage_type_delete(request, pk):
     return redirect('usagetype_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('usagetype_manage')
 def usage_type_enable(request, pk):
     """Enable a usage type"""
     usage_type = get_object_or_404(UsageType, pk=pk)
@@ -714,7 +798,7 @@ def usage_type_enable(request, pk):
     return redirect('usagetype_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('usagetype_manage')
 def usage_type_disable(request, pk):
     """Disable a usage type"""
     usage_type = get_object_or_404(UsageType, pk=pk)
@@ -725,7 +809,8 @@ def usage_type_disable(request, pk):
     return redirect('usagetype_manage')
 
 # Prescription Usage Management Views
-@method_decorator(module_access_required('prescription_usage_manage'), name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('prescription_usage_manage'), name='dispatch')
 class PrescriptionUsageManagementView(ListView):
     model = PrescriptionUsage
     template_name = 'masters/prescriptionusage_manage.html'
@@ -782,7 +867,8 @@ class PrescriptionUsageManagementView(ListView):
         
         return redirect('prescriptionusage_manage')
 
-@method_decorator(module_access_required('prescription_usage_manage'), name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('prescription_usage_manage'), name='dispatch')
 class PrescriptionUsageUpdateView(UpdateView):
     model = PrescriptionUsage
     fields = ['name', 'order_no', 'is_active']
@@ -795,7 +881,7 @@ class PrescriptionUsageUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@module_access_required('prescription_usage_manage')
+@_master_module_access('prescription_usage_manage')
 def prescription_usage_delete(request, pk):
     """Delete a prescription usage - function-based view to handle GET requests properly"""
     prescription_usage = get_object_or_404(PrescriptionUsage, pk=pk)
@@ -806,7 +892,7 @@ def prescription_usage_delete(request, pk):
     return redirect('prescriptionusage_manage')
 
 @login_required
-@module_access_required('prescription_usage_manage')
+@_master_module_access('prescription_usage_manage')
 def prescription_usage_enable(request, pk):
     """Enable a prescription usage"""
     prescription_usage = get_object_or_404(PrescriptionUsage, pk=pk)
@@ -817,7 +903,7 @@ def prescription_usage_enable(request, pk):
     return redirect('prescriptionusage_manage')
 
 @login_required
-@module_access_required('prescription_usage_manage')
+@_master_module_access('prescription_usage_manage')
 def prescription_usage_disable(request, pk):
     """Disable a prescription usage"""
     prescription_usage = get_object_or_404(PrescriptionUsage, pk=pk)
@@ -828,7 +914,8 @@ def prescription_usage_disable(request, pk):
     return redirect('prescriptionusage_manage')
 
 # Nurse Treatment Master Management Views
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('nursetreatment_manage'), name='dispatch')
 class NurseTreatmentMasterManagementView(ListView):
     model = NurseTreatmentMaster
     template_name = 'masters/nursetreatment_manage.html'
@@ -865,7 +952,8 @@ class NurseTreatmentMasterManagementView(ListView):
         context['status_filter'] = self.request.GET.get('status', '')
         return context
     
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('nursetreatment_manage'), name='dispatch')
 class NurseTreatmentMasterCreateView(CreateView):
     model = NurseTreatmentMaster
     fields = ['name', 'number_of_nurse_required', 'is_active']
@@ -908,7 +996,8 @@ class NurseTreatmentMasterCreateView(CreateView):
         messages.success(self.request, f'Nurse treatment "{instance.name}" ({treatment_code}) created successfully.')
         return redirect(self.success_url)
 
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('nursetreatment_manage'), name='dispatch')
 class NurseTreatmentMasterUpdateView(UpdateView):
     model = NurseTreatmentMaster
     fields = ['name', 'number_of_nurse_required', 'is_active']
@@ -921,7 +1010,7 @@ class NurseTreatmentMasterUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('nursetreatment_manage')
 def nurse_treatment_delete(request, pk):
     """Delete a nurse treatment - function-based view to handle GET requests properly"""
     treatment = get_object_or_404(NurseTreatmentMaster, pk=pk)
@@ -932,7 +1021,7 @@ def nurse_treatment_delete(request, pk):
     return redirect('nursetreatment_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('nursetreatment_manage')
 def nurse_treatment_enable(request, pk):
     """Enable a nurse treatment"""
     treatment = get_object_or_404(NurseTreatmentMaster, pk=pk)
@@ -943,7 +1032,7 @@ def nurse_treatment_enable(request, pk):
     return redirect('nursetreatment_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('nursetreatment_manage')
 def nurse_treatment_disable(request, pk):
     """Disable a nurse treatment"""
     treatment = get_object_or_404(NurseTreatmentMaster, pk=pk)
@@ -954,7 +1043,8 @@ def nurse_treatment_disable(request, pk):
     return redirect('nursetreatment_manage')
 
 # Nurse Master Management Views
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('nursemaster_manage'), name='dispatch')
 class NurseMasterManagementView(ListView):
     model = NurseMaster
     template_name = 'masters/nursemaster_manage.html'
@@ -1020,7 +1110,8 @@ class NurseMasterManagementView(ListView):
         return redirect('nursemaster_manage')
 
 
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('nursemaster_manage'), name='dispatch')
 class NurseMasterUpdateView(UpdateView):
     model = NurseMaster
     fields = ['nurse_code', 'nurse_name', 'designation', 'is_active']
@@ -1041,7 +1132,7 @@ class NurseMasterUpdateView(UpdateView):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('nursemaster_manage')
 def nurse_master_delete(request, pk):
     """Delete a nurse - function-based view to handle GET requests properly"""
     nurse = get_object_or_404(NurseMaster, pk=pk)
@@ -1052,7 +1143,7 @@ def nurse_master_delete(request, pk):
     return redirect('nursemaster_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('nursemaster_manage')
 def nurse_master_enable(request, pk):
     """Enable a nurse"""
     nurse = get_object_or_404(NurseMaster, pk=pk)
@@ -1063,7 +1154,7 @@ def nurse_master_enable(request, pk):
     return redirect('nursemaster_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('nursemaster_manage')
 def nurse_master_disable(request, pk):
     """Disable a nurse"""
     nurse = get_object_or_404(NurseMaster, pk=pk)
@@ -1073,6 +1164,8 @@ def nurse_master_disable(request, pk):
     messages.success(request, f'Nurse "{nurse.nurse_code} - {nurse.nurse_name}" disabled successfully.')
     return redirect('nursemaster_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('prestime_manage'), name='dispatch')
 class PrescriptionTimeManagementView(ListView):
     model = PrescriptionTime
     template_name = 'masters/prestime_manage.html'
@@ -1128,6 +1221,8 @@ class PrescriptionTimeManagementView(ListView):
         
         return redirect('prestime_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('prestime_manage'), name='dispatch')
 class PrescriptionTimeUpdateView(UpdateView):
     model = PrescriptionTime
     fields = ['name', 'order_no', 'is_active']
@@ -1140,7 +1235,7 @@ class PrescriptionTimeUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('prestime_manage')
 def prescription_time_delete(request, pk):
     """Delete a prescription time - function-based view to handle GET requests properly"""
     time = get_object_or_404(PrescriptionTime, pk=pk)
@@ -1151,7 +1246,7 @@ def prescription_time_delete(request, pk):
     return redirect('prestime_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('prestime_manage')
 def prescription_time_enable(request, pk):
     """Enable a prescription time"""
     time = get_object_or_404(PrescriptionTime, pk=pk)
@@ -1162,7 +1257,7 @@ def prescription_time_enable(request, pk):
     return redirect('prestime_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('prestime_manage')
 def prescription_time_disable(request, pk):
     """Disable a prescription time"""
     time = get_object_or_404(PrescriptionTime, pk=pk)
@@ -1172,6 +1267,8 @@ def prescription_time_disable(request, pk):
     messages.success(request, f'Prescription time "{time.name}" disabled successfully.')
     return redirect('prestime_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('prescope_manage'), name='dispatch')
 class PrescriptionScopeManagementView(ListView):
     model = PrescriptionScope
     template_name = 'masters/prescope_manage.html'
@@ -1223,6 +1320,8 @@ class PrescriptionScopeManagementView(ListView):
         
         return redirect('prescope_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('prescope_manage'), name='dispatch')
 class PrescriptionScopeUpdateView(UpdateView):
     model = PrescriptionScope
     fields = ['name', 'is_active']
@@ -1235,7 +1334,7 @@ class PrescriptionScopeUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('prescope_manage')
 def prescription_scope_delete(request, pk):
     """Delete a prescription scope - function-based view to handle GET requests properly"""
     scope = get_object_or_404(PrescriptionScope, pk=pk)
@@ -1246,7 +1345,7 @@ def prescription_scope_delete(request, pk):
     return redirect('prescope_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('prescope_manage')
 def prescription_scope_enable(request, pk):
     """Enable a prescription scope"""
     scope = get_object_or_404(PrescriptionScope, pk=pk)
@@ -1257,7 +1356,7 @@ def prescription_scope_enable(request, pk):
     return redirect('prescope_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('prescope_manage')
 def prescription_scope_disable(request, pk):
     """Disable a prescription scope"""
     scope = get_object_or_404(PrescriptionScope, pk=pk)
@@ -1268,6 +1367,8 @@ def prescription_scope_disable(request, pk):
     return redirect('prescope_manage')
 
 # UnitNo views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('unit_list'), name='dispatch')
 class UnitNoListView(ListView):
     model = UnitNo
     template_name = 'masters/unitno_master.html'
@@ -1318,6 +1419,8 @@ class UnitNoListView(ListView):
         
         return redirect('unit_list')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('unit_list'), name='dispatch')
 class UnitNoCreateView(CreateView):
     model = UnitNo
     fields = ['unit_name', 'is_active']
@@ -1330,6 +1433,8 @@ class UnitNoCreateView(CreateView):
         messages.success(self.request, 'Unit created successfully.')
         return response
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('unit_list'), name='dispatch')
 class UnitNoUpdateView(UpdateView):
     model = UnitNo
     fields = ['unit_name', 'is_active']
@@ -1342,7 +1447,7 @@ class UnitNoUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('unit_list')
 def unit_no_delete(request, pk):
     """Delete a unit - function-based view to handle GET requests properly"""
     unit = get_object_or_404(UnitNo, pk=pk)
@@ -1353,7 +1458,7 @@ def unit_no_delete(request, pk):
     return redirect('unit_list')
 
 @login_required
-@super_admin_required
+@_master_module_access('unit_list')
 def unit_no_enable(request, pk):
     unit = get_object_or_404(UnitNo, pk=pk)
     unit.is_active = True
@@ -1363,7 +1468,7 @@ def unit_no_enable(request, pk):
     return redirect('unit_list')
 
 @login_required
-@super_admin_required
+@_master_module_access('unit_list')
 def unit_no_disable(request, pk):
     unit = get_object_or_404(UnitNo, pk=pk)
     unit.is_active = False
@@ -1374,9 +1479,9 @@ def unit_no_disable(request, pk):
 
 # Master Management Dashboard
 @login_required
-@super_admin_required
+@module_access_required('master_management_dashboard')
 def master_management_dashboard(request):
-    """Comprehensive master management dashboard for Super Admin"""
+    """Comprehensive master management dashboard (accessible via master_management_dashboard module)."""
     context = {
         'master_tables': [
             {
@@ -1504,6 +1609,8 @@ def master_management_dashboard(request):
     return render(request, 'masters/master_management_dashboard.html', context)
 
 # Therapy Master CRUD Views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapy_master_manage'), name='dispatch')
 class TherapyMasterManagementView(ListView):
     model = TherapyMaster
     template_name = 'masters/therapy_master_manage.html'
@@ -1574,6 +1681,8 @@ class TherapyMasterManagementView(ListView):
             context['vasthi_slots_display'] = '08:30 AM'
         return context
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapy_master_manage'), name='dispatch')
 class TherapyMasterCreateView(CreateView):
     model = TherapyMaster
     fields = ['therapy_name', 'therapy_group', 'therapy_category', 'therapy_duration', 'bathing_required', 'treatment_room_required', 'cost_of_therapy', 'patient_type', 'is_steam_therapy', 'is_vamanam', 'is_vasthi', 'is_dhara_pizhichil', 'no_of_super_senior_therapist', 'no_of_senior_therapist', 'no_of_junior_therapist', 'no_of_trainee_therapist', 'is_active']
@@ -1677,6 +1786,8 @@ class TherapyMasterCreateView(CreateView):
         messages.success(self.request, f'Therapy "{instance.therapy_name}" ({therapy_code}) created successfully.')
         return redirect(self.success_url)
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapy_master_manage'), name='dispatch')
 class TherapyMasterUpdateView(UpdateView):
     model = TherapyMaster
     fields = ['therapy_name', 'therapy_group', 'therapy_category', 'therapy_duration', 'bathing_required', 'treatment_room_required', 'cost_of_therapy', 'patient_type', 'is_steam_therapy', 'is_vamanam', 'is_vasthi', 'is_dhara_pizhichil', 'no_of_super_senior_therapist', 'no_of_senior_therapist', 'no_of_junior_therapist', 'no_of_trainee_therapist', 'is_active']
@@ -1760,7 +1871,7 @@ class TherapyMasterUpdateView(UpdateView):
         return redirect(self.success_url)
 
 @login_required
-@super_admin_required
+@_master_module_access('therapy_master_manage')
 def therapy_master_delete(request, pk):
     """Delete a therapy - function-based view to handle GET requests properly"""
     therapy = get_object_or_404(TherapyMaster, pk=pk)
@@ -1772,7 +1883,7 @@ def therapy_master_delete(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('therapy_master_manage')
 def therapy_master_enable(request, pk):
     """Enable a therapy master record."""
     therapy = get_object_or_404(TherapyMaster, pk=pk)
@@ -1784,7 +1895,7 @@ def therapy_master_enable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('therapy_master_manage')
 def therapy_master_disable(request, pk):
     """Disable a therapy master record."""
     therapy = get_object_or_404(TherapyMaster, pk=pk)
@@ -1796,7 +1907,7 @@ def therapy_master_disable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('therapy_master_manage')
 @require_http_methods(["GET", "POST"])
 def therapy_master_toggle_vasthi(request, pk):
     """Toggle Vasthi status for a therapy"""
@@ -1812,7 +1923,7 @@ def therapy_master_toggle_vasthi(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('therapy_master_manage')
 @require_http_methods(["GET", "POST"])
 def therapy_master_toggle_dhara_pizhichil(request, pk):
     """Toggle Dhara & Pizhichil strict room continuity status for a therapy"""
@@ -1827,6 +1938,8 @@ def therapy_master_toggle_dhara_pizhichil(request, pk):
     return redirect('therapy_master_manage')
 
 # Item Master CRUD Views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('item_master_manage'), name='dispatch')
 class ItemMasterManagementView(ListView):
     model = ItemMaster
     template_name = 'masters/item_master_manage.html'
@@ -1914,6 +2027,8 @@ class ItemMasterForm(forms.ModelForm):
                 initial=self.instance.item_code
             )
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('item_master_manage'), name='dispatch')
 class ItemMasterCreateView(CreateView):
     model = ItemMaster
     form_class = ItemMasterForm
@@ -1930,6 +2045,8 @@ class ItemMasterCreateView(CreateView):
         return redirect(self.success_url)
 
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('item_master_manage'), name='dispatch')
 class ItemMasterUpdateView(UpdateView):
     model = ItemMaster
     form_class = ItemMasterForm
@@ -1942,7 +2059,7 @@ class ItemMasterUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('item_master_manage')
 def item_master_delete(request, pk):
     """Delete an item - function-based view to handle GET requests properly"""
     item = get_object_or_404(ItemMaster, pk=pk)
@@ -1955,7 +2072,7 @@ def item_master_delete(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('item_master_manage')
 def item_master_enable(request, pk):
     """Enable an item master record."""
     item = get_object_or_404(ItemMaster, pk=pk)
@@ -1967,7 +2084,7 @@ def item_master_enable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('item_master_manage')
 def item_master_disable(request, pk):
     """Disable an item master record."""
     item = get_object_or_404(ItemMaster, pk=pk)
@@ -1978,6 +2095,8 @@ def item_master_disable(request, pk):
     return redirect('item_master_manage')
 
 # Item Group Master CRUD Views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('item_group_manage'), name='dispatch')
 class ItemGroupManagementView(ListView):
     model = ItemGroup
     template_name = 'masters/item_group_manage.html'
@@ -2033,6 +2152,8 @@ class ItemGroupManagementView(ListView):
         
         return redirect('item_group_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('item_group_manage'), name='dispatch')
 class ItemGroupCreateView(CreateView):
     model = ItemGroup
     fields = ['name', 'is_active']
@@ -2045,6 +2166,8 @@ class ItemGroupCreateView(CreateView):
         messages.success(self.request, 'Item group created successfully.')
         return response
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('item_group_manage'), name='dispatch')
 class ItemGroupUpdateView(UpdateView):
     model = ItemGroup
     fields = ['name', 'is_active']
@@ -2057,7 +2180,7 @@ class ItemGroupUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('item_group_manage')
 def item_group_delete(request, pk):
     """Delete an item group - function-based view to handle GET requests properly"""
     try:
@@ -2079,7 +2202,7 @@ def item_group_delete(request, pk):
     return redirect('item_group_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('item_group_manage')
 def item_group_enable(request, pk):
     """Enable an item group"""
     item_group = get_object_or_404(ItemGroup, pk=pk)
@@ -2090,7 +2213,7 @@ def item_group_enable(request, pk):
     return redirect('item_group_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('item_group_manage')
 def item_group_disable(request, pk):
     """Disable an item group"""
     item_group = get_object_or_404(ItemGroup, pk=pk)
@@ -2101,6 +2224,8 @@ def item_group_disable(request, pk):
     return redirect('item_group_manage')
 
 # Therapy Group Master CRUD Views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapy_group_manage'), name='dispatch')
 class TherapyGroupManagementView(ListView):
     model = TherapyGroup
     template_name = 'masters/therapy_group_manage.html'
@@ -2154,6 +2279,8 @@ class TherapyGroupManagementView(ListView):
         
         return redirect('therapy_group_manage')
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapy_group_manage'), name='dispatch')
 class TherapyGroupCreateView(CreateView):
     model = TherapyGroup
     fields = ['name', 'is_active']
@@ -2166,6 +2293,8 @@ class TherapyGroupCreateView(CreateView):
         messages.success(self.request, 'Therapy group created successfully.')
         return response
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapy_group_manage'), name='dispatch')
 class TherapyGroupUpdateView(UpdateView):
     model = TherapyGroup
     fields = ['name', 'is_active']
@@ -2178,7 +2307,7 @@ class TherapyGroupUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('therapy_group_manage')
 def therapy_group_delete(request, pk):
     """Delete a therapy group - function-based view to handle GET requests properly"""
     try:
@@ -2200,7 +2329,7 @@ def therapy_group_delete(request, pk):
     return redirect('therapy_group_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('therapy_group_manage')
 def therapy_group_enable(request, pk):
     """Enable a therapy group"""
     therapy_group = get_object_or_404(TherapyGroup, pk=pk)
@@ -2211,7 +2340,7 @@ def therapy_group_enable(request, pk):
     return redirect('therapy_group_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('therapy_group_manage')
 def therapy_group_disable(request, pk):
     """Disable a therapy group"""
     therapy_group = get_object_or_404(TherapyGroup, pk=pk)
@@ -2222,6 +2351,8 @@ def therapy_group_disable(request, pk):
     return redirect('therapy_group_manage')
 
 # Slot Master CRUD Views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('slot_master_manage'), name='dispatch')
 class SlotMasterManagementView(ListView):
     model = SlotMaster
     template_name = 'masters/slot_master_manage.html'
@@ -2274,6 +2405,8 @@ class SlotMasterManagementView(ListView):
         context['next_vamanam_priority'] = (max_p or 0) + 1
         return context
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('slot_master_manage'), name='dispatch')
 class SlotMasterCreateView(CreateView):
     model = SlotMaster
     fields = ['slot_name', 'slot_time', 'is_vamanam_slot', 'is_vasthi_slot', 'is_active']
@@ -2293,6 +2426,8 @@ class SlotMasterCreateView(CreateView):
         return redirect(self.success_url)
 
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('slot_master_manage'), name='dispatch')
 class SlotMasterUpdateView(UpdateView):
     model = SlotMaster
     fields = ['slot_number', 'slot_name', 'slot_time', 'is_vamanam_slot', 'is_vasthi_slot', 'is_active']
@@ -2312,7 +2447,7 @@ class SlotMasterUpdateView(UpdateView):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 def slot_master_delete(request, pk):
     """Delete a slot - function-based view to handle GET requests properly"""
     slot = get_object_or_404(SlotMaster, pk=pk)
@@ -2324,7 +2459,7 @@ def slot_master_delete(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 def slot_master_enable(request, pk):
     """Enable a slot master record."""
     slot = get_object_or_404(SlotMaster, pk=pk)
@@ -2336,7 +2471,7 @@ def slot_master_enable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 def slot_master_disable(request, pk):
     """Disable a slot master record."""
     slot = get_object_or_404(SlotMaster, pk=pk)
@@ -2347,7 +2482,7 @@ def slot_master_disable(request, pk):
     return redirect('slot_master_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 @require_http_methods(["GET", "POST"])
 def slot_master_toggle_vamanam(request, pk):
     """Toggle Vamanam slot status for a slot"""
@@ -2363,7 +2498,7 @@ def slot_master_toggle_vamanam(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 @require_http_methods(["GET", "POST"])
 def slot_master_toggle_vasthi(request, pk):
     """Toggle Vasthi slot status for a slot"""
@@ -2382,7 +2517,7 @@ def slot_master_toggle_vasthi(request, pk):
 # Vamanam Timing Configuration Views
 # -----------------------------------
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 @require_http_methods(["POST"])
 def vamanam_timing_create(request):
     """
@@ -2434,7 +2569,7 @@ def vamanam_timing_create(request):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 @require_http_methods(["POST"])
 def vamanam_timing_update(request, pk):
     """Update an existing Vamanam timing indicator."""
@@ -2472,7 +2607,7 @@ def vamanam_timing_update(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 @require_http_methods(["GET", "POST"])
 def vamanam_timing_reorder(request, pk):
     """
@@ -2535,7 +2670,7 @@ def vamanam_timing_reorder(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 @require_http_methods(["GET", "POST"])
 def vamanam_timing_toggle(request, pk):
     """Toggle active/inactive status of a Vamanam timing indicator."""
@@ -2550,7 +2685,7 @@ def vamanam_timing_toggle(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('slot_master_manage')
 @require_http_methods(["GET", "POST"])
 def vamanam_timing_delete(request, pk):
     """Delete a Vamanam timing indicator."""
@@ -2566,7 +2701,8 @@ def vamanam_timing_delete(request, pk):
 # -----------------------
 # Shift Master CRUD Views
 # -----------------------
-@method_decorator(module_access_required('shift_master_manage'), name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('shift_master_manage'), name='dispatch')
 class ShiftMasterManagementView(ListView):
     model = ShiftMaster
     template_name = 'masters/shift_master_manage.html'
@@ -2609,7 +2745,8 @@ class ShiftMasterManagementView(ListView):
         return context
 
 
-@method_decorator(module_access_required('shift_master_manage'), name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('shift_master_manage'), name='dispatch')
 class ShiftMasterCreateView(CreateView):
     model = ShiftMaster
     fields = ['shift_name', 'is_active']
@@ -2623,7 +2760,8 @@ class ShiftMasterCreateView(CreateView):
         return response
 
 
-@method_decorator(module_access_required('shift_master_manage'), name='dispatch')
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('shift_master_manage'), name='dispatch')
 class ShiftMasterUpdateView(UpdateView):
     model = ShiftMaster
     fields = ['shift_name', 'is_active']
@@ -2637,7 +2775,7 @@ class ShiftMasterUpdateView(UpdateView):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('shift_master_manage')
 def shift_master_delete(request, pk):
     """Delete a shift master record."""
     shift = get_object_or_404(ShiftMaster, pk=pk)
@@ -2649,7 +2787,7 @@ def shift_master_delete(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('shift_master_manage')
 def shift_master_enable(request, pk):
     """Enable a shift master record."""
     shift = get_object_or_404(ShiftMaster, pk=pk)
@@ -2661,7 +2799,7 @@ def shift_master_enable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('shift_master_manage')
 def shift_master_disable(request, pk):
     """Disable a shift master record."""
     shift = get_object_or_404(ShiftMaster, pk=pk)
@@ -2673,7 +2811,7 @@ def shift_master_disable(request, pk):
 
 
 @login_required
-@module_access_required('shift_master_manage')
+@_master_module_access('shift_master_manage')
 def shift_assign_slots(request, pk):
     """
     Assign SlotMaster records to a ShiftMaster.
@@ -2741,6 +2879,8 @@ def shift_assign_slots(request, pk):
     )
 
 # Ingredient Master CRUD Views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('ingredient_master_manage'), name='dispatch')
 class IngredientMasterManagementView(ListView):
     model = IngredientMaster
     template_name = 'masters/ingredient_master_manage.html'
@@ -2778,6 +2918,8 @@ class IngredientMasterManagementView(ListView):
         context['status_filter'] = self.request.GET.get('status', '')
         return context
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('ingredient_master_manage'), name='dispatch')
 class IngredientMasterCreateView(CreateView):
     model = IngredientMaster
     fields = ['ingredient_name', 'description', 'is_active']
@@ -2820,6 +2962,8 @@ class IngredientMasterCreateView(CreateView):
         messages.success(self.request, f'Ingredient "{instance.ingredient_name}" ({ingredient_code}) created successfully.')
         return redirect(self.success_url)
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('ingredient_master_manage'), name='dispatch')
 class IngredientMasterUpdateView(UpdateView):
     model = IngredientMaster
     fields = ['ingredient_name', 'description', 'is_active']
@@ -2849,7 +2993,7 @@ class IngredientMasterUpdateView(UpdateView):
         return redirect(self.success_url)
 
 @login_required
-@super_admin_required
+@_master_module_access('ingredient_master_manage')
 def ingredient_master_delete(request, pk):
     """Delete an ingredient - function-based view to handle GET requests properly"""
     ingredient = get_object_or_404(IngredientMaster, pk=pk)
@@ -2860,7 +3004,7 @@ def ingredient_master_delete(request, pk):
     return redirect('ingredient_master_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('ingredient_master_manage')
 def ingredient_master_enable(request, pk):
     """Enable an ingredient"""
     ingredient = get_object_or_404(IngredientMaster, pk=pk)
@@ -2871,7 +3015,7 @@ def ingredient_master_enable(request, pk):
     return redirect('ingredient_master_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('ingredient_master_manage')
 def ingredient_master_disable(request, pk):
     """Disable an ingredient"""
     ingredient = get_object_or_404(IngredientMaster, pk=pk)
@@ -2883,7 +3027,7 @@ def ingredient_master_disable(request, pk):
 
 # Treatment Room Master CRUD Views
 @method_decorator(login_required, name='dispatch')
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(_master_module_access('treatment_room_master_manage'), name='dispatch')
 class TreatmentRoomManagementView(ListView):
     model = TreatmentRoom
     template_name = 'masters/treatment_room_master_manage.html'
@@ -2978,7 +3122,7 @@ class TreatmentRoomForm(forms.ModelForm):
 
 
 @method_decorator(login_required, name='dispatch')
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(_master_module_access('treatment_room_master_manage'), name='dispatch')
 class TreatmentRoomCreateView(CreateView):
     model = TreatmentRoom
     form_class = TreatmentRoomForm
@@ -2994,7 +3138,7 @@ class TreatmentRoomCreateView(CreateView):
 
 
 @method_decorator(login_required, name='dispatch')
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(_master_module_access('treatment_room_master_manage'), name='dispatch')
 class TreatmentRoomUpdateView(UpdateView):
     model = TreatmentRoom
     form_class = TreatmentRoomForm
@@ -3012,7 +3156,7 @@ class TreatmentRoomUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('treatment_room_master_manage')
 def treatment_room_master_delete(request, pk):
     """Delete a treatment room - function-based view to handle GET requests properly"""
     room = get_object_or_404(TreatmentRoom, pk=pk)
@@ -3023,7 +3167,7 @@ def treatment_room_master_delete(request, pk):
     return redirect('treatment_room_master_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('treatment_room_master_manage')
 def treatment_room_master_enable(request, pk):
     """Enable a treatment room"""
     room = get_object_or_404(TreatmentRoom, pk=pk)
@@ -3034,7 +3178,7 @@ def treatment_room_master_enable(request, pk):
     return redirect('treatment_room_master_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('treatment_room_master_manage')
 def treatment_room_master_disable(request, pk):
     """Disable a treatment room"""
     room = get_object_or_404(TreatmentRoom, pk=pk)
@@ -3045,7 +3189,7 @@ def treatment_room_master_disable(request, pk):
     return redirect('treatment_room_master_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('treatment_room_master_manage')
 @require_http_methods(["GET", "POST"])
 def treatment_room_master_toggle_steam(request, pk):
     """Toggle steam therapy room status for a treatment room"""
@@ -3060,7 +3204,7 @@ def treatment_room_master_toggle_steam(request, pk):
     return redirect('treatment_room_master_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('treatment_room_master_manage')
 @require_http_methods(["GET", "POST"])
 def treatment_room_master_toggle_vamanam(request, pk):
     """Toggle Vamanam room status for a treatment room"""
@@ -3076,7 +3220,7 @@ def treatment_room_master_toggle_vamanam(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('treatment_room_master_manage')
 @require_http_methods(["GET", "POST"])
 def treatment_room_master_toggle_wheelchair(request, pk):
     """Toggle wheelchair accessible status for a treatment room"""
@@ -3092,6 +3236,8 @@ def treatment_room_master_toggle_wheelchair(request, pk):
 
 
 # Therapist Master CRUD Views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapist_master_manage'), name='dispatch')
 class TherapistMasterManagementView(ListView):
     model = TherapistMaster
     template_name = 'masters/therapist_master_manage.html'
@@ -3246,6 +3392,8 @@ class TherapistMasterForm(forms.ModelForm):
 
         return cleaned_data
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapist_master_manage'), name='dispatch')
 class TherapistMasterCreateView(CreateView):
     model = TherapistMaster
     form_class = TherapistMasterForm
@@ -3471,6 +3619,8 @@ class TherapistMasterCreateView(CreateView):
         messages.success(self.request, f'Therapist "{therapist_name}" ({therapist_code}) created successfully. Username: {username}, Default password: {default_password}')
         return redirect(self.success_url)
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapist_master_manage'), name='dispatch')
 class TherapistMasterUpdateView(UpdateView):
     model = TherapistMaster
     form_class = TherapistMasterForm
@@ -4599,7 +4749,7 @@ def therapist_treatment_omission_approvals_view(request):
     return render(request, 'masters/therapist_treatment_omission_approvals.html', context)
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 def therapist_master_export_excel(request):
     """Export all therapist master data to Excel"""
     try:
@@ -4680,9 +4830,10 @@ def therapist_master_export_excel(request):
         return redirect('therapist_master_manage')
 
 @login_required
-@super_admin_required
 def download_master_template(request, master_type):
     """Download example Excel template for bulk upload"""
+    if not _has_master_type_access(request.user, master_type):
+        return HttpResponseForbidden("Access Denied: You do not have permission to access this master.")
     try:
         master_type = master_type.lower()
         
@@ -4868,7 +5019,6 @@ def download_master_template(request, master_type):
         return redirect('master_management_dashboard')
 
 @login_required
-@super_admin_required
 @require_http_methods(["POST"])
 def bulk_upload_master(request):
     """Bulk upload master data from Excel file"""
@@ -4878,6 +5028,8 @@ def bulk_upload_master(request):
         
         excel_file = request.FILES['excel_file']
         master_type = request.POST.get('master_type', '').lower()
+        if not _has_master_type_access(request.user, master_type):
+            return JsonResponse({'success': False, 'error': 'Access denied: You do not have permission to upload data for this master.'}, status=403)
         
         # Validate file extension
         if not excel_file.name.endswith(('.xlsx', '.xls')):
@@ -5638,7 +5790,7 @@ def _parse_decimal(value):
         return None
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 def therapist_master_delete(request, pk):
     """Delete a therapist - function-based view to handle GET requests properly"""
     therapist = get_object_or_404(TherapistMaster, pk=pk)
@@ -5651,7 +5803,7 @@ def therapist_master_delete(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 def therapist_master_enable(request, pk):
     """Enable a therapist master record."""
     therapist = get_object_or_404(TherapistMaster, pk=pk)
@@ -5663,7 +5815,7 @@ def therapist_master_enable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 def therapist_master_disable(request, pk):
     """Disable a therapist master record."""
     therapist = get_object_or_404(TherapistMaster, pk=pk)
@@ -5674,6 +5826,8 @@ def therapist_master_disable(request, pk):
     return redirect('therapist_master_manage')
 
 # Therapist Grade CRUD Views
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapistgrade_manage'), name='dispatch')
 class TherapistGradeManagementView(ListView):
     model = TherapistGrade
     template_name = 'masters/therapistgrade_manage.html'
@@ -5706,6 +5860,8 @@ class TherapistGradeManagementView(ListView):
         context['status_filter'] = self.request.GET.get('status', '')
         return context
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapistgrade_manage'), name='dispatch')
 class TherapistGradeCreateView(CreateView):
     model = TherapistGrade
     fields = ['name', 'display_order', 'is_active']
@@ -5718,6 +5874,8 @@ class TherapistGradeCreateView(CreateView):
         messages.success(self.request, 'Therapist grade created successfully.')
         return response
 
+@method_decorator(login_required, name='dispatch')
+@method_decorator(_master_module_access('therapistgrade_manage'), name='dispatch')
 class TherapistGradeUpdateView(UpdateView):
     model = TherapistGrade
     fields = ['name', 'display_order', 'is_active']
@@ -5730,7 +5888,7 @@ class TherapistGradeUpdateView(UpdateView):
         return super().form_valid(form)
 
 @login_required
-@super_admin_required
+@_master_module_access('therapistgrade_manage')
 def therapist_grade_delete(request, pk):
     """Delete a therapist grade - function-based view"""
     grade = get_object_or_404(TherapistGrade, pk=pk)
@@ -5746,7 +5904,7 @@ def therapist_grade_delete(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('therapistgrade_manage')
 def therapist_grade_enable(request, pk):
     """Enable a therapist grade record."""
     grade = get_object_or_404(TherapistGrade, pk=pk)
@@ -5758,7 +5916,7 @@ def therapist_grade_enable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('therapistgrade_manage')
 def therapist_grade_disable(request, pk):
     """Disable a therapist grade record."""
     grade = get_object_or_404(TherapistGrade, pk=pk)
@@ -5770,7 +5928,7 @@ def therapist_grade_disable(request, pk):
 
 # Therapist Management API endpoints
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 @require_http_methods(["POST"])
 @csrf_exempt
 def create_therapist(request):
@@ -5859,7 +6017,7 @@ def create_therapist(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 @require_http_methods(["POST"])
 @csrf_exempt
 def create_therapist_leave(request):
@@ -5882,7 +6040,7 @@ def create_therapist_leave(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 @require_http_methods(["PUT", "POST"])
 @csrf_exempt
 def update_therapist(request, therapist_id):
@@ -5906,7 +6064,7 @@ def update_therapist(request, therapist_id):
         return JsonResponse({'error': str(e)}, status=500)
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 @require_http_methods(["GET", "POST"])
 @csrf_exempt
 def toggle_helping_therapist_status(request, pk):
@@ -5942,7 +6100,7 @@ def toggle_helping_therapist_status(request, pk):
         return redirect('therapist_master_manage')
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 @require_http_methods(["DELETE"])
 @csrf_exempt
 def delete_therapist(request, therapist_id):
@@ -5958,7 +6116,7 @@ def delete_therapist(request, therapist_id):
         return JsonResponse({'error': str(e)}, status=500)
 
 @login_required
-@super_admin_required
+@_master_module_access('therapist_master_manage')
 @require_http_methods(["DELETE"])
 @csrf_exempt
 def delete_therapist_leave(request, leave_id):
@@ -5977,7 +6135,7 @@ def delete_therapist_leave(request, leave_id):
 # ── Room Name Master CRUD ──
 
 @method_decorator(login_required, name='dispatch')
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(_master_module_access('roomname_manage'), name='dispatch')
 class RoomNameManagementView(ListView):
     model = RoomName
     template_name = 'masters/roomname_manage.html'
@@ -6019,7 +6177,7 @@ class RoomNameManagementView(ListView):
 
 
 @method_decorator(login_required, name='dispatch')
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(_master_module_access('roomname_manage'), name='dispatch')
 class RoomNameUpdateView(UpdateView):
     model = RoomName
     fields = ['name', 'is_active']
@@ -6033,7 +6191,7 @@ class RoomNameUpdateView(UpdateView):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('roomname_manage')
 def roomname_delete(request, pk):
     obj = get_object_or_404(RoomName, pk=pk)
     name = obj.name
@@ -6044,7 +6202,7 @@ def roomname_delete(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('roomname_manage')
 def roomname_enable(request, pk):
     obj = get_object_or_404(RoomName, pk=pk)
     obj.is_active = True
@@ -6055,7 +6213,7 @@ def roomname_enable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('roomname_manage')
 def roomname_disable(request, pk):
     obj = get_object_or_404(RoomName, pk=pk)
     obj.is_active = False
@@ -6068,7 +6226,7 @@ def roomname_disable(request, pk):
 # ── Floor Master CRUD ──
 
 @method_decorator(login_required, name='dispatch')
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(_master_module_access('floor_manage'), name='dispatch')
 class FloorManagementView(ListView):
     model = Floor
     template_name = 'masters/floor_manage.html'
@@ -6110,7 +6268,7 @@ class FloorManagementView(ListView):
 
 
 @method_decorator(login_required, name='dispatch')
-@method_decorator(super_admin_required, name='dispatch')
+@method_decorator(_master_module_access('floor_manage'), name='dispatch')
 class FloorUpdateView(UpdateView):
     model = Floor
     fields = ['name', 'is_active']
@@ -6124,7 +6282,7 @@ class FloorUpdateView(UpdateView):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('floor_manage')
 def floor_delete(request, pk):
     obj = get_object_or_404(Floor, pk=pk)
     name = obj.name
@@ -6135,7 +6293,7 @@ def floor_delete(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('floor_manage')
 def floor_enable(request, pk):
     obj = get_object_or_404(Floor, pk=pk)
     obj.is_active = True
@@ -6146,7 +6304,7 @@ def floor_enable(request, pk):
 
 
 @login_required
-@super_admin_required
+@_master_module_access('floor_manage')
 def floor_disable(request, pk):
     obj = get_object_or_404(Floor, pk=pk)
     obj.is_active = False
