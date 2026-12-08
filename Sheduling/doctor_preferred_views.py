@@ -13,7 +13,7 @@ from django.utils import timezone
 from django.db.models import Q
 from django.core.exceptions import ValidationError
 
-from authentication.decorators import role_required
+from authentication.decorators import module_access_required
 from masters.models import (
     TherapistMaster, TherapistLeaveMaster, get_staying_room_display_number,
     get_doctor_monthly_quota, get_max_preferred_therapists
@@ -49,7 +49,7 @@ from .hospital_doctor_lookup import (
 
 
 @login_required
-@role_required(['doctor', 'admin', 'super_admin'])
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
 def doctor_patients_vip_repeated_view(request):
     """
     Page in Doctor's Profile / Doctor Area:
@@ -76,7 +76,7 @@ def doctor_patients_vip_repeated_view(request):
 
 
 @login_required
-@role_required(['doctor', 'admin', 'super_admin'])
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
 @require_http_methods(["GET"])
 def get_doctor_patients_vip_repeated_api(request):
     """
@@ -629,7 +629,7 @@ def get_doctor_patients_vip_repeated_api(request):
 
 
 @login_required
-@role_required(['doctor', 'admin', 'super_admin'])
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
 @require_http_methods(["POST"])
 def toggle_doctor_patient_allowance_api(request):
     """
@@ -700,7 +700,7 @@ def toggle_doctor_patient_allowance_api(request):
 
 
 @login_required
-@role_required(['scheduling_staff', 'admin', 'super_admin', 'doctor'])
+@module_access_required('scheduling_preferred_therapists', fallback_roles=('scheduling_staff', 'admin', 'doctor'))
 def scheduling_preferred_therapists_view(request):
     """
     Scheduling Dashboard Page:
@@ -725,7 +725,7 @@ def scheduling_preferred_therapists_view(request):
 
 
 @login_required
-@role_required(['scheduling_staff', 'admin', 'super_admin', 'doctor'])
+@module_access_required('scheduling_preferred_therapists', fallback_roles=('scheduling_staff', 'admin', 'doctor'))
 @require_http_methods(["GET"])
 def get_allowed_patients_preferred_therapists_api(request):
     """
@@ -1011,7 +1011,7 @@ def get_allowed_patients_preferred_therapists_api(request):
 
 
 @login_required
-@role_required(['scheduling_staff', 'admin', 'super_admin', 'doctor'])
+@module_access_required('scheduling_preferred_therapists', fallback_roles=('scheduling_staff', 'admin', 'doctor'))
 @require_http_methods(["GET"])
 def get_therapists_with_leaves_api(request):
     """
@@ -1056,7 +1056,7 @@ def get_therapists_with_leaves_api(request):
 
 
 @login_required
-@role_required(['scheduling_staff', 'admin', 'super_admin', 'doctor'])
+@module_access_required('scheduling_preferred_therapists', fallback_roles=('scheduling_staff', 'admin', 'doctor'))
 @require_http_methods(["POST"])
 def save_patient_preferred_roster_api(request):
     """

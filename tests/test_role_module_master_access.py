@@ -23,7 +23,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase, Client
 from django.urls import reverse
 
-from authentication.models import Module, Role
+from authentication.models import Module, NavSection, Role
 from masters.models import (
     SlotMaster,
     ShiftMaster,
@@ -434,5 +434,119 @@ class TestRoleModuleMasterAndFeatureAccess(TestCase):
             reverse("therapist_difficulty_dashboard"),
             reverse("authentication:role_management"),
             reverse("authentication:Audit_Log"),
+            reverse("scheduling_audit_logs"),
+            reverse("doctor_patients_vip_repeated"),
+            reverse("scheduling_preferred_therapists"),
         ):
             self.assertEqual(self.admin_client.get(url).status_code, 200, f"Super admin failed on {url}")
+
+    def test_doctor_scheduling_audit_logs_module_and_dynamic_nav_access(self):
+        """
+        Regression check:
+        1. `scheduling_audit_logs` and `scheduling_audits` NavSection are seeded by migration.
+        2. A Doctor role without `scheduling_audit_logs` (or `therapy_scheduling`) gets 403
+           on page + API and does NOT see `Scheduling Audits` in sidebar nav.
+        3. Enabling `scheduling_audit_logs` on the Doctor role grants 200 on both page and JSON API
+           WITHOUT needing `therapy_scheduling`, renders `Scheduling Audits` dynamically in the
+           sidebar, and hides the `Back to Scheduling` link when the user lacks `therapy_scheduling`.
+        4. Scheduling staff with `therapy_scheduling` also keep access to `scheduling_audit_logs`.
+        """
+        # Run data migration 0021 explicitly (pytest.ini uses --no-migrations)
+        import importlib
+        from django.apps import apps as django_apps
+
+        mig = importlib.import_module(
+            "authentication.migrations.0021_add_scheduling_audit_and_preference_modules"
+        )
+        mig.seed_scheduling_audit_and_preference_modules(django_apps, None)
+
+        self.assertTrue(NavSection.objects.filter(name="scheduling_audits", is_active=True).exists())
+        audit_mod = Module.objects.get(name="scheduling_audit_logs")
+        self.assertEqual(audit_mod.nav_section.name, "scheduling_audits")
+
+        doctor_role = Role.objects.create(name="doctor team", display_name="Doctor Team", is_active=True)
+        doc_user = User.objects.create_user(
+            username="doc_audit_test",
+            password="Password@123",
+            role="doctor",
+            custom_role=doctor_role,
+        )
+        doc_client = Client()
+        doc_client.force_login(doc_user)
+
+        # Without module assigned -> denied on page and API, hidden from sidebar
+        self.assertEqual(doc_client.get(reverse("scheduling_audit_logs")).status_code, 403)
+        api_denied = doc_client.get(reverse("scheduling_audit_logs_data_api"))
+        self.assertEqual(api_denied.status_code, 403)
+        self.assertEqual(api_denied.json().get("error"), "Access denied")
+
+        profile_before = doc_client.get(reverse("authentication:user_profile"))
+        self.assertEqual(profile_before.status_code, 200)
+        self.assertNotContains(profile_before, "Scheduling Audits")
+        self.assertNotContains(profile_before, "Scheduling Change Logs")
+
+        # Enable ONLY `scheduling_audit_logs` (NOT `therapy_scheduling`) on Doctor role
+        doctor_role.modules.add(audit_mod)
+        self.assertFalse(doc_user.has_module_access("therapy_scheduling"))
+        self.assertTrue(doc_user.has_module_access("scheduling_audit_logs"))
+
+        page_resp = doc_client.get(reverse("scheduling_audit_logs"))
+        self.assertEqual(page_resp.status_code, 200)
+        self.assertContains(page_resp, "Scheduling Audits")
+        self.assertContains(page_resp, "Scheduling Change Logs")
+        self.assertNotContains(page_resp, "Back to Scheduling")
+
+        api_ok = doc_client.get(reverse("scheduling_audit_logs_data_api"))
+        self.assertEqual(api_ok.status_code, 200)
+        self.assertTrue(api_ok.json().get("success"))
+
+        # Scheduling team with `therapy_scheduling` can still access and sees Back to Scheduling
+        sched_page = self.sched_client.get(reverse("scheduling_audit_logs"))
+        self.assertEqual(sched_page.status_code, 200)
+        self.assertContains(sched_page, "Back to Scheduling")
+        self.assertEqual(self.sched_client.get(reverse("scheduling_audit_logs_data_api")).status_code, 200)
+
+    def test_doctor_and_scheduling_preference_modules_dynamic_rbac(self):
+        """
+        `doctor_patients_vip_repeated` and `scheduling_preferred_therapists` are registered
+        under `doctor_scheduling_preferences` NavSection and dynamically controlled via Role Management.
+        """
+        # Run data migration 0021 explicitly (pytest.ini uses --no-migrations)
+        import importlib
+        from django.apps import apps as django_apps
+
+        mig = importlib.import_module(
+            "authentication.migrations.0021_add_scheduling_audit_and_preference_modules"
+        )
+        mig.seed_scheduling_audit_and_preference_modules(django_apps, None)
+
+        self.assertTrue(NavSection.objects.filter(name="doctor_scheduling_preferences", is_active=True).exists())
+        mod_vip = Module.objects.get(name="doctor_patients_vip_repeated")
+        mod_pref = Module.objects.get(name="scheduling_preferred_therapists")
+        self.assertEqual(mod_vip.nav_section.name, "doctor_scheduling_preferences")
+        self.assertEqual(mod_pref.nav_section.name, "doctor_scheduling_preferences")
+
+        custom_doc_role = Role.objects.create(name="custom_doc_pref_role", display_name="Custom Doc Role", is_active=True)
+        doc_user = User.objects.create_user(
+            username="doc_pref_test",
+            password="Password@123",
+            role="doctor",
+            custom_role=custom_doc_role,
+        )
+        doc_client = Client()
+        doc_client.force_login(doc_user)
+
+        # Denied before assignment
+        self.assertEqual(doc_client.get(reverse("doctor_patients_vip_repeated")).status_code, 403)
+        self.assertEqual(doc_client.get(reverse("scheduling_preferred_therapists")).status_code, 403)
+
+        # Grant both modules via role
+        custom_doc_role.modules.add(mod_vip, mod_pref)
+        vip_resp = doc_client.get(reverse("doctor_patients_vip_repeated"))
+        self.assertEqual(vip_resp.status_code, 200)
+        self.assertContains(vip_resp, "Doctor &amp; Scheduling Preferences")
+        self.assertContains(vip_resp, "My Patients (VIP &amp; Quota)")
+        self.assertContains(vip_resp, "Therapist Preference Assignment")
+
+        pref_resp = doc_client.get(reverse("scheduling_preferred_therapists"))
+        self.assertEqual(pref_resp.status_code, 200)

@@ -14,11 +14,37 @@ def _is_ajax_or_api_request(request):
     )
 
 
-def module_access_required(module_name):
+def _has_configured_rbac_for_user_and_modules(user, accepted_modules):
+    """
+    Return True when RBAC records exist for both the user's role and at least one
+    of `accepted_modules`, meaning Role Management is authoritative for this check.
+    """
+    from django.db.models import Q
+    from authentication.models import Module, Role
+
+    mod_q = Q()
+    for mod in accepted_modules:
+        if mod:
+            mod_q |= Q(name__iexact=mod)
+    if not mod_q or not Module.objects.filter(mod_q, is_active=True).exists():
+        return False
+
+    if getattr(user, 'custom_role_id', None):
+        return Role.objects.filter(id=user.custom_role_id, is_active=True).exists()
+
+    return Role.objects.filter(name=getattr(user, 'role', ''), is_active=True).exists()
+
+
+def module_access_required(module_name, fallback_roles=None):
     """
     Decorator to check if user has access to a specific module (or any module
     in an iterable of accepted module names).
     Super admin always has access to all modules.
+
+    When `fallback_roles` is provided, users whose `role` is in `fallback_roles`
+    are allowed ONLY when RBAC `Role`/`Module` records are not yet configured in
+    the database (e.g. unseeded environments or `--no-migrations` tests). Whenever
+    the user's Role and the Module exist in DB, Role Management is authoritative.
     """
     accepted_modules = (
         tuple(module_name)
@@ -42,6 +68,10 @@ def module_access_required(module_name):
             has_access = any(
                 request.user.has_module_access(mod) for mod in accepted_modules if mod
             )
+            if not has_access and fallback_roles and request.user.role in fallback_roles:
+                if not _has_configured_rbac_for_user_and_modules(request.user, accepted_modules):
+                    has_access = True
+
             if not has_access:
                 if _is_ajax_or_api_request(request):
                     return JsonResponse(

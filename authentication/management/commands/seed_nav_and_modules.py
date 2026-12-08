@@ -18,8 +18,10 @@ SECTIONS = [
     {"name": "therapy_prescription", "display_name": "Therapy & Prescription", "icon": "\U0001f3e5", "order": 0},
     {"name": "scheduling",           "display_name": "Scheduling",             "icon": "\U0001f4c5", "order": 1},
     {"name": "masters",              "display_name": "Masters",                "icon": "\U0001f5c3\ufe0f", "order": 10},
-    {"name": "patient_management",   "display_name": "Patient Management",     "icon": "\U0001f465", "order": 20},
-    {"name": "dashboards",           "display_name": "Dashboards",             "icon": "\U0001f4ca", "order": 50},
+    {"name": "patient_management",            "display_name": "Patient Management",              "icon": "\U0001f465", "order": 20},
+    {"name": "doctor_scheduling_preferences", "display_name": "Doctor & Scheduling Preferences", "icon": "\U0001f468\u200d\u2695\ufe0f", "order": 25},
+    {"name": "scheduling_audits",             "display_name": "Scheduling Audits",               "icon": "\U0001f4cb", "order": 26},
+    {"name": "dashboards",                    "display_name": "Dashboards",                      "icon": "\U0001f4ca", "order": 50},
     {"name": "reports",              "display_name": "Reports & Analytics",    "icon": "\U0001f4c8", "order": 60},
     {"name": "administration",       "display_name": "Administration",         "icon": "\u2699\ufe0f", "order": 70},
 ]
@@ -75,6 +77,13 @@ MODULES = [
     {"name": "patient_profiles",  "display_name": "Patient Profiles",  "url_path": "/authentication/patient_profile/dashboard/",    "url_name": "patient_profile",           "icon": "\U0001f464", "order": 7,  "section": "patient_management"},
     {"name": "patient_feedback",  "display_name": "Patient Feedback",  "url_path": "/authentication/Patient_feedback_review/dashboard/", "url_name": "Patient_feedback_review", "icon": "\U0001f4ac", "order": 10, "section": "patient_management"},
 
+    # --- Doctor & Scheduling Preferences ---
+    {"name": "doctor_patients_vip_repeated",    "display_name": "My Patients (VIP & Quota)",        "url_path": "/sheduling/doctor-patients-vip-repeated/",     "url_name": "doctor_patients_vip_repeated",    "icon": "\U0001f451", "order": 1, "section": "doctor_scheduling_preferences"},
+    {"name": "scheduling_preferred_therapists", "display_name": "Therapist Preference Assignment",  "url_path": "/sheduling/scheduling/preferred-therapists/",  "url_name": "scheduling_preferred_therapists", "icon": "\u2728",     "order": 2, "section": "doctor_scheduling_preferences"},
+
+    # --- Scheduling Audits ---
+    {"name": "scheduling_audit_logs",           "display_name": "Scheduling Change Logs",           "url_path": "/sheduling/scheduling/audit-logs/",            "url_name": "scheduling_audit_logs",           "icon": "\U0001f4cb", "order": 1, "section": "scheduling_audits"},
+
     # --- Dashboards ---
     {"name": "prescriptions_dashboard", "display_name": "Prescriptions Dashboard", "url_path": "/authentication/prescription_dash/dashboard/",     "url_name": "prescription_dash",  "icon": "\U0001f4cb", "order": 8,  "section": "dashboards"},
     {"name": "patient_dashboard",       "display_name": "Patient Dashboard",       "url_path": "/authentication/Patient_dashboard/dashboard/",     "url_name": "patientdash",        "icon": "\U0001f9d1\u200d\u2695\ufe0f", "order": 9,  "section": "dashboards"},
@@ -117,6 +126,7 @@ ROLES = [
             "nursetreatment_manage", "ingredient_master_manage",
             "treatment_room_master_manage", "nursemaster_manage",
             "prescription_usage_manage", "roomname_manage", "floor_manage",
+            "doctor_patients_vip_repeated", "scheduling_preferred_therapists", "scheduling_audit_logs",
         ],
     },
     {
@@ -125,6 +135,7 @@ ROLES = [
         "modules": [
             "Room availability", "add_therapy", "add_prescription",
             "doctor_patients_therapy", "therapist_preference_approvals",
+            "doctor_patients_vip_repeated", "scheduling_preferred_therapists", "scheduling_audit_logs",
             "therapy_master_manage", "item_master_manage",
             "therapist_master_manage", "oilclass_manage",
         ],
@@ -134,7 +145,9 @@ ROLES = [
         "display_name": "Scheduling Staff",
         "modules": [
             "add_therapy", "add_prescription",
-            "prescription_scheduling", "therapist_preference_approvals", "therapy_master_manage", "shift_master_manage",
+            "prescription_scheduling", "therapist_preference_approvals",
+            "scheduling_preferred_therapists", "scheduling_audit_logs",
+            "therapy_master_manage", "shift_master_manage",
         ],
     },
     {
@@ -158,6 +171,7 @@ ROLES = [
         "modules": [
             "reports", "patient_profiles", "patient_dashboard",
             "prescription_scheduling", "therapist_preference_approvals",
+            "doctor_patients_vip_repeated", "scheduling_preferred_therapists", "scheduling_audit_logs",
         ],
     },
     {

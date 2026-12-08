@@ -16,7 +16,7 @@ from django.utils import timezone
 from django.db import transaction, IntegrityError
 from django.contrib.auth.decorators import login_required
 from authentication.models import AuditLog as AuthAuditLog
-from authentication.decorators import role_required
+from authentication.decorators import role_required, module_access_required
 from .decorators import (
     api_access_required,
     scheduling_access_required,
@@ -8756,7 +8756,11 @@ def emergency_replace_therapist_api(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
-@scheduling_access_required
+@login_required
+@module_access_required(
+    ('scheduling_audit_logs', 'therapy_scheduling'),
+    fallback_roles=('doctor', 'admin', 'scheduling_staff'),
+)
 def scheduling_audit_logs_view(request):
     """
     Dedicated Page for all Scheduling Audit Logs.
@@ -8814,11 +8818,20 @@ def scheduling_audit_logs_view(request):
         except Exception:
             pass
 
+    can_access_scheduling = (
+        getattr(request.user, 'role', None) == 'super_admin'
+        or (
+            hasattr(request.user, 'has_module_access')
+            and request.user.has_module_access('therapy_scheduling')
+        )
+    )
+
     context = {
         'audit_logs': logs_qs[:200],  # Show recent 200 initially
         'date_filter': date_filter,
         'selected_date_formatted': selected_date_obj.strftime('%d %b %Y') if selected_date_obj else '',
         'changes_by_date': changes_by_date,
+        'can_access_scheduling': can_access_scheduling,
         'stats': {
             'total_changes': total_changes,
             'today_changes': today_changes,
@@ -8831,7 +8844,10 @@ def scheduling_audit_logs_view(request):
 
 
 @csrf_exempt
-@api_access_required
+@module_access_required(
+    ('scheduling_audit_logs', 'therapy_scheduling'),
+    fallback_roles=('doctor', 'admin', 'scheduling_staff'),
+)
 def scheduling_audit_logs_data_api(request):
     """
     JSON API for dynamic search, filter, and detailed view of Scheduling Audit Logs.
