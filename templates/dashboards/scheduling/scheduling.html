@@ -709,6 +709,9 @@
                             <div>Processing scheduling algorithm...</div>
                         </div>
 
+                        <!-- Pre-Schedule Conflict & Duplicate Alert Panel -->
+                        <div id="draft-conflict-panel" class="draft-conflict-panel" style="display: none;"></div>
+
                         <!-- Therapist Treatments Section -->
                         <div style="margin-bottom: 32px;">
                             <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 16px;">
@@ -1327,6 +1330,75 @@
                 <div class="modal-footer">
                     <button type="button" class="btn btn-outline btn-cancel" onclick="closeSingleRescheduleModal()">Cancel</button>
                     <button type="button" class="btn btn-primary" id="confirmSingleRescheduleBtn" onclick="submitSingleReschedule()">Confirm Reschedule</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Pre-Schedule Conflict & Duplicate Review Modal -->
+        <div id="draftConflictReviewModal" class="modal" style="display: none;">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <div>
+                        <h3 class="modal-title" style="display: flex; align-items: center; gap: 8px; margin: 0;">
+                            <span>⚠️</span> Pre-Schedule Conflict & Duplicate Review
+                        </h3>
+                        <div id="draftConflictModalSubtitle" style="font-size: 13px; color: #64748b; margin-top: 3px;">
+                            Review and resolve slot conflicts, room conflicts, or duplicate entries before proceeding with Final Schedule.
+                        </div>
+                    </div>
+                    <span class="close" onclick="closeDraftConflictReviewModal()" title="Close">&times;</span>
+                </div>
+                <div class="modal-body">
+                    <div id="draftConflictModalSummary" style="margin-bottom: 14px;"></div>
+                    <div id="draftConflictModalList" style="display: flex; flex-direction: column; gap: 10px;"></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline" onclick="closeDraftConflictReviewModal()">
+                        Review in Draft Table
+                    </button>
+                    <button type="button" class="btn btn-outline" id="draftConflictProceedAnywayBtn" onclick="proceedFinalScheduleDespiteConflicts()" style="border-color: #f59e0b; color: #b45309; background: #fffbeb;">
+                        Proceed Anyway
+                    </button>
+                    <button type="button" class="btn btn-primary" id="draftConflictConfirmScheduleBtn" onclick="confirmFinalScheduleAfterReview()" style="display: none;">
+                        🎯 Confirm &amp; Run Final Schedule
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Draft Booking Change Slot Modal -->
+        <div id="draftChangeSlotModal" class="modal" style="display: none;">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <div>
+                        <h3 class="modal-title" style="margin: 0;">Change Draft Time Slot</h3>
+                        <div id="draftChangeSlotSubtitle" style="font-size: 13px; color: #64748b; margin-top: 3px;">
+                            Select an available slot without patient or room conflicts.
+                        </div>
+                    </div>
+                    <span class="close" onclick="closeDraftChangeSlotModal()" title="Close">&times;</span>
+                </div>
+                <div class="modal-body">
+                    <div id="draftChangeSlotPatientBanner" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; margin-bottom: 14px;"></div>
+                    <div id="draftChangeSlotLoading" style="display: none; text-align: center; padding: 24px; color: #64748b;">
+                        Checking slot and room availability...
+                    </div>
+                    <div id="draftChangeSlotList" style="max-height: 290px; overflow-y: auto; margin-bottom: 14px;"></div>
+                    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; font-size: 13px;">
+                        <div style="font-weight: 600; color: #334155; margin-bottom: 6px;">Apply slot change to:</div>
+                        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; margin-bottom: 4px;">
+                            <input type="radio" name="draft_slot_apply_to" value="single_date" checked>
+                            <span>Selected date only (<span id="draftChangeSlotDateLabel">—</span>)</span>
+                        </label>
+                        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                            <input type="radio" name="draft_slot_apply_to" value="all_draft_dates">
+                            <span>All upcoming draft dates for this therapy</span>
+                        </label>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline" onclick="closeDraftChangeSlotModal()">Cancel</button>
+                    <button type="button" class="btn btn-primary" id="saveDraftSlotChangeBtn" onclick="submitDraftSlotChange()">Save New Slot</button>
                 </div>
             </div>
         </div>
@@ -2252,9 +2324,9 @@
                     const rows = [];
                     const headerRow = tableEl.querySelector('thead tr');
                     if (headerRow) {
-                        const headerCells = Array.from(headerRow.querySelectorAll('th')).map(th =>
-                            (th.innerText || '').trim()
-                        );
+                        const headerCells = Array.from(headerRow.querySelectorAll('th'))
+                            .filter(th => !th.classList.contains('no-export'))
+                            .map(th => (th.innerText || '').trim());
                         rows.push(headerCells);
                     }
                     const bodyRows = tableEl.querySelectorAll('tbody tr');
@@ -2270,9 +2342,9 @@
                     }
 
                     bodyRows.forEach(tr => {
-                        const cells = Array.from(tr.querySelectorAll('td')).map(td =>
-                            (td.innerText || '').trim()
-                        );
+                        const cells = Array.from(tr.querySelectorAll('td'))
+                            .filter(td => !td.classList.contains('no-export'))
+                            .map(td => (td.innerText || '').trim());
                         rows.push(cells);
                     });
                     return rows;

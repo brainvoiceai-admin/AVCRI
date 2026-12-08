@@ -2,6 +2,12 @@
 let allocationInProgress = false;
 // State: Final Schedule already run for the currently selected draft date (from status API)
 let finalScheduleAlreadyRun = false;
+// State: Pre-schedule conflict & duplicate check report for the selected draft date
+let currentDraftConflictReport = null;
+let draftConflictDetailsExpanded = true;
+let pendingChangeSlotBookingId = null;
+let pendingChangeSlotSelectedId = null;
+let pendingChangeSlotIsReviewContext = false;
 
 // Show/hide full-page overlay while long-running scheduling tasks execute
 function showPageOverlay(message) {
@@ -190,6 +196,7 @@ function setupEventListeners() {
     // Date filters - show therapies scheduled for the selected date
     _bindChange('draft-date', function () {
         finalScheduleAlreadyRun = false;
+        clearDraftConflictPanel();
         updateScheduleButtonsState();
         if (this.value) {
             loadTherapyData('draft', this.value);
@@ -493,8 +500,12 @@ function updateTable(status, data) {
                 }
                 const fromVal = item.from_date ? formatDateDMYForDraftPdf(item.from_date) : '—';
                 const toVal = item.to_date ? formatDateDMYForDraftPdf(item.to_date) : '—';
+                const bookingIdAttr = item.booking_id ? String(item.booking_id) : '';
                 const row = document.createElement('tr');
                 row.className = 'draft-row' + (groupIdx % 2 === 0 ? ' patient-group-alt' : '');
+                if (bookingIdAttr) {
+                    row.setAttribute('data-booking-id', bookingIdAttr);
+                }
                 row.setAttribute('data-patient', (item.patient_name || '').toLowerCase());
                 row.setAttribute('data-therapy', (item.therapy_name || '').toLowerCase());
                 row.setAttribute('data-regno', (item.patient_reg_no || '').toLowerCase());
@@ -503,7 +514,10 @@ function updateTable(status, data) {
                                 <div style="font-weight: 500;">${escapeHtml(item.patient_name)}</div>
                                 <div style="font-size: 12px; color: var(--gray);">${escapeHtml(item.patient_reg_no)}</div>
                             </td>
-                            <td>${escapeHtml(item.therapy_name)}</td>
+                            <td>
+                                <div>${escapeHtml(item.therapy_name)}</div>
+                                <div class="draft-row-conflict-badges"></div>
+                            </td>
                             <td>${fromVal}</td>
                             <td>${toVal}</td>
                             <td>${format12Hour(item.timeslot) || '—'}${item.vamanam_timing ? `<br><span class="badge bg-danger text-white" style="font-size:11px; font-weight:600; padding:2px 6px; border-radius:4px;"><i class="fas fa-stopwatch me-1"></i>Start: ${escapeHtml(item.vamanam_timing)}</span>` : ''}</td>
@@ -535,8 +549,12 @@ function updateTable(status, data) {
                 }
                 const fromVal = item.from_date ? formatDateDMYForDraftPdf(item.from_date) : '—';
                 const toVal = item.to_date ? formatDateDMYForDraftPdf(item.to_date) : '—';
+                const bookingIdAttr = item.booking_id ? String(item.booking_id) : '';
                 const row = document.createElement('tr');
                 row.className = 'draft-row' + (groupIdx % 2 === 0 ? ' patient-group-alt' : '');
+                if (bookingIdAttr) {
+                    row.setAttribute('data-booking-id', bookingIdAttr);
+                }
                 row.setAttribute('data-patient', (item.patient_name || '').toLowerCase());
                 row.setAttribute('data-therapy', (item.therapy_name || '').toLowerCase());
                 row.setAttribute('data-regno', (item.patient_reg_no || '').toLowerCase());
@@ -545,7 +563,10 @@ function updateTable(status, data) {
                                 <div style="font-weight: 500;">${escapeHtml(item.patient_name)}</div>
                                 <div style="font-size: 12px; color: var(--gray);">${escapeHtml(item.patient_reg_no)}</div>
                             </td>
-                            <td>${escapeHtml(item.therapy_name)}</td>
+                            <td>
+                                <div>${escapeHtml(item.therapy_name)}</div>
+                                <div class="draft-row-conflict-badges"></div>
+                            </td>
                             <td>${fromVal}</td>
                             <td>${toVal}</td>
                             <td>${item.patient_room_no || '—'}</td>
@@ -562,6 +583,12 @@ function updateTable(status, data) {
         const searchVal = document.getElementById('draft-search');
         if (searchVal && searchVal.value.trim()) {
             filterDraftTables(searchVal.value.trim().toLowerCase());
+        }
+
+        // Re-apply conflict badges if report is already loaded for this date
+        const selectedDraftDate = document.getElementById('draft-date')?.value || '';
+        if (currentDraftConflictReport && currentDraftConflictReport.date === selectedDraftDate) {
+            applyConflictFlagsToDraftTables(currentDraftConflictReport);
         }
 
         return;
@@ -956,6 +983,475 @@ function confirmSchedule() {
         });
 }
 
+function clearDraftConflictPanel() {
+    currentDraftConflictReport = null;
+    const panel = document.getElementById('draft-conflict-panel');
+    if (panel) {
+        panel.style.display = 'none';
+        panel.innerHTML = '';
+        panel.className = 'draft-conflict-panel';
+    }
+    applyConflictFlagsToDraftTables(null);
+}
+
+function checkDraftConflicts(selectedDate) {
+    if (!selectedDate) {
+        clearDraftConflictPanel();
+        return Promise.resolve(null);
+    }
+    return fetch(`/sheduling/scheduling/api/draft-conflicts/?date=${encodeURIComponent(selectedDate)}`)
+        .then(response => response.json())
+        .then(data => {
+            if (!data || !data.success) {
+                return null;
+            }
+            const activeDate = document.getElementById('draft-date')?.value || '';
+            if (activeDate && activeDate !== selectedDate) {
+                return data;
+            }
+            currentDraftConflictReport = data;
+            renderDraftConflictPanel(data);
+            applyConflictFlagsToDraftTables(data);
+            const reviewModal = document.getElementById('draftConflictReviewModal');
+            if (reviewModal && reviewModal.style.display === 'flex') {
+                renderDraftConflictReviewModal(data);
+            }
+            return data;
+        })
+        .catch(err => {
+            console.error('Error checking draft conflicts:', err);
+            return null;
+        });
+}
+
+function buildConflictItemHtml(c, fromReviewModal) {
+    const categoryLabelMap = {
+        duplicate_entry: 'Duplicate Entry',
+        slot_conflict: 'Slot Conflict',
+        room_conflict: 'Room Conflict',
+    };
+    const categoryLabel = categoryLabelMap[c.category] || 'Conflict';
+    const actions = Array.isArray(c.actions) ? c.actions : [];
+    const safeTherapy = escapeHtml(c.therapy_name || '').replace(/'/g, "\\'");
+    const safePatient = escapeHtml(c.patient_name || '').replace(/'/g, "\\'");
+    const modalFlag = fromReviewModal ? 'true' : 'false';
+
+    const hasGroupedEntries = Array.isArray(c.entries) && c.entries.length > 0;
+    let actionsHtml = '';
+    let entriesHtml = '';
+
+    if (hasGroupedEntries) {
+        entriesHtml = `<div class="draft-dup-entries-list">` + c.entries.map((entry, idx) => {
+            const isSched = entry.status === 'scheduled';
+            const entryTherapyName = entry.therapy_name || c.therapy_name || '';
+            const safeEntryTherapy = escapeHtml(entryTherapyName).replace(/'/g, "\\'");
+            const statusPill = isSched
+                ? '<span class="dup-entry-status sched">Already Scheduled</span>'
+                : `<span class="dup-entry-status draft">Draft #${idx + 1}</span>`;
+            const therapySpan = entryTherapyName
+                ? `<span class="dup-entry-therapy"><strong>${escapeHtml(entryTherapyName)}</strong></span>`
+                : '';
+            const constraintSpan = (!isSched && entry.is_fixed_slot && entry.constraint_label)
+                ? `<span class="dup-entry-constraint">${escapeHtml(entry.constraint_label)}</span>`
+                : '';
+            const dateSpan = (entry.from_date && entry.from_date !== '—')
+                ? `<span class="dup-entry-dates">${escapeHtml(entry.from_date)} – ${escapeHtml(entry.to_date)}</span>`
+                : '';
+            let entryBtns = '';
+            if (!isSched && entry.booking_id) {
+                if (entry.can_change_slot) {
+                    entryBtns += `<button type="button" class="btn-conflict-fix" onclick="openDraftChangeSlotModal(${entry.booking_id}, ${modalFlag})">Change Slot</button>`;
+                }
+                if (entry.can_remove) {
+                    entryBtns += `<button type="button" class="btn-conflict-remove" onclick="cancelDraftBookingWithConfirm(${entry.booking_id}, '${safeEntryTherapy}', '${safePatient}', ${modalFlag})">Remove</button>`;
+                }
+            }
+            return `
+                <div class="draft-dup-entry-row">
+                    <div class="draft-dup-entry-info">
+                        ${statusPill}
+                        ${therapySpan}
+                        <span class="dup-entry-slot">Slot: <strong>${escapeHtml(entry.slot_display || '—')}</strong></span>
+                        ${constraintSpan}
+                        ${dateSpan}
+                    </div>
+                    <div class="draft-dup-entry-actions">${entryBtns}</div>
+                </div>
+            `;
+        }).join('') + `</div>`;
+    } else if (c.booking_id) {
+        if (actions.includes('change_slot')) {
+            actionsHtml += `<button type="button" class="btn-conflict-fix" onclick="openDraftChangeSlotModal(${c.booking_id}, ${modalFlag})">Change Slot</button>`;
+        }
+        if (actions.includes('remove_draft')) {
+            const removeLabel = c.category === 'duplicate_entry' ? 'Remove Duplicate' : 'Remove Draft';
+            actionsHtml += `<button type="button" class="btn-conflict-remove" onclick="cancelDraftBookingWithConfirm(${c.booking_id}, '${safeTherapy}', '${safePatient}', ${modalFlag})">${removeLabel}</button>`;
+        }
+    }
+
+    const slotInfo = (!hasGroupedEntries && c.effective_slot_display && c.effective_slot_display !== '—')
+        ? ` • Slot: ${escapeHtml(c.effective_slot_display)}`
+        : '';
+    const roomInfo = c.patient_room_no && c.patient_room_no !== '—'
+        ? ` • Staying Room: ${escapeHtml(c.patient_room_no)}`
+        : '';
+    const headerTitlePart = (hasGroupedEntries && c.category !== 'duplicate_entry')
+        ? escapeHtml(c.title || 'Slot Conflict')
+        : escapeHtml(c.therapy_name);
+
+    return `
+        <div class="draft-conflict-item cat-${escapeHtml(c.category || 'slot_conflict')}">
+            <div class="draft-conflict-item-main">
+                <div class="draft-conflict-item-top">
+                    <span class="conflict-type-badge cat-${escapeHtml(c.category || 'slot_conflict')}">${escapeHtml(categoryLabel)}</span>
+                    <span class="draft-conflict-meta">${escapeHtml(c.patient_name)} (${escapeHtml(c.patient_reg_no)}) — ${headerTitlePart}${slotInfo}${roomInfo}</span>
+                </div>
+                <div class="draft-conflict-msg">${escapeHtml(c.message)}</div>
+                ${entriesHtml}
+                ${c.recommendation ? `<div class="draft-conflict-rec">Suggestion: ${escapeHtml(c.recommendation)}</div>` : ''}
+            </div>
+            ${actionsHtml ? `<div class="draft-conflict-item-actions">${actionsHtml}</div>` : ''}
+        </div>
+    `;
+}
+
+function buildConflictSummaryPillsHtml(summary) {
+    if (!summary) return '';
+    const pills = [];
+    if (summary.duplicate_count > 0) {
+        pills.push(`<span class="conflict-summary-pill pill-dup">${summary.duplicate_count} Duplicate${summary.duplicate_count > 1 ? 's' : ''}</span>`);
+    }
+    if (summary.slot_conflict_count > 0) {
+        pills.push(`<span class="conflict-summary-pill pill-slot">${summary.slot_conflict_count} Slot Conflict${summary.slot_conflict_count > 1 ? 's' : ''}</span>`);
+    }
+    if (summary.room_conflict_count > 0) {
+        pills.push(`<span class="conflict-summary-pill pill-room">${summary.room_conflict_count} Room Conflict${summary.room_conflict_count > 1 ? 's' : ''}</span>`);
+    }
+    return pills.join('');
+}
+
+function toggleDraftConflictDetails() {
+    draftConflictDetailsExpanded = !draftConflictDetailsExpanded;
+    if (currentDraftConflictReport) {
+        renderDraftConflictPanel(currentDraftConflictReport);
+    }
+}
+
+function renderDraftConflictPanel(report) {
+    const panel = document.getElementById('draft-conflict-panel');
+    if (!panel) return;
+
+    if (!report || !report.total_draft_count) {
+        panel.style.display = 'none';
+        panel.innerHTML = '';
+        return;
+    }
+
+    const formattedDate = formatDateDMYForDraftPdf(report.date);
+    if (!report.has_conflicts) {
+        panel.className = 'draft-conflict-panel status-clear';
+        panel.style.display = 'block';
+        panel.innerHTML = `
+            <div class="draft-conflict-clear-bar">
+                <div class="draft-conflict-clear-left">
+                    <span class="draft-conflict-clear-icon">✓</span>
+                    <div>
+                        <strong>Pre-Schedule Check Passed</strong> — No slot conflicts, room conflicts, or duplicate entries detected for ${escapeHtml(formattedDate)} (${report.total_draft_count} draft treatment${report.total_draft_count > 1 ? 's' : ''}).
+                    </div>
+                </div>
+                <button type="button" class="btn btn-outline btn-small" onclick="checkDraftConflicts('${escapeHtml(report.date)}')">Re-check</button>
+            </div>
+        `;
+        return;
+    }
+
+    const hasError = (report.conflicts || []).some(c => c.severity === 'error');
+    panel.className = 'draft-conflict-panel ' + (hasError ? 'status-danger' : 'status-warning');
+    panel.style.display = 'block';
+
+    const summary = report.summary || {};
+    const pillsHtml = buildConflictSummaryPillsHtml(summary);
+    const itemsHtml = (report.conflicts || []).map(c => buildConflictItemHtml(c, false)).join('');
+    const toggleText = draftConflictDetailsExpanded ? 'Hide Details' : `Show Details (${summary.total_issues || 0})`;
+
+    panel.innerHTML = `
+        <div class="draft-conflict-header">
+            <div class="draft-conflict-title-wrap">
+                <span class="draft-conflict-icon">!</span>
+                <div>
+                    <h4 class="draft-conflict-title">Pre-Schedule Conflicts &amp; Duplicate Entries Detected (${escapeHtml(formattedDate)})</h4>
+                    <div class="draft-conflict-subtitle">
+                        Found ${summary.total_issues || 0} issue(s) across ${summary.affected_booking_count || 0} draft treatment(s). Review and resolve before running Final Schedule.
+                    </div>
+                </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <div class="draft-conflict-pills">${pillsHtml}</div>
+                <div class="draft-conflict-header-actions">
+                    <button type="button" class="btn btn-outline btn-small" onclick="checkDraftConflicts('${escapeHtml(report.date)}')">Re-check</button>
+                    <button type="button" class="btn btn-outline btn-small" onclick="toggleDraftConflictDetails()">${toggleText}</button>
+                </div>
+            </div>
+        </div>
+        ${draftConflictDetailsExpanded ? `<div class="draft-conflict-body">${itemsHtml}</div>` : ''}
+    `;
+}
+
+function applyConflictFlagsToDraftTables(report) {
+    const flags = (report && report.booking_flags) ? report.booking_flags : {};
+    ['draft-therapist-body', 'draft-nurse-body'].forEach(tbodyId => {
+        const tbody = document.getElementById(tbodyId);
+        if (!tbody) return;
+        tbody.querySelectorAll('tr.draft-row').forEach(row => {
+            const bid = row.getAttribute('data-booking-id');
+            const badgeBox = row.querySelector('.draft-row-conflict-badges');
+            const info = bid ? flags[String(bid)] : null;
+            if (info && info.categories && info.categories.length > 0) {
+                row.classList.add('draft-row-conflict');
+                row.title = (info.messages || []).join('\n');
+                if (badgeBox) {
+                    const labelMap = {
+                        duplicate_entry: 'Duplicate',
+                        slot_conflict: 'Slot Conflict',
+                        room_conflict: 'Room Conflict',
+                    };
+                    badgeBox.innerHTML = info.categories.map(cat =>
+                        `<span class="draft-row-badge badge-${escapeHtml(cat)}">${escapeHtml(labelMap[cat] || cat)}</span>`
+                    ).join('');
+                }
+            } else {
+                row.classList.remove('draft-row-conflict');
+                row.removeAttribute('title');
+                if (badgeBox) {
+                    badgeBox.innerHTML = '';
+                }
+            }
+        });
+    });
+}
+
+function openDraftConflictReviewModal(report) {
+    const modal = document.getElementById('draftConflictReviewModal');
+    if (!modal) return;
+    renderDraftConflictReviewModal(report);
+    modal.style.display = 'flex';
+}
+
+function closeDraftConflictReviewModal() {
+    const modal = document.getElementById('draftConflictReviewModal');
+    if (modal) modal.style.display = 'none';
+}
+
+function renderDraftConflictReviewModal(report) {
+    const subtitleEl = document.getElementById('draftConflictModalSubtitle');
+    const summaryEl = document.getElementById('draftConflictModalSummary');
+    const listEl = document.getElementById('draftConflictModalList');
+    const proceedBtn = document.getElementById('draftConflictProceedAnywayBtn');
+    const confirmBtn = document.getElementById('draftConflictConfirmScheduleBtn');
+    if (!summaryEl || !listEl) return;
+
+    const formattedDate = report && report.date ? formatDateDMYForDraftPdf(report.date) : '';
+    if (!report || !report.has_conflicts) {
+        if (subtitleEl) {
+            subtitleEl.textContent = `All conflicts and duplicate entries for ${formattedDate} have been resolved.`;
+        }
+        summaryEl.innerHTML = `
+            <div class="draft-conflict-panel status-clear" style="margin-bottom: 0;">
+                <div class="draft-conflict-clear-bar">
+                    <div class="draft-conflict-clear-left">
+                        <span class="draft-conflict-clear-icon">✓</span>
+                        <div><strong>Ready to Schedule</strong> — No remaining slot conflicts, room conflicts, or duplicate entries.</div>
+                    </div>
+                </div>
+            </div>
+        `;
+        listEl.innerHTML = '';
+        if (proceedBtn) proceedBtn.style.display = 'none';
+        if (confirmBtn) confirmBtn.style.display = 'inline-flex';
+        return;
+    }
+
+    const summary = report.summary || {};
+    if (subtitleEl) {
+        subtitleEl.textContent = `Found ${summary.total_issues || 0} issue(s) for ${formattedDate}. Please review and correct them before running Final Schedule.`;
+    }
+    summaryEl.innerHTML = `<div class="draft-conflict-pills">${buildConflictSummaryPillsHtml(summary)}</div>`;
+    listEl.innerHTML = (report.conflicts || []).map(c => buildConflictItemHtml(c, true)).join('');
+    if (proceedBtn) proceedBtn.style.display = 'inline-flex';
+    if (confirmBtn) confirmBtn.style.display = 'none';
+}
+
+function openDraftChangeSlotModal(bookingId, fromReviewModal) {
+    const modal = document.getElementById('draftChangeSlotModal');
+    const bannerEl = document.getElementById('draftChangeSlotPatientBanner');
+    const loadingEl = document.getElementById('draftChangeSlotLoading');
+    const listEl = document.getElementById('draftChangeSlotList');
+    const dateLabelEl = document.getElementById('draftChangeSlotDateLabel');
+    if (!modal) return;
+
+    pendingChangeSlotBookingId = bookingId;
+    pendingChangeSlotSelectedId = null;
+    pendingChangeSlotIsReviewContext = !!fromReviewModal;
+
+    const singleRadio = document.querySelector('input[name="draft_slot_apply_to"][value="single_date"]');
+    if (singleRadio) singleRadio.checked = true;
+
+    if (bannerEl) bannerEl.innerHTML = '';
+    if (listEl) listEl.innerHTML = '';
+    if (loadingEl) loadingEl.style.display = 'block';
+    modal.style.display = 'flex';
+
+    fetch(`/sheduling/scheduling/api/draft-slots/?booking_id=${encodeURIComponent(bookingId)}`)
+        .then(r => r.json())
+        .then(data => {
+            if (loadingEl) loadingEl.style.display = 'none';
+            if (!data || !data.success) {
+                showAlert('error', (data && data.error) || 'Could not load slot options');
+                closeDraftChangeSlotModal();
+                return;
+            }
+            if (bannerEl) {
+                bannerEl.innerHTML = `
+                    <div style="font-weight: 700; color: #0f172a; font-size: 15px;">${escapeHtml(data.patient_name)} (${escapeHtml(data.patient_reg_no)})</div>
+                    <div style="font-size: 13.5px; color: #475569; margin-top: 3px;">
+                        Therapy: <strong>${escapeHtml(data.therapy_name)}</strong> • Current Slot: <strong>${escapeHtml(data.current_slot_display)}</strong>
+                    </div>
+                `;
+            }
+            if (dateLabelEl) {
+                dateLabelEl.textContent = formatDateDMYForDraftPdf(data.date);
+            }
+            if (listEl) {
+                const slots = data.slots || [];
+                if (!slots.length) {
+                    listEl.innerHTML = '<div style="padding: 16px; text-align: center; color: #64748b;">No active slots configured.</div>';
+                    return;
+                }
+                listEl.innerHTML = slots.map(s => {
+                    const disabled = !s.allowed || s.is_current || s.patient_busy || s.hard_conflict;
+                    let tagClass = 'avail';
+                    let tagText = s.status_label || 'Available';
+                    if (s.is_current) {
+                        tagClass = 'warn';
+                        tagText = 'Current Slot';
+                    } else if (!s.allowed || s.patient_busy || s.hard_conflict) {
+                        tagClass = 'busy';
+                    } else if (!s.room_available) {
+                        tagClass = 'warn';
+                    }
+                    return `
+                        <label class="slot-option-row ${disabled ? 'disabled' : ''}" data-slot-id="${s.slot_id}">
+                            <div style="display: flex; align-items: center; gap: 10px;">
+                                <input type="radio" name="draft_new_slot_choice" value="${s.slot_id}" ${disabled ? 'disabled' : ''} onchange="selectDraftSlotChoice(${s.slot_id})">
+                                <span style="font-weight: 600; color: #0f172a; font-size: 14px;">${escapeHtml(s.display)}</span>
+                            </div>
+                            <span class="slot-status-tag ${tagClass}">${escapeHtml(tagText)}</span>
+                        </label>
+                    `;
+                }).join('');
+            }
+        })
+        .catch(err => {
+            if (loadingEl) loadingEl.style.display = 'none';
+            showAlert('error', 'Error loading slots: ' + err.message);
+            closeDraftChangeSlotModal();
+        });
+}
+
+function selectDraftSlotChoice(slotId) {
+    pendingChangeSlotSelectedId = slotId;
+    document.querySelectorAll('#draftChangeSlotList .slot-option-row').forEach(el => {
+        el.classList.toggle('selected', Number(el.dataset.slotId) === Number(slotId));
+    });
+}
+
+function closeDraftChangeSlotModal() {
+    const modal = document.getElementById('draftChangeSlotModal');
+    if (modal) modal.style.display = 'none';
+    pendingChangeSlotBookingId = null;
+    pendingChangeSlotSelectedId = null;
+}
+
+function submitDraftSlotChange() {
+    if (!pendingChangeSlotBookingId) return;
+    if (!pendingChangeSlotSelectedId) {
+        alert('Please select a new time slot.');
+        return;
+    }
+    const applyToEl = document.querySelector('input[name="draft_slot_apply_to"]:checked');
+    const applyTo = applyToEl ? applyToEl.value : 'single_date';
+    const saveBtn = document.getElementById('saveDraftSlotChangeBtn');
+    if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Saving...';
+    }
+
+    fetch('/sheduling/scheduling/api/draft-update-slot/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            booking_id: pendingChangeSlotBookingId,
+            timeslot_id: pendingChangeSlotSelectedId,
+            apply_to: applyTo,
+        }),
+    })
+        .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
+        .then(({ ok, data }) => {
+            if (!ok || !data.success) {
+                throw new Error((data && data.error) || 'Failed to update slot');
+            }
+            closeDraftChangeSlotModal();
+            const draftDate = document.getElementById('draft-date')?.value || '';
+            if (draftDate) {
+                loadTherapyData('draft', draftDate);
+                if (currentDraftConflictReport && currentDraftConflictReport.date === draftDate) {
+                    checkDraftConflicts(draftDate);
+                }
+            }
+        })
+        .catch(err => {
+            showAlert('error', err.message || 'Error updating slot');
+        })
+        .finally(() => {
+            if (saveBtn) {
+                saveBtn.disabled = false;
+                saveBtn.textContent = 'Save New Slot';
+            }
+        });
+}
+
+function cancelDraftBookingWithConfirm(bookingId, therapyName, patientName, fromReviewModal) {
+    const draftDate = document.getElementById('draft-date')?.value || '';
+    const dateTxt = draftDate ? formatDateDMYForDraftPdf(draftDate) : 'selected date';
+    const ok = confirm(`Remove draft therapy "${therapyName}" for ${patientName} on ${dateTxt}?`);
+    if (!ok) return;
+
+    fetch('/sheduling/scheduling/api/draft-cancel-booking/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            booking_id: bookingId,
+            scope: 'single_date',
+            reason: 'Removed during Draft Schedule review',
+        }),
+    })
+        .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
+        .then(({ ok: resOk, data }) => {
+            if (!resOk || !data.success) {
+                throw new Error((data && data.error) || 'Failed to remove draft booking');
+            }
+            if (draftDate) {
+                loadTherapyData('draft', draftDate);
+                if (currentDraftConflictReport && currentDraftConflictReport.date === draftDate) {
+                    checkDraftConflicts(draftDate);
+                }
+            }
+        })
+        .catch(err => {
+            showAlert('error', err.message || 'Error removing draft booking');
+        });
+}
+
 function triggerFinalSchedule() {
     const selectedDate = document.getElementById('draft-date').value;
 
@@ -971,10 +1467,60 @@ function triggerFinalSchedule() {
         return;
     }
 
+    const finalScheduleBtn = document.getElementById('final-schedule-btn');
+    if (finalScheduleBtn) {
+        finalScheduleBtn.disabled = true;
+        finalScheduleBtn.innerHTML = '<span>⏳</span> Checking Conflicts...';
+    }
+
+    fetch(`/sheduling/scheduling/api/draft-conflicts/?date=${encodeURIComponent(selectedDate)}`)
+        .then(response => response.json())
+        .then(report => {
+            updateScheduleButtonsState();
+            if (report && report.success) {
+                currentDraftConflictReport = report;
+                renderDraftConflictPanel(report);
+                applyConflictFlagsToDraftTables(report);
+                if (report.has_conflicts) {
+                    openDraftConflictReviewModal(report);
+                    return;
+                }
+            }
+            confirmAndRunFinalSchedule(selectedDate);
+        })
+        .catch(err => {
+            console.error('Pre-schedule conflict check failed, falling back to confirm:', err);
+            updateScheduleButtonsState();
+            confirmAndRunFinalSchedule(selectedDate);
+        });
+}
+
+function confirmAndRunFinalSchedule(selectedDate) {
     if (!confirm(`Are you sure you want to run Final Schedule for ${selectedDate}? This will update emergency leave data and allocate all draft therapies for this date.`)) {
         return;
     }
+    executeFinalSchedule(selectedDate);
+}
 
+function proceedFinalScheduleDespiteConflicts() {
+    const selectedDate = document.getElementById('draft-date')?.value;
+    if (!selectedDate) return;
+    const issueCount = (currentDraftConflictReport && currentDraftConflictReport.summary && currentDraftConflictReport.summary.total_issues) || 0;
+    if (!confirm(`There are still ${issueCount} unresolved scheduling conflict(s) or duplicate entry(ies) for ${selectedDate}. Conflicting entries may fail during scheduling. Do you still want to proceed?`)) {
+        return;
+    }
+    closeDraftConflictReviewModal();
+    executeFinalSchedule(selectedDate);
+}
+
+function confirmFinalScheduleAfterReview() {
+    const selectedDate = document.getElementById('draft-date')?.value;
+    if (!selectedDate) return;
+    closeDraftConflictReviewModal();
+    executeFinalSchedule(selectedDate);
+}
+
+function executeFinalSchedule(selectedDate) {
     setAllocationInProgress(true, `Final Schedule is running for ${selectedDate}. Please do not refresh or close this page.`);
     showLoading('draft');
 
@@ -1024,6 +1570,7 @@ function triggerFinalSchedule() {
 
                 showAlert('success', message);
                 loadTherapyData('draft', selectedDate);
+                clearDraftConflictPanel();
                 loadTherapyData('failed', selectedDate);
                 loadTherapyData('allocated', selectedDate, getPatientSearchValue());
             } else {
@@ -1495,6 +2042,8 @@ window.onclick = function (event) {
     const scheduleModal = document.getElementById('scheduleModal');
     const rescheduleModal = document.getElementById('rescheduleModal');
     const singleRescheduleModal = document.getElementById('singleRescheduleModal');
+    const draftConflictReviewModal = document.getElementById('draftConflictReviewModal');
+    const draftChangeSlotModal = document.getElementById('draftChangeSlotModal');
 
     if (event.target === scheduleModal) {
         closeScheduleModal();
@@ -1504,6 +2053,12 @@ window.onclick = function (event) {
     }
     if (event.target === singleRescheduleModal) {
         closeSingleRescheduleModal();
+    }
+    if (event.target === draftConflictReviewModal) {
+        closeDraftConflictReviewModal();
+    }
+    if (event.target === draftChangeSlotModal) {
+        closeDraftChangeSlotModal();
     }
 }
 
