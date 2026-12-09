@@ -9781,3 +9781,327 @@ def patient_emergency_confirm_reschedule_api(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+@api_access_required
+@require_http_methods(["GET"])
+def draft_conflicts_api(request):
+    """
+    Read-only pre-schedule conflict & duplicate check for draft therapies on a given date.
+    Query param: ?date=YYYY-MM-DD
+    """
+    date_str = (request.GET.get('date') or '').strip()
+    if not date_str:
+        return JsonResponse({'success': False, 'error': 'date query parameter is required'}, status=400)
+    try:
+        from allocation_engine.scheduling.draft_conflict_checker import check_draft_schedule_conflicts
+        result = check_draft_schedule_conflicts(date_str)
+        if not result.get('success'):
+            return JsonResponse(result, status=400)
+        return JsonResponse(result)
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@api_access_required
+@require_http_methods(["GET"])
+def draft_booking_slots_api(request):
+    """
+    Return active slots with patient/room availability preview for a draft booking.
+    Query param: ?booking_id=<id>
+    """
+    booking_id = request.GET.get('booking_id')
+    if not booking_id or not str(booking_id).isdigit():
+        return JsonResponse({'success': False, 'error': 'Valid booking_id is required'}, status=400)
+    try:
+        from allocation_engine.scheduling.draft_conflict_checker import get_slot_options_for_draft_booking
+        result = get_slot_options_for_draft_booking(int(booking_id))
+        if not result.get('success'):
+            return JsonResponse(result, status=404)
+        return JsonResponse(result)
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@csrf_exempt
+@api_access_required
+@require_http_methods(["POST"])
+def draft_update_slot_api(request):
+    """
+    Update the time slot of a draft booking (or all upcoming draft dates of its allocation)
+    so the user can resolve slot/room conflicts before running Final Schedule.
+    """
+    try:
+        payload = json.loads(request.body.decode('utf-8') or '{}')
+    except Exception:
+        return JsonResponse({'success': False, 'error': 'Invalid JSON payload'}, status=400)
+
+    booking_id = payload.get('booking_id')
+    timeslot_id = payload.get('timeslot_id')
+    apply_to = (payload.get('apply_to') or 'single_date').strip().lower()
+
+    if not booking_id or not timeslot_id:
+        return JsonResponse({'success': False, 'error': 'booking_id and timeslot_id are required'}, status=400)
+
+    try:
+        from .models import Booking, AllocationChange
+        from masters.models import SlotMaster
+        from .nurse_allocation import is_nurse_treatment
+        from allocation_engine.rules.vamanam import is_vamanam_treatment, get_vamanam_slots
+        from allocation_engine.rules.vasthi import is_vasthi_treatment
+
+        booking = (
+            Booking.objects.filter(pk=int(booking_id), status='draft')
+            .select_related('allocation', 'allocation__patient', 'timeslot')
+            .first()
+        )
+        if not booking:
+            return JsonResponse({'success': False, 'error': 'Draft booking not found'}, status=404)
+
+        if booking.date < timezone.localdate():
+            return JsonResponse({'success': False, 'error': 'Cannot modify past draft bookings'}, status=400)
+
+        new_slot = SlotMaster.objects.filter(pk=int(timeslot_id), is_active=True).first()
+        if not new_slot:
+            return JsonResponse({'success': False, 'error': 'Selected time slot not found or inactive'}, status=404)
+
+        alloc = booking.allocation
+        therapy_name = (getattr(alloc, 'therapy_name', None) or booking.snapshot_therapy_name or '').strip()
+        therapy_code = (getattr(alloc, 'therapy_code', None) or '').strip()
+        is_nurse = is_nurse_treatment(therapy_code, therapy_name) is not None
+
+        if not is_nurse:
+            from allocation_engine.core.allocators.slot_policy import get_allowed_slot_values
+            from allocation_engine.core.primitives.therapy_catalog import therapist_requirements as _core_therapist_requirements
+            from allocation_engine.rules.hard_treatment import is_hard_treatment
+
+            slot_time_str = new_slot.slot_time.strftime('%H:%M') if hasattr(new_slot.slot_time, 'strftime') else str(new_slot.slot_time)[:5]
+            vam_slots = get_vamanam_slots()
+            is_vam = is_vamanam_treatment(therapy_name, therapy_code)
+            is_vam_slot = bool(getattr(new_slot, 'is_vamanam_slot', False)) or (slot_time_str in vam_slots) or (slot_time_str in ('05:00', '05:30'))
+            if is_vam and not is_vam_slot:
+                return JsonResponse({
+                    'success': False,
+                    'error': f"Vamanam treatments can only use Vamanam slots ({', '.join(vam_slots)})."
+                }, status=400)
+            if not is_vam and is_vam_slot:
+                if slot_time_str in ('05:00', '05:30'):
+                    return JsonResponse({
+                        'success': False,
+                        'error': f"Slot {slot_time_str} is exclusively reserved for Vamanam treatments."
+                    }, status=400)
+                vamanam_on_slot = Booking.objects.filter(
+                    date=booking.date,
+                    timeslot=new_slot,
+                    status__in=['draft', 'scheduled', 'BOOKED'],
+                ).exclude(pk=booking.pk).exclude(allocation__status='cancelled').select_related('allocation')
+                has_vam_in_slot = any(
+                    is_vamanam_treatment(
+                        getattr(vb.allocation, 'therapy_name', None) or vb.snapshot_therapy_name,
+                        getattr(vb.allocation, 'therapy_code', None),
+                    )
+                    for vb in vamanam_on_slot
+                )
+                if has_vam_in_slot:
+                    return JsonResponse({
+                        'success': False,
+                        'error': f"Slot {slot_time_str} cannot be used because a Vamanam treatment is active in this slot on {booking.date.isoformat()}."
+                    }, status=400)
+            if is_vasthi_treatment(therapy_name, therapy_code):
+                is_vasthi_slot = bool(getattr(new_slot, 'is_vasthi_slot', False)) or (slot_time_str == '08:30')
+                if not is_vasthi_slot:
+                    return JsonResponse({
+                        'success': False,
+                        'error': "Vasthi treatments require the designated Vasthi slot (8:30 AM)."
+                    }, status=400)
+
+            patient_obj = getattr(alloc, 'patient', None) if alloc else None
+            is_op = bool(patient_obj and hasattr(patient_obj, 'is_op') and patient_obj.is_op())
+            if patient_obj and (getattr(patient_obj, 'pat_room_no', '') or '').strip().upper().startswith('OP-'):
+                is_op = True
+            try:
+                t_req = _core_therapist_requirements(alloc, default_total_if_missing=1)
+                t_cat = (t_req.get('therapy_category') or '').strip()
+            except Exception:
+                t_cat = ''
+            is_hard_th = is_hard_treatment(alloc, therapy_name=therapy_name, therapy_code=therapy_code, category=t_cat)
+            eff_cat = t_cat or ('Hard' if is_hard_th else None)
+            allowed_vals = set(
+                get_allowed_slot_values(
+                    patient_type='OP' if is_op else 'IP',
+                    therapy_category=eff_cat,
+                    used_slots=[],
+                    therapy_name=therapy_name,
+                    therapy_code=therapy_code,
+                    patient_id=None,
+                    target_date=booking.date,
+                )
+            )
+            if slot_time_str not in allowed_vals:
+                if (is_hard_th or str(t_cat).lower() == 'special') and slot_time_str in ('11:30', '17:30'):
+                    err_msg = "Hard/Special treatments cannot be scheduled in 11:30 AM or 5:30 PM slots."
+                elif 'lepam' in therapy_name.lower() and slot_time_str == '06:30':
+                    err_msg = "Lepam treatments cannot be scheduled in the 6:30 AM slot."
+                elif is_op:
+                    err_msg = "OP patients are restricted to 11:30 AM and 5:30 PM slots."
+                else:
+                    err_msg = f"Slot {slot_time_str} is not allowed for this therapy/patient."
+                return JsonResponse({'success': False, 'error': err_msg}, status=400)
+
+        old_slot_id = booking.timeslot_id
+        old_slot_label = booking.timeslot.slot_time.strftime('%I:%M %p').lstrip('0') if booking.timeslot else '—'
+        new_slot_label = new_slot.slot_time.strftime('%I:%M %p').lstrip('0')
+
+        with transaction.atomic():
+            updated_count = 0
+            if apply_to == 'all_draft_dates' and alloc:
+                drafts_qs = Booking.objects.filter(
+                    allocation=alloc,
+                    status='draft',
+                    date__gte=booking.date,
+                )
+                updated_count = drafts_qs.update(timeslot=new_slot, room=None, updated_at=timezone.now())
+                alloc.timeslot = new_slot
+                alloc.save(update_fields=['timeslot', 'updated_at'])
+            else:
+                booking.timeslot = new_slot
+                booking.room = None
+                booking.save(update_fields=['timeslot', 'room', 'updated_at'])
+                updated_count = 1
+
+            if alloc:
+                AllocationChange.objects.create(
+                    allocation=alloc,
+                    changed_by=request.user if request.user.is_authenticated else None,
+                    change_type='change_slot',
+                    diff={
+                        'booking_id': booking.id,
+                        'old_slot_id': old_slot_id,
+                        'new_slot_id': new_slot.id,
+                        'apply_to': apply_to,
+                        'effective_date': booking.date.isoformat(),
+                    },
+                    reason='Updated from Draft Schedule conflict review',
+                )
+                pat_reg = getattr(getattr(alloc, 'patient', None), 'pat_reg_no', '') or ''
+                log_therapy_audit(
+                    user=request.user if request.user.is_authenticated else None,
+                    action='update_therapy',
+                    therapy_allocation=alloc,
+                    description=f"Draft slot changed from {old_slot_label} to {new_slot_label} for patient {pat_reg} on {booking.date.isoformat()}",
+                    additional_data={
+                        'booking_id': booking.id,
+                        'old_slot': old_slot_label,
+                        'new_slot': new_slot_label,
+                        'apply_to': apply_to,
+                    },
+                    request=request,
+                )
+
+        return JsonResponse({
+            'success': True,
+            'message': f"Updated time slot from {old_slot_label} to {new_slot_label} ({updated_count} draft booking(s)).",
+            'updated_count': updated_count,
+            'new_slot': new_slot_label,
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+@csrf_exempt
+@api_access_required
+@require_http_methods(["POST"])
+def draft_cancel_booking_api(request):
+    """
+    Cancel/remove a draft booking (for this date or all upcoming draft dates)
+    to resolve duplicate entries or unwanted conflicting drafts before Final Schedule.
+    """
+    try:
+        payload = json.loads(request.body.decode('utf-8') or '{}')
+    except Exception:
+        return JsonResponse({'success': False, 'error': 'Invalid JSON payload'}, status=400)
+
+    booking_id = payload.get('booking_id')
+    scope = (payload.get('scope') or 'single_date').strip().lower()
+    reason = (payload.get('reason') or 'Removed during Draft Schedule conflict review').strip()
+
+    if not booking_id:
+        return JsonResponse({'success': False, 'error': 'booking_id is required'}, status=400)
+
+    try:
+        from .models import Booking, BookingItem, BookingAssignment, AllocationChange
+
+        booking = (
+            Booking.objects.filter(pk=int(booking_id), status='draft')
+            .select_related('allocation', 'allocation__patient')
+            .first()
+        )
+        if not booking:
+            return JsonResponse({'success': False, 'error': 'Draft booking not found'}, status=404)
+
+        if booking.date < timezone.localdate():
+            return JsonResponse({'success': False, 'error': 'Cannot remove past draft bookings'}, status=400)
+
+        alloc = booking.allocation
+        with transaction.atomic():
+            if scope == 'all_draft_dates' and alloc:
+                target_qs = Booking.objects.filter(
+                    allocation=alloc,
+                    status='draft',
+                    date__gte=booking.date,
+                )
+            else:
+                target_qs = Booking.objects.filter(pk=booking.pk)
+
+            target_ids = list(target_qs.values_list('id', flat=True))
+            cancelled_dates = [d.isoformat() for d in target_qs.values_list('date', flat=True)]
+            BookingAssignment.objects.filter(booking_id__in=target_ids).update(
+                status='released',
+                released_at=timezone.now(),
+                released_by=request.user if request.user.is_authenticated else None,
+            )
+            BookingItem.objects.filter(booking_id__in=target_ids).update(
+                status='cancelled',
+                cancelled_at=timezone.now(),
+                cancelled_by=request.user if request.user.is_authenticated else None,
+                cancel_reason=reason,
+            )
+            cancelled_count = target_qs.update(
+                status='cancelled',
+                room=None,
+                updated_at=timezone.now(),
+            )
+
+            if alloc:
+                has_active_bookings = Booking.objects.filter(allocation=alloc).exclude(status='cancelled').exists()
+                if not has_active_bookings:
+                    alloc.status = 'cancelled'
+                    alloc.cancelled_by = request.user if request.user.is_authenticated else None
+                    alloc.cancelled_at = timezone.now()
+                    alloc.cancellation_reason = reason
+                    alloc.save(update_fields=['status', 'cancelled_by', 'cancelled_at', 'cancellation_reason', 'updated_at'])
+
+                AllocationChange.objects.create(
+                    allocation=alloc,
+                    changed_by=request.user if request.user.is_authenticated else None,
+                    change_type='cancel_draft_conflict',
+                    diff={'booking_ids': target_ids, 'dates': cancelled_dates, 'scope': scope},
+                    reason=reason,
+                )
+                pat_reg = getattr(getattr(alloc, 'patient', None), 'pat_reg_no', '') or ''
+                log_therapy_audit(
+                    user=request.user if request.user.is_authenticated else None,
+                    action='cancel_therapy',
+                    therapy_allocation=alloc,
+                    description=f"Draft therapy '{alloc.therapy_name}' cancelled ({cancelled_count} booking(s)) for patient {pat_reg}: {reason}",
+                    additional_data={'booking_ids': target_ids, 'dates': cancelled_dates, 'scope': scope},
+                    request=request,
+                )
+
+        return JsonResponse({
+            'success': True,
+            'message': f"Removed {cancelled_count} draft booking(s) successfully.",
+            'cancelled_count': cancelled_count,
+        })
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+

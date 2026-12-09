@@ -61,6 +61,14 @@ class SchedulingPage:
         return self.page.locator("#page-overlay")
 
     @property
+    def draft_conflict_modal(self):
+        return self.page.locator("#draftConflictReviewModal")
+
+    @property
+    def draft_conflict_proceed_button(self):
+        return self.page.locator("#draftConflictProceedAnywayBtn")
+
+    @property
     def single_reschedule_modal(self):
         return self.page.locator("#singleRescheduleModal")
 
@@ -136,11 +144,15 @@ class SchedulingPage:
 
         expect(self.final_schedule_button).to_be_enabled()
 
-    def run_final_schedule(self):
+    def run_final_schedule(self, proceed_on_conflict: bool = False):
         """
         Click `#final-schedule-btn`, accept both the native `window.confirm` and
         post-completion `window.alert` dialogs without leaking listeners, and wait for
         `POST /sheduling/scheduling/api/final-schedule/` plus Scheduled & Failed UI refreshes.
+
+        When `proceed_on_conflict=True`, expects the pre-schedule check to open
+        `#draftConflictReviewModal` and clicks `#draftConflictProceedAnywayBtn` ("Proceed Anyway")
+        to proceed with Final Schedule.
         """
         dialogs_seen: list[tuple[str, str]] = []
 
@@ -150,19 +162,49 @@ class SchedulingPage:
 
         self.page.on("dialog", _handle_dialog)
         try:
-            with self.page.expect_response(
-                lambda resp: "/sheduling/scheduling/api/final-schedule/" in resp.url
-                and resp.request.method == "POST"
-            ) as final_resp_info, self.page.expect_response(
-                lambda resp: "/sheduling/scheduling/api/therapy-data/" in resp.url
-                and ("status=allocated" in resp.url or "status=scheduled" in resp.url)
-                and resp.status == 200
-            ), self.page.expect_response(
-                lambda resp: "/sheduling/scheduling/api/therapy-data/" in resp.url
-                and "status=failed" in resp.url
-                and resp.status == 200
-            ):
-                self.final_schedule_button.click()
+            if proceed_on_conflict:
+                with self.page.expect_response(
+                    lambda resp: "/sheduling/scheduling/api/draft-conflicts/" in resp.url
+                    and resp.status == 200
+                ) as conflict_resp_info:
+                    self.final_schedule_button.click()
+
+                conflict_payload = conflict_resp_info.value.json()
+                assert conflict_payload.get("has_conflicts") is True, (
+                    f"Expected pre-schedule conflict modal for room/slot contention, got {conflict_payload}"
+                )
+                expect(self.draft_conflict_modal).to_be_visible()
+                expect(self.draft_conflict_proceed_button).to_be_visible()
+
+                with self.page.expect_response(
+                    lambda resp: "/sheduling/scheduling/api/final-schedule/" in resp.url
+                    and resp.request.method == "POST"
+                ) as final_resp_info, self.page.expect_response(
+                    lambda resp: "/sheduling/scheduling/api/therapy-data/" in resp.url
+                    and ("status=allocated" in resp.url or "status=scheduled" in resp.url)
+                    and resp.status == 200
+                ), self.page.expect_response(
+                    lambda resp: "/sheduling/scheduling/api/therapy-data/" in resp.url
+                    and "status=failed" in resp.url
+                    and resp.status == 200
+                ):
+                    self.draft_conflict_proceed_button.click()
+
+                expect(self.draft_conflict_modal).to_be_hidden()
+            else:
+                with self.page.expect_response(
+                    lambda resp: "/sheduling/scheduling/api/final-schedule/" in resp.url
+                    and resp.request.method == "POST"
+                ) as final_resp_info, self.page.expect_response(
+                    lambda resp: "/sheduling/scheduling/api/therapy-data/" in resp.url
+                    and ("status=allocated" in resp.url or "status=scheduled" in resp.url)
+                    and resp.status == 200
+                ), self.page.expect_response(
+                    lambda resp: "/sheduling/scheduling/api/therapy-data/" in resp.url
+                    and "status=failed" in resp.url
+                    and resp.status == 200
+                ):
+                    self.final_schedule_button.click()
 
             final_resp = final_resp_info.value
 

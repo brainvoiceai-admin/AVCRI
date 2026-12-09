@@ -134,6 +134,7 @@ def mock_external_services(monkeypatch):
     import Sheduling.views as scheduling_views
     from allocation_engine.core.primitives import patient_utils
     from allocation_engine.rescheduling import slot_attempter
+    from allocation_engine.scheduling import draft_conflict_checker
 
     # 1. Mock external HRMS leave sync (api.py)
     monkeypatch.setattr(api, "fetch_leaves_for_date", lambda target_date, test_token=None: [])
@@ -157,6 +158,7 @@ def mock_external_services(monkeypatch):
     monkeypatch.setattr(final_allocation, "is_patient_active", lambda pat_reg_no: True)
     monkeypatch.setattr(reshedule, "is_patient_active", lambda pat_reg_no: True)
     monkeypatch.setattr(slot_attempter, "is_patient_active", lambda pat_reg_no: True)
+    monkeypatch.setattr(draft_conflict_checker, "is_patient_active", lambda pat_reg_no: True)
 
     # Clear cached therapy master lookups across tests for clean isolation
     from allocation_engine.core.primitives.therapy_catalog import clear_therapy_cache
