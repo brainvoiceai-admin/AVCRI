@@ -67,7 +67,7 @@ def test_e2e_r1_room_allocation_occupancy_protection_and_failure_display(e2e_pag
     scheduling_page.open()
     scheduling_page.select_draft_date(target_date_iso)
 
-    final_payload = scheduling_page.run_final_schedule()
+    final_payload = scheduling_page.run_final_schedule(proceed_on_conflict=True)
     assert final_payload["stats"]["total_processed"] == 3
     assert final_payload["stats"]["successful"] == 2
     assert final_payload["stats"]["failed"] == 1
@@ -162,7 +162,7 @@ def test_e2e_r2_room_reusable_after_valid_cancellation_and_reschedule(e2e_page, 
     scheduling_page.open()
     scheduling_page.select_draft_date(target_date_iso)
 
-    final_payload = scheduling_page.run_final_schedule()
+    final_payload = scheduling_page.run_final_schedule(proceed_on_conflict=True)
     assert final_payload["stats"]["total_processed"] == 2
     assert final_payload["stats"]["successful"] == 1
     assert final_payload["stats"]["failed"] == 1
@@ -275,7 +275,7 @@ def test_e2e_r3_wheelchair_room_restriction_and_exhaustion_failure(e2e_page, liv
     scheduling_page.open()
     scheduling_page.select_draft_date(target_date_iso)
 
-    final_payload = scheduling_page.run_final_schedule()
+    final_payload = scheduling_page.run_final_schedule(proceed_on_conflict=True)
     assert final_payload["stats"]["total_processed"] == 2
     assert final_payload["stats"]["successful"] == 1
     assert final_payload["stats"]["failed"] == 1
@@ -374,7 +374,7 @@ def test_e2e_r4_strict_room_preservation_across_days_and_conflict_failure(e2e_pa
 
     # 3. Day 3: TR-1 is occupied by blocker_patient -> strict failure (must NOT switch to free TR-2)
     scheduling_page.select_draft_date(day3_iso)
-    d3_payload = scheduling_page.run_final_schedule()
+    d3_payload = scheduling_page.run_final_schedule(proceed_on_conflict=True)
     assert d3_payload["stats"]["total_processed"] == 1
     assert d3_payload["stats"]["successful"] == 0
     assert d3_payload["stats"]["failed"] == 1
