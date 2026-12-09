@@ -133,16 +133,18 @@ def therapy_data_api_access(view_func):
 def procurement_access_required(view_func):
     """
     Decorator to check if user has access to procurement dashboard.
-    Allows super_admin, admin, scheduling_staff, and ip_pharmacy_staff.
+    Allows super_admin, admin, scheduling_staff, ip_pharmacy_staff, or any role
+    granted the `procurement_dashboard` module.
     """
     @wraps(view_func)
     def wrapper(request, *args, **kwargs):
         if not request.user.is_authenticated:
             return redirect('authentication:login')
         
-        # Check if user has procurement access
+        # Check if user has procurement access (by default role or assigned module)
         allowed_roles = ['super_admin', 'admin', 'scheduling_staff', 'ip_pharmacy_staff']
-        if request.user.role not in allowed_roles:
+        has_mod = hasattr(request.user, 'has_module_access') and request.user.has_module_access('procurement_dashboard')
+        if request.user.role not in allowed_roles and not has_mod:
             if request.headers.get('Accept') == 'application/json':
                 return JsonResponse({
                     'error': 'Access denied',
@@ -158,7 +160,8 @@ def procurement_access_required(view_func):
 def procurement_api_access_required(view_func):
     """
     Decorator for procurement API endpoints.
-    Allows super_admin, admin, scheduling_staff, and ip_pharmacy_staff.
+    Allows super_admin, admin, scheduling_staff, ip_pharmacy_staff, or any role
+    granted the `procurement_dashboard` module.
     """
     @wraps(view_func)
     def wrapper(request, *args, **kwargs):
@@ -167,9 +170,10 @@ def procurement_api_access_required(view_func):
                 'error': 'Authentication required'
             }, status=401)
         
-        # Check if user has procurement access
+        # Check if user has procurement access (by default role or assigned module)
         allowed_roles = ['super_admin', 'admin', 'scheduling_staff', 'ip_pharmacy_staff']
-        if request.user.role not in allowed_roles:
+        has_mod = hasattr(request.user, 'has_module_access') and request.user.has_module_access('procurement_dashboard')
+        if request.user.role not in allowed_roles and not has_mod:
             return JsonResponse({
                 'error': 'Access denied',
                 'message': 'You do not have permission to access procurement API'

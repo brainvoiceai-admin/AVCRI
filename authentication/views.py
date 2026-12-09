@@ -10,7 +10,7 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.forms import AuthenticationForm
 from .models import Role, Module, NavSection, CustomUser, AuditLog, DoctorProfile
-from .decorators import super_admin_required, role_required
+from .decorators import super_admin_required, role_required, module_access_required
 from django.core.paginator import Paginator
 from django.utils import timezone
 from django.db import transaction, models
@@ -565,13 +565,13 @@ def session_ping(request):
     }, status=401)
 
 @login_required
-@role_required(['therapist'])
+@role_required(['therapist'], module_name='therapy_schedule')
 def therapist_dashboard(request):
     """Therapist dashboard view"""
     return render(request, 'dashboards/therapist/therapist_dashboard.html')
 
 @login_required
-@role_required(['scheduling_staff'])
+@role_required(['scheduling_staff'], module_name='therapy_scheduling')
 def scheduling_dashboard(request):
     """Scheduling dashboard view"""
     return render(request, 'dashboards/scheduling/scheduling_dashboard.html')
@@ -583,13 +583,11 @@ def doctor_dashboard(request):
     return render(request, 'dashboards/doctorsAndHelpDesk/doctor_dashboard.html')
 
 @login_required
-@role_required(['admin', 'hr'])
+@role_required(['admin', 'hr'], module_name='hr_dashboard')
 def gm_hr_dashboard(request):
     """GM/HR dashboard view"""
     return render(request, 'dashboards/gm_hr/gm_hr_dashboard.html')
 
-@login_required
-@super_admin_required
 # Removed views for deleted templates (not in navigation):
 # @login_required
 # def superadmin_dashboard(request):
@@ -603,7 +601,7 @@ def gm_hr_dashboard(request):
 #     return render(request, 'dashboards/doctorsAndHelpDesk/medicin_prescription.html')
 
 @login_required
-@role_required(['patient'])
+@role_required(['patient'], module_name='patient_dashboard')
 def Patient_dashboard(request):
     """Patient dashboard view"""
     return render(request, 'dashboards/patient/Patient_dashboard.html')
@@ -624,7 +622,7 @@ def Patient_dashboard(request):
 #     return render(request, 'dashboards/doctorsAndHelpDesk/medicin_prescription_table.html')
 
 @login_required
-@super_admin_required
+@module_access_required('user_management')
 def Manage_user(request):
     """Enhanced user management view with module permissions"""
     # Get all users (both active and inactive) for management
@@ -1225,7 +1223,7 @@ def therapist_schedule(request):
     return render(request, 'dashboards/therapist/therapist_schedule.html', context)
 
 @login_required
-@super_admin_required
+@module_access_required('audit_log')
 def Audit_Log(request):
     """Functional audit log view with filtering and pagination"""
     # Show timestamps in local time (e.g. Asia/Kolkata) in both HTML and CSV
@@ -1357,7 +1355,7 @@ def Audit_Log(request):
     return render(request, 'dashboards/superadmin/Audit_Log.html', context)
 
 @login_required
-@super_admin_required
+@module_access_required('audit_log')
 def audit_log_api(request):
     """API endpoint to get all filtered audit logs for PDF generation"""
     from django.http import JsonResponse
@@ -1467,7 +1465,7 @@ def audit_log_api(request):
     })
 
 @login_required
-@super_admin_required
+@module_access_required('Therapy_Audit_Log')
 def Therapy_Audit_Log(request):
     """Therapy-specific audit log view with filtering and pagination"""
     # Show timestamps in local time (e.g. Asia/Kolkata) in both HTML and CSV
@@ -1619,7 +1617,7 @@ def Therapy_Audit_Log(request):
 
 
 @login_required
-@super_admin_required
+@module_access_required('Therapy_Audit_Log')
 def therapy_audit_log_api(request):
     """API endpoint to get all filtered therapy audit logs for Excel/PDF export"""
     timezone.activate(_audit_display_tz())
@@ -1855,7 +1853,7 @@ def Therapy_Report(request):
     return render(request, 'dashboards/reports/therapy_report.html', context)
 
 @login_required
-@role_required(['housekeeping_staff'])
+@role_required(['housekeeping_staff'], module_name='housekeeping')
 def housekeepingdash(request):
     """Housekeeping dashboard"""
     return render(request, 'dashboards/Housekeeping Staff/housekeepingdash.html')
@@ -1866,13 +1864,13 @@ def Patient_feedback_review(request):
     return render(request, 'dashboards/gm_hr/Patient_feedback_review.html')
 
 @login_required
-@role_required(['nurse'])
+@role_required(['nurse'], module_name='nurse_dashboard')
 def nurse_dash(request):
     """Nurse dashboard"""
     return render(request, 'dashboards/Nurse/nurse_dash.html')
 
 @login_required
-@role_required(['ip_pharmacy_staff'])
+@role_required(['ip_pharmacy_staff'], module_name='ip_pharmacy')
 def ip_pharmacy(request):
     """IP pharmacy dashboard"""
     return render(request, 'dashboards/ip_pharmacy/ip_pharmacy.html')

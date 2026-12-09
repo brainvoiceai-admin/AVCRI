@@ -22,7 +22,7 @@
                 {% if object %}Edit Prescription Time{% else %}Add New Prescription Time{% endif %}
             </h2>
             <div>
-                <a href="{% url 'prestime_manage' %}" class="btn btn-secondary">
+                <a href="{% if return_url %}{{ return_url }}{% else %}{% url 'prestime_manage' %}{% endif %}" class="btn btn-secondary">
                     <i class="fas fa-arrow-left me-2"></i>Back to List
                 </a>
             </div>
@@ -39,6 +39,7 @@
 
         <form method="post" class="needs-validation" novalidate>
             {% csrf_token %}
+            {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
             
             <div class="row">
                 <!-- Prescription Time Information -->
@@ -128,7 +129,7 @@
             <div class="row mt-4">
                 <div class="col-12">
                     <div class="d-flex justify-content-between">
-                        <a href="{% url 'prestime_manage' %}" class="btn btn-outline-secondary">
+                        <a href="{% if return_url %}{{ return_url }}{% else %}{% url 'prestime_manage' %}{% endif %}" class="btn btn-outline-secondary">
                             <i class="fas fa-times me-2"></i>Cancel
                         </a>
                         <div>
@@ -137,7 +138,7 @@
                                 {% if object %}Update Time Slot{% else %}Create Time Slot{% endif %}
                             </button>
                             {% if object %}
-                            <a href="{% url 'prestime_delete' object.pk %}" 
+                            <a href="{% url 'prestime_delete' object.pk %}{% if next_url %}?next={{ next_url|urlencode }}{% endif %}" 
                                class="btn btn-outline-danger"
                                onclick="return confirm('Are you sure you want to delete this prescription time?')">
                                 <i class="fas fa-trash me-2"></i>Delete

@@ -23,7 +23,7 @@
                 {% if object %}Edit Treatment Room{% else %}Add New Treatment Room{% endif %}
             </h2>
             <div>
-                <a href="{% url 'treatment_room_master_manage' %}" class="btn btn-secondary">
+                <a href="{% if return_url %}{{ return_url }}{% else %}{% url 'treatment_room_master_manage' %}{% endif %}" class="btn btn-secondary">
                     <i class="fas fa-arrow-left me-2"></i>Back to Treatment Rooms
                 </a>
             </div>
@@ -49,6 +49,7 @@
                     <div class="card-body">
                         <form method="post">
                             {% csrf_token %}
+                            {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
 
                             <div class="row">
                                 <div class="col-md-6 mb-3">
@@ -173,7 +174,7 @@
                             </div>
 
                             <div class="d-flex justify-content-between">
-                                <a href="{% url 'treatment_room_master_manage' %}" class="btn btn-secondary">
+                                <a href="{% if return_url %}{{ return_url }}{% else %}{% url 'treatment_room_master_manage' %}{% endif %}" class="btn btn-secondary">
                                     <i class="fas fa-times me-2"></i>Cancel
                                 </a>
                                 <button type="submit" class="btn btn-primary">

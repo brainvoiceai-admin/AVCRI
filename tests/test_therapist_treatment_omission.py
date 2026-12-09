@@ -23,7 +23,7 @@ from masters.models import (
     can_approve_treatment_omission,
     TherapistOmissionRequestGroup, group_omissions_by_request
 )
-from authentication.models import CustomUser
+from authentication.models import CustomUser, Module, Role
 from final_allocation import allocate_therapists, create_therapist_booking_safe
 import reshedule
 from Sheduling.availability_views import get_available_therapists_api
@@ -102,6 +102,21 @@ class TestTherapistTreatmentOmission(TestCase):
         )
 
         # Users for permissions
+        th_master_mod, _ = Module.objects.get_or_create(
+            name="therapist_master_manage",
+            defaults={
+                "display_name": "Therapist Master",
+                "url_name": "therapist_master_manage",
+                "url_path": "/Masters/therapists/",
+                "is_active": True,
+            },
+        )
+        admin_role, _ = Role.objects.get_or_create(
+            name="admin",
+            defaults={"display_name": "Admin", "is_active": True},
+        )
+        admin_role.modules.add(th_master_mod)
+
         self.admin_user = CustomUser.objects.create_user(
             username="admin_gm",
             email="admin@hospital.com",

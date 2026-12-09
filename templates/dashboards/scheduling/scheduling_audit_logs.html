@@ -459,11 +459,13 @@
                         Complete history of emergency therapist replacements and scheduling modifications with mandatory reasons.
                     </div>
                 </div>
+                {% if can_access_scheduling %}
                 <div class="audit-header-actions">
                     <a href="{% url 'scheduling_dashboard' %}" class="btn btn-outline" style="padding: 10px 18px; display: inline-flex; align-items: center; gap: 8px; height: 40px; font-weight: 600;">
                         <i class="fas fa-arrow-left"></i> Back to Scheduling
                     </a>
                 </div>
+                {% endif %}
             </header>
 
             <!-- Top Summary Stats -->

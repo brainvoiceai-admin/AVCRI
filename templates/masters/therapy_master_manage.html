@@ -22,6 +22,9 @@
         <div class="d-flex justify-content-between align-items-center mb-4">
             <h2><i class="fas fa-spa text-primary"></i> Therapy Master Management</h2>
             <div>
+                <a href="{% url 'export_master_excel' 'therapy' %}" class="btn btn-outline-success">
+                    <i class="fas fa-file-excel me-2"></i>Download Excel
+                </a>
                 <button type="button" class="btn btn-info" data-bs-toggle="modal" data-bs-target="#bulkUploadModal">
                     <i class="fas fa-file-excel me-2"></i>Bulk Upload Excel
                 </button>
@@ -47,41 +50,103 @@
         <div class="card mb-4">
             <div class="card-body">
                 <form method="get" action="{% url 'therapy_master_manage' %}" id="filterForm">
-                    <div class="row">
-                        <div class="col-md-4">
-                            <input type="text" class="form-control" name="search" id="searchInput"
-                                placeholder="Search therapies..." value="{{ search }}">
-                        </div>
+                    <div class="row g-2 align-items-end">
                         <div class="col-md-3">
+                            <label for="searchInput" class="form-label small text-muted mb-1">Search</label>
+                            <input type="text" class="form-control" name="search" id="searchInput"
+                                placeholder="Code, name, group, duration..." value="{{ search }}">
+                        </div>
+                        <div class="col-md-2">
+                            <label for="statusFilter" class="form-label small text-muted mb-1">Status</label>
                             <select class="form-select" name="status" id="statusFilter">
                                 <option value="">All Status</option>
-                                <option value="active" {% if status_filter == 'active' %}selected{% endif %}>Active
-                                </option>
-                                <option value="inactive" {% if status_filter == 'inactive' %}selected{% endif %}>Inactive
-                                </option>
-                            </select>
-                        </div>
-                        <div class="col-md-3">
-                            <select class="form-select" name="category" id="categoryFilter">
-                                <option value="">All Categories</option>
-                                <option value="Medium" {% if category_filter == 'Medium' %}selected{% endif %}>Medium
-                                </option>
-                                <option value="Hard" {% if category_filter == 'Hard' %}selected{% endif %}>Hard</option>
-                                <option value="Easy" {% if category_filter == 'Easy' %}selected{% endif %}>Easy</option>
+                                <option value="active" {% if status_filter == 'active' %}selected{% endif %}>Active</option>
+                                <option value="inactive" {% if status_filter == 'inactive' %}selected{% endif %}>Inactive</option>
                             </select>
                         </div>
                         <div class="col-md-2">
-                            <button type="submit" class="btn btn-primary w-100" id="filterButton">
-                                <i class="fas fa-search"></i> Filter
-                            </button>
+                            <label for="categoryFilter" class="form-label small text-muted mb-1">Category</label>
+                            <select class="form-select" name="category" id="categoryFilter">
+                                <option value="">All Categories</option>
+                                <option value="Easy" {% if category_filter == 'Easy' %}selected{% endif %}>Easy</option>
+                                <option value="Medium" {% if category_filter == 'Medium' %}selected{% endif %}>Medium</option>
+                                <option value="Hard" {% if category_filter == 'Hard' %}selected{% endif %}>Hard</option>
+                            </select>
                         </div>
-                    </div>
-                    <div class="row mt-2">
-                        <div class="col-md-12">
-                            <a href="{% url 'therapy_master_manage' %}" class="btn btn-outline-secondary btn-sm"
-                                id="clearFilters">
-                                <i class="fas fa-times"></i> Clear Filters
-                            </a>
+                        <div class="col-md-3">
+                            <label for="therapyGroupFilter" class="form-label small text-muted mb-1">Therapy Group</label>
+                            <select class="form-select" name="therapy_group" id="therapyGroupFilter">
+                                <option value="">All Groups</option>
+                                <option value="none" {% if therapy_group_filter == 'none' %}selected{% endif %}>No Group Assigned</option>
+                                {% for grp in therapy_groups %}
+                                <option value="{{ grp.id }}" {% if therapy_group_filter == grp.id|stringformat:"s" %}selected{% endif %}>{{ grp.name }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <label for="patientTypeFilter" class="form-label small text-muted mb-1">Patient Type</label>
+                            <select class="form-select" name="patient_type" id="patientTypeFilter">
+                                <option value="">All (IP &amp; OP)</option>
+                                <option value="IP" {% if patient_type_filter == 'IP' %}selected{% endif %}>IP (Inpatient)</option>
+                                <option value="OP" {% if patient_type_filter == 'OP' %}selected{% endif %}>OP (Outpatient)</option>
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <label for="bathingFilter" class="form-label small text-muted mb-1">Bathing Required</label>
+                            <select class="form-select" name="bathing" id="bathingFilter">
+                                <option value="">All</option>
+                                <option value="Yes" {% if bathing_filter == 'Yes' %}selected{% endif %}>Yes</option>
+                                <option value="No" {% if bathing_filter == 'No' %}selected{% endif %}>No</option>
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <label for="roomRequiredFilter" class="form-label small text-muted mb-1">Room Required</label>
+                            <select class="form-select" name="room_required" id="roomRequiredFilter">
+                                <option value="">All</option>
+                                <option value="Yes" {% if room_required_filter == 'Yes' %}selected{% endif %}>Yes</option>
+                                <option value="No" {% if room_required_filter == 'No' %}selected{% endif %}>No</option>
+                            </select>
+                        </div>
+                        <div class="col-md-3">
+                            <label for="specialTypeFilter" class="form-label small text-muted mb-1">Special Type</label>
+                            <select class="form-select" name="special_type" id="specialTypeFilter">
+                                <option value="">All Types</option>
+                                <option value="steam" {% if special_type_filter == 'steam' %}selected{% endif %}>Steam Therapy</option>
+                                <option value="vamanam" {% if special_type_filter == 'vamanam' %}selected{% endif %}>Vamanam</option>
+                                <option value="vasthi" {% if special_type_filter == 'vasthi' %}selected{% endif %}>Vasthi</option>
+                                <option value="dhara_pizhichil" {% if special_type_filter == 'dhara_pizhichil' %}selected{% endif %}>Dhara &amp; Pizhichil</option>
+                                <option value="regular" {% if special_type_filter == 'regular' %}selected{% endif %}>Regular (Non-Special)</option>
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <label for="sortFilter" class="form-label small text-muted mb-1">Sort By</label>
+                            <select class="form-select" name="sort" id="sortFilter">
+                                <option value="name_asc" {% if sort_filter == 'name_asc' or not sort_filter %}selected{% endif %}>Name (A–Z)</option>
+                                <option value="name_desc" {% if sort_filter == 'name_desc' %}selected{% endif %}>Name (Z–A)</option>
+                                <option value="code_asc" {% if sort_filter == 'code_asc' %}selected{% endif %}>Code</option>
+                                <option value="cost_asc" {% if sort_filter == 'cost_asc' %}selected{% endif %}>Cost (Low–High)</option>
+                                <option value="cost_desc" {% if sort_filter == 'cost_desc' %}selected{% endif %}>Cost (High–Low)</option>
+                                <option value="newest" {% if sort_filter == 'newest' %}selected{% endif %}>Newest First</option>
+                            </select>
+                        </div>
+                        <div class="col-md-1">
+                            <label for="perPageFilter" class="form-label small text-muted mb-1">Rows</label>
+                            <select class="form-select" name="per_page" id="perPageFilter">
+                                {% for sz in per_page_choices %}
+                                <option value="{{ sz }}" {% if per_page == sz %}selected{% endif %}>{{ sz }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <div class="d-flex gap-2">
+                                <button type="submit" class="btn btn-primary flex-grow-1" id="filterButton">
+                                    <i class="fas fa-search me-1"></i>Filter
+                                </button>
+                                <a href="{% url 'therapy_master_manage' %}" class="btn btn-outline-secondary"
+                                    id="clearFilters" title="Clear Filters">
+                                    <i class="fas fa-times"></i>
+                                </a>
+                            </div>
                         </div>
                     </div>
                 </form>
@@ -192,7 +257,7 @@
                                 </td>
                                 <td>
                                     <div class="btn-group" role="group">
-                                        <a href="{% url 'therapy_master_update' therapy.pk %}"
+                                        <a href="{% url 'therapy_master_update' therapy.pk %}?next={{ current_list_url|urlencode }}"
                                             class="btn btn-sm btn-outline-primary" title="Edit">
                                             <i class="fas fa-edit"></i>
                                         </a>
@@ -209,20 +274,20 @@
                                             <i class="fas fa-spa"></i>
                                         </a>
                                         {% if therapy.is_active %}
-                                        <a href="{% url 'therapy_master_disable' therapy.pk %}"
+                                        <a href="{% url 'therapy_master_disable' therapy.pk %}?next={{ current_list_url|urlencode }}"
                                            class="btn btn-sm btn-outline-warning"
                                            title="Disable"
                                            onclick="return confirm('Are you sure you want to disable {{ therapy.therapy_name }}?');">
                                             <i class="fas fa-ban"></i>
                                         </a>
                                         {% else %}
-                                        <a href="{% url 'therapy_master_enable' therapy.pk %}"
+                                        <a href="{% url 'therapy_master_enable' therapy.pk %}?next={{ current_list_url|urlencode }}"
                                            class="btn btn-sm btn-outline-success"
                                            title="Enable">
                                             <i class="fas fa-check"></i>
                                         </a>
                                         {% endif %}
-                                        <a href="{% url 'therapy_master_delete' therapy.pk %}"
+                                        <a href="{% url 'therapy_master_delete' therapy.pk %}?next={{ current_list_url|urlencode }}"
                                             class="btn btn-sm btn-outline-danger"
                                             onclick="return confirm('Are you sure you want to delete {{ therapy.therapy_name }}?')">
                                             <i class="fas fa-trash"></i>
@@ -254,12 +319,12 @@
                 {% if page_obj.has_previous %}
                 <li class="page-item">
                     <a class="page-link"
-                        href="?page=1{% if search %}&search={{ search }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}{% if category_filter %}&category={{ category_filter }}{% endif %}">&laquo;
+                        href="?page=1{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">&laquo;
                         First</a>
                 </li>
                 <li class="page-item">
                     <a class="page-link"
-                        href="?page={{ page_obj.previous_page_number }}{% if search %}&search={{ search }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}{% if category_filter %}&category={{ category_filter }}{% endif %}">Previous</a>
+                        href="?page={{ page_obj.previous_page_number }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Previous</a>
                 </li>
                 {% endif %}
 
@@ -272,11 +337,11 @@
                 {% if page_obj.has_next %}
                 <li class="page-item">
                     <a class="page-link"
-                        href="?page={{ page_obj.next_page_number }}{% if search %}&search={{ search }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}{% if category_filter %}&category={{ category_filter }}{% endif %}">Next</a>
+                        href="?page={{ page_obj.next_page_number }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Next</a>
                 </li>
                 <li class="page-item">
                     <a class="page-link"
-                        href="?page={{ page_obj.paginator.num_pages }}{% if search %}&search={{ search }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}{% if category_filter %}&category={{ category_filter }}{% endif %}">Last
+                        href="?page={{ page_obj.paginator.num_pages }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Last
                         &raquo;</a>
                 </li>
                 {% endif %}

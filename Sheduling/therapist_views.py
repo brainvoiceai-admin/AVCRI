@@ -18,7 +18,7 @@ from .models import (
 )
 from Patient.models import Therapist, TreatmentRoom, TimeSlot, TherapyDetails
 from authentication.models import CustomUser
-from authentication.decorators import super_admin_required
+from authentication.decorators import module_access_required
 from masters.models import TherapyMaster, TherapistMaster
 
 
@@ -375,10 +375,12 @@ def get_therapist_sessions_by_date_api(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
-@super_admin_required
+@login_required
+@module_access_required('therapist_difficulty_dashboard')
 def therapist_difficulty_dashboard(request):
     """
-    Render dashboard for super admins to view therapist workload split by therapy difficulty.
+    Render dashboard to view therapist workload split by therapy difficulty.
+    Accessible to super admins and any role granted the `therapist_difficulty_dashboard` module.
     """
     date_param = request.GET.get('date')
     if date_param:
@@ -396,7 +398,8 @@ def therapist_difficulty_dashboard(request):
     return render(request, 'dashboards/superadmin/therapist_difficulty_dashboard.html', context)
 
 
-@super_admin_required
+@login_required
+@module_access_required('therapist_difficulty_dashboard')
 @require_http_methods(["GET"])
 def get_therapist_difficulty_data(request):
     """

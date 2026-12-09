@@ -168,7 +168,13 @@ class CustomUser(AbstractUser):
         except (Role.DoesNotExist, Role.MultipleObjectsReturned):
             # Fall back to hardcoded mapping if no Role object exists or multiple found
             module_mapping = {
-                "doctor": ["add_therapy", "add_prescription"],
+                "doctor": [
+                    "add_therapy",
+                    "add_prescription",
+                    "doctor_patients_vip_repeated",
+                    "scheduling_preferred_therapists",
+                    "scheduling_audit_logs",
+                ],
                 "therapist": ["therapy_schedule"],
                 "therapist_hod": ["therapy_schedule", "master_tables"],
                 "patient": ["patient_profiles", "patient_dashboard", "patient_feedback"],
@@ -176,8 +182,21 @@ class CustomUser(AbstractUser):
                 "ip_pharmacy_staff": ["ip_pharmacy", "procurement_dashboard"],
                 "hr": ["hr_dashboard"],
                 "housekeeping_staff": ["housekeeping"],
-                "scheduling_staff": ["scheduling_dashboard","prescription_scheduling"],
-                "admin": ["user_management", "demand_prediction", "audit_log", "master_tables"],
+                "scheduling_staff": [
+                    "scheduling_dashboard",
+                    "prescription_scheduling",
+                    "scheduling_preferred_therapists",
+                    "scheduling_audit_logs",
+                ],
+                "admin": [
+                    "user_management",
+                    "demand_prediction",
+                    "audit_log",
+                    "master_tables",
+                    "doctor_patients_vip_repeated",
+                    "scheduling_preferred_therapists",
+                    "scheduling_audit_logs",
+                ],
             }
             
             accessible_modules = module_mapping.get(self.role, [])
@@ -199,9 +218,11 @@ class CustomUser(AbstractUser):
                 raise ValidationError({'mobile': 'A user with this mobile number already exists.'})
     
     def has_module_access(self, module_name):
-        """Check if user has access to a specific module"""
+        """Check if user has access to a specific module (case-insensitive)."""
+        if not module_name:
+            return False
         accessible_modules = self.get_accessible_modules()
-        return accessible_modules.filter(name=module_name).exists()
+        return accessible_modules.filter(name__iexact=module_name).exists()
 
 class AuditLog(models.Model):
     """Model to track system audit logs"""
