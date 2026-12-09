@@ -42,26 +42,60 @@
         <div class="card mb-4">
             <div class="card-body">
                 <form method="get" action="{% url 'shift_master_manage' %}" id="filterForm">
-                    <div class="row">
-                        <div class="col-md-4">
-                            <input type="text" class="form-control" name="search" placeholder="Search shifts..."
+                    <div class="row g-2 align-items-end">
+                        <div class="col-md-3">
+                            <label for="searchInput" class="form-label small text-muted mb-1">Search</label>
+                            <input type="text" class="form-control" name="search" id="searchInput" placeholder="Search shifts..."
                                 value="{{ search|default:'' }}">
                         </div>
-                        <div class="col-md-3">
-                            <select class="form-select" name="status">
+                        <div class="col-md-2">
+                            <label for="statusFilter" class="form-label small text-muted mb-1">Status</label>
+                            <select class="form-select" name="status" id="statusFilter">
                                 <option value="">All Status</option>
                                 <option value="active" {% if status_filter == 'active' %}selected{% endif %}>Active</option>
                                 <option value="inactive" {% if status_filter == 'inactive' %}selected{% endif %}>Inactive</option>
                             </select>
                         </div>
-                        <div class="col-md-3">
-                            <button type="submit" class="btn btn-primary w-100">
-                                <i class="fas fa-search"></i> Filter
-                            </button>
+                        <div class="col-md-2">
+                            <label for="slotFilter" class="form-label small text-muted mb-1">Contains Slot</label>
+                            <select class="form-select" name="slot" id="slotFilter">
+                                <option value="">All Slots</option>
+                                {% for sl in all_slots %}
+                                <option value="{{ sl.id }}" {% if slot_filter == sl.id|stringformat:"s" %}selected{% endif %}>Slot {{ sl.slot_number }} ({{ sl.slot_time|time:"h:i A" }})</option>
+                                {% endfor %}
+                            </select>
                         </div>
                         <div class="col-md-2">
-                            <a href="{% url 'shift_master_manage' %}" class="btn btn-outline-secondary w-100">
-                                <i class="fas fa-times"></i> Clear
+                            <label for="hasSlotsFilter" class="form-label small text-muted mb-1">Slots Assigned</label>
+                            <select class="form-select" name="has_slots" id="hasSlotsFilter">
+                                <option value="">All</option>
+                                <option value="yes" {% if has_slots_filter == 'yes' %}selected{% endif %}>Has Slots</option>
+                                <option value="no" {% if has_slots_filter == 'no' %}selected{% endif %}>No Slots</option>
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <label for="sortFilter" class="form-label small text-muted mb-1">Sort By</label>
+                            <select class="form-select" name="sort" id="sortFilter">
+                                <option value="name_asc" {% if sort_filter == 'name_asc' or not sort_filter %}selected{% endif %}>Name (A–Z)</option>
+                                <option value="name_desc" {% if sort_filter == 'name_desc' %}selected{% endif %}>Name (Z–A)</option>
+                                <option value="newest" {% if sort_filter == 'newest' %}selected{% endif %}>Newest First</option>
+                                <option value="oldest" {% if sort_filter == 'oldest' %}selected{% endif %}>Oldest First</option>
+                            </select>
+                        </div>
+                        <div class="col-md-1">
+                            <label for="perPageFilter" class="form-label small text-muted mb-1">Rows</label>
+                            <select class="form-select" name="per_page" id="perPageFilter">
+                                {% for sz in per_page_choices %}
+                                <option value="{{ sz }}" {% if per_page == sz %}selected{% endif %}>{{ sz }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-md-12 d-flex gap-2 mt-2">
+                            <button type="submit" class="btn btn-primary btn-sm px-3" id="filterButton">
+                                <i class="fas fa-search me-1"></i>Filter
+                            </button>
+                            <a href="{% url 'shift_master_manage' %}" class="btn btn-outline-secondary btn-sm px-3" id="clearFilters">
+                                <i class="fas fa-times me-1"></i>Clear
                             </a>
                         </div>
                     </div>
@@ -103,25 +137,25 @@
                                 <td><small class="text-muted">{{ shift.created_at|date:"d/m/Y" }}</small></td>
                                 <td>
                                     <div class="btn-group" role="group">
-                                        <a href="{% url 'shift_master_update' shift.pk %}" class="btn btn-sm btn-outline-primary" title="Edit">
+                                        <a href="{% url 'shift_master_update' shift.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-primary" title="Edit">
                                             <i class="fas fa-edit"></i>
                                         </a>
-                                        <a href="{% url 'shift_assign_slots' shift.pk %}" class="btn btn-sm btn-outline-info" title="Assign Slot Times">
+                                        <a href="{% url 'shift_assign_slots' shift.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-info" title="Assign Slot Times">
                                             <i class="fas fa-clock"></i>
                                         </a>
                                         {% if shift.is_active %}
-                                        <a href="{% url 'shift_master_disable' shift.pk %}" class="btn btn-sm btn-outline-warning"
+                                        <a href="{% url 'shift_master_disable' shift.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-warning"
                                            title="Disable"
                                            onclick="return confirm('Are you sure you want to disable shift {{ shift.shift_name }}?');">
                                             <i class="fas fa-ban"></i>
                                         </a>
                                         {% else %}
-                                        <a href="{% url 'shift_master_enable' shift.pk %}" class="btn btn-sm btn-outline-success"
+                                        <a href="{% url 'shift_master_enable' shift.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-success"
                                            title="Enable">
                                             <i class="fas fa-check"></i>
                                         </a>
                                         {% endif %}
-                                        <a href="{% url 'shift_master_delete' shift.pk %}" class="btn btn-sm btn-outline-danger"
+                                        <a href="{% url 'shift_master_delete' shift.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-danger"
                                            title="Delete"
                                            onclick="return confirm('Are you sure you want to delete shift {{ shift.shift_name }}?');">
                                             <i class="fas fa-trash"></i>
@@ -140,6 +174,33 @@
                     </table>
                 </div>
             </div>
+            {% if is_paginated %}
+            <div class="card-footer">
+                <nav aria-label="Page navigation">
+                    <ul class="pagination justify-content-center mb-0">
+                        {% if page_obj.has_previous %}
+                        <li class="page-item">
+                            <a class="page-link" href="?page=1{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">&laquo; First</a>
+                        </li>
+                        <li class="page-item">
+                            <a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Previous</a>
+                        </li>
+                        {% endif %}
+                        <li class="page-item active">
+                            <span class="page-link">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+                        </li>
+                        {% if page_obj.has_next %}
+                        <li class="page-item">
+                            <a class="page-link" href="?page={{ page_obj.next_page_number }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Next</a>
+                        </li>
+                        <li class="page-item">
+                            <a class="page-link" href="?page={{ page_obj.paginator.num_pages }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Last &raquo;</a>
+                        </li>
+                        {% endif %}
+                    </ul>
+                </nav>
+            </div>
+            {% endif %}
         </div>
     </div>
 

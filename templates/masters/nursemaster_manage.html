@@ -97,31 +97,58 @@
         <div class="card mb-4">
             <div class="card-body">
                 <form method="get" action="{% url 'nursemaster_manage' %}" id="filterForm">
-                    <div class="row">
-                        <div class="col-md-5">
+                    <div class="row g-2 align-items-end">
+                        <div class="col-md-3">
+                            <label for="searchInput" class="form-label small text-muted mb-1">Search</label>
                             <input type="text" class="form-control" name="search" id="searchInput"
-                                placeholder="Search by nurse code, name, or designation..."
+                                placeholder="Code, name, designation..."
                                 value="{{ search|default:'' }}">
                         </div>
-                        <div class="col-md-3">
+                        <div class="col-md-2">
+                            <label for="statusFilter" class="form-label small text-muted mb-1">Status</label>
                             <select class="form-select" name="status" id="statusFilter">
                                 <option value="">All Status</option>
-                                <option value="active" {% if status_filter == 'active' %}selected{% endif %}>Active
-                                </option>
-                                <option value="inactive" {% if status_filter == 'inactive' %}selected{% endif %}>Inactive
-                                </option>
+                                <option value="active" {% if status_filter == 'active' %}selected{% endif %}>Active</option>
+                                <option value="inactive" {% if status_filter == 'inactive' %}selected{% endif %}>Inactive</option>
                             </select>
                         </div>
                         <div class="col-md-2">
-                            <button type="submit" class="btn btn-primary w-100" id="filterButton">
-                                <i class="fas fa-search me-1"></i>Filter
-                            </button>
+                            <label for="designationFilter" class="form-label small text-muted mb-1">Designation</label>
+                            <select class="form-select" name="designation" id="designationFilter">
+                                <option value="">All Designations</option>
+                                {% for desig in designations %}
+                                <option value="{{ desig }}" {% if designation_filter == desig %}selected{% endif %}>{{ desig }}</option>
+                                {% endfor %}
+                            </select>
                         </div>
                         <div class="col-md-2">
-                            <a href="{% url 'nursemaster_manage' %}" class="btn btn-outline-secondary w-100"
-                                id="clearFilters">
-                                <i class="fas fa-times me-1"></i>Clear
-                            </a>
+                            <label for="sortFilter" class="form-label small text-muted mb-1">Sort By</label>
+                            <select class="form-select" name="sort" id="sortFilter">
+                                <option value="code_asc" {% if sort_filter == 'code_asc' or not sort_filter %}selected{% endif %}>Code</option>
+                                <option value="name_asc" {% if sort_filter == 'name_asc' %}selected{% endif %}>Name (A–Z)</option>
+                                <option value="name_desc" {% if sort_filter == 'name_desc' %}selected{% endif %}>Name (Z–A)</option>
+                                <option value="designation_asc" {% if sort_filter == 'designation_asc' %}selected{% endif %}>Designation</option>
+                                <option value="newest" {% if sort_filter == 'newest' %}selected{% endif %}>Newest First</option>
+                            </select>
+                        </div>
+                        <div class="col-md-1">
+                            <label for="perPageFilter" class="form-label small text-muted mb-1">Rows</label>
+                            <select class="form-select" name="per_page" id="perPageFilter">
+                                {% for sz in per_page_choices %}
+                                <option value="{{ sz }}" {% if per_page == sz %}selected{% endif %}>{{ sz }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <div class="d-flex gap-2">
+                                <button type="submit" class="btn btn-primary flex-grow-1" id="filterButton">
+                                    <i class="fas fa-search me-1"></i>Filter
+                                </button>
+                                <a href="{% url 'nursemaster_manage' %}" class="btn btn-outline-secondary"
+                                    id="clearFilters" title="Clear Filters">
+                                    <i class="fas fa-times"></i>
+                                </a>
+                            </div>
                         </div>
                     </div>
                 </form>
@@ -167,27 +194,27 @@
                                 <td>
                                     <div class="btn-group" role="group">
                                         {# Edit Action #}
-                                        <a href="{% url 'nursemaster_update' pk=nurse.pk %}"
+                                        <a href="{% url 'nursemaster_update' pk=nurse.pk %}?next={{ current_list_url|urlencode }}"
                                             class="btn btn-sm btn-outline-primary" title="Edit">
                                             <i class="fas fa-edit"></i>
                                         </a>
 
                                         {# Enable/Disable Action #}
                                         {% if nurse.is_active %}
-                                        <a href="{% url 'nursemaster_disable' pk=nurse.pk %}"
+                                        <a href="{% url 'nursemaster_disable' pk=nurse.pk %}?next={{ current_list_url|urlencode }}"
                                             class="btn btn-sm btn-outline-warning" title="Disable"
                                             onclick="return confirm('Are you sure you want to disable {{ nurse.nurse_code }}?');">
                                             <i class="fas fa-ban"></i>
                                         </a>
                                         {% else %}
-                                        <a href="{% url 'nursemaster_enable' pk=nurse.pk %}"
+                                        <a href="{% url 'nursemaster_enable' pk=nurse.pk %}?next={{ current_list_url|urlencode }}"
                                             class="btn btn-sm btn-outline-success" title="Enable">
                                             <i class="fas fa-check"></i>
                                         </a>
                                         {% endif %}
 
                                         {# Delete Action #}
-                                        <a href="{% url 'nursemaster_delete' pk=nurse.pk %}"
+                                        <a href="{% url 'nursemaster_delete' pk=nurse.pk %}?next={{ current_list_url|urlencode }}"
                                             class="btn btn-sm btn-outline-danger" title="Delete"
                                             onclick="return confirm('Are you sure you want to DELETE {{ nurse.nurse_code }} - {{ nurse.nurse_name }}? This action cannot be undone.');">
                                             <i class="fas fa-trash"></i>
@@ -213,10 +240,10 @@
             <ul class="pagination justify-content-center">
                 {% if page_obj.has_previous %}
                 <li class="page-item">
-                    <a class="page-link" href="?page=1">&laquo; First</a>
+                    <a class="page-link" href="?page=1{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">&laquo; First</a>
                 </li>
                 <li class="page-item">
-                    <a class="page-link" href="?page={{ page_obj.previous_page_number }}">Previous</a>
+                    <a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Previous</a>
                 </li>
                 {% endif %}
 
@@ -228,10 +255,10 @@
 
                 {% if page_obj.has_next %}
                 <li class="page-item">
-                    <a class="page-link" href="?page={{ page_obj.next_page_number }}">Next</a>
+                    <a class="page-link" href="?page={{ page_obj.next_page_number }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Next</a>
                 </li>
                 <li class="page-item">
-                    <a class="page-link" href="?page={{ page_obj.paginator.num_pages }}">Last &raquo;</a>
+                    <a class="page-link" href="?page={{ page_obj.paginator.num_pages }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Last &raquo;</a>
                 </li>
                 {% endif %}
             </ul>

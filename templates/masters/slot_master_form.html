@@ -25,7 +25,7 @@
                 {% if object %}Edit Time Slot{% else %}Add New Time Slot{% endif %}
             </h2>
             <div>
-                <a href="{% url 'slot_master_manage' %}" class="btn btn-secondary">
+                <a href="{% if return_url %}{{ return_url }}{% else %}{% url 'slot_master_manage' %}{% endif %}" class="btn btn-secondary">
                     <i class="fas fa-arrow-left me-2"></i>Back to Slots
                 </a>
             </div>
@@ -51,6 +51,7 @@
                     <div class="card-body">
                         <form method="post" class="needs-validation" novalidate>
                             {% csrf_token %}
+                            {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
 
                             <div class="row">
                                 <div class="col-md-6 mb-3">
@@ -159,7 +160,7 @@
                             </div>
 
                             <div class="d-flex justify-content-between mt-4">
-                                <a href="{% url 'slot_master_manage' %}" class="btn btn-outline-secondary">
+                                <a href="{% if return_url %}{{ return_url }}{% else %}{% url 'slot_master_manage' %}{% endif %}" class="btn btn-outline-secondary">
                                     <i class="fas fa-times me-2"></i>Cancel
                                 </a>
                                 <button type="submit" class="btn btn-success">

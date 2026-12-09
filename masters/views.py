@@ -31,7 +31,13 @@ import pandas as pd
 from datetime import datetime
 from io import BytesIO
 from django.db import transaction, connection
-from django.db.models import Max
+from django.db.models import Max, Exists, OuterRef
+from .list_helpers import (
+    MasterListQueryMixin,
+    MasterReturnUrlMixin,
+    get_safe_master_return_url,
+    redirect_back_to_master,
+)
 
 
 def _log_master_audit(request, action, object_type, object_id, description, additional_data=None):
@@ -493,7 +499,7 @@ def delete_master_item(request, item_id):
 # Class-based views for master management
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('procured_manage', 'master_tables'), name='dispatch')
-class ProcuredManagementView(ListView):
+class ProcuredManagementView(MasterListQueryMixin, ListView):
     model = Procured
     template_name = 'masters/procured_manage.html'
     context_object_name = 'procured_list'
@@ -515,9 +521,23 @@ class ProcuredManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        # If status is empty, show all (no filter applied)
-        
-        return queryset.order_by('name')
+
+        # Usage filter (linked to ItemMaster)
+        usage = self.request.GET.get('usage', '').strip().lower()
+        if usage in ('used', 'unused'):
+            linked = Exists(ItemMaster.objects.filter(procured_from=OuterRef('pk')))
+            queryset = queryset.annotate(_is_used=linked).filter(_is_used=(usage == 'used'))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+                'oldest': ('created_at', 'name'),
+            },
+            ('name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -527,6 +547,7 @@ class ProcuredManagementView(ListView):
         context['optional_fields'] = ['is_active']
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['usage_filter'] = self.request.GET.get('usage', '')
         return context
     
     def post(self, request, *args, **kwargs):
@@ -548,11 +569,11 @@ class ProcuredManagementView(ListView):
         else:
             messages.error(request, 'Name is required.')
         
-        return redirect('procured_manage')
+        return redirect_back_to_master(request, 'procured_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('procured_manage', 'master_tables'), name='dispatch')
-class ProcuredUpdateView(UpdateView):
+class ProcuredUpdateView(MasterReturnUrlMixin, UpdateView):
     model = Procured
     fields = ['name', 'is_active']
     template_name = 'masters/procured_form.html'
@@ -572,7 +593,7 @@ def procured_delete(request, pk):
     procured.delete()
     _log_master_audit(request, 'delete', 'Procured', str(pk), f'Deleted Procured: {procured_name}')
     messages.success(request, f'Procurement source "{procured_name}" deleted successfully.')
-    return redirect('procured_manage')
+    return redirect_back_to_master(request, 'procured_manage')
 
 @login_required
 @_master_module_access('procured_manage', 'master_tables')
@@ -583,7 +604,7 @@ def procured_enable(request, pk):
     procured.save()
     _log_master_audit(request, 'update', 'Procured', str(pk), f'Enabled Procured: {procured.name}')
     messages.success(request, f'Procurement source "{procured.name}" enabled successfully.')
-    return redirect('procured_manage')
+    return redirect_back_to_master(request, 'procured_manage')
 
 @login_required
 @_master_module_access('procured_manage', 'master_tables')
@@ -594,11 +615,11 @@ def procured_disable(request, pk):
     procured.save()
     _log_master_audit(request, 'update', 'Procured', str(pk), f'Disabled Procured: {procured.name}')
     messages.success(request, f'Procurement source "{procured.name}" disabled successfully.')
-    return redirect('procured_manage')
+    return redirect_back_to_master(request, 'procured_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('oilclass_manage'), name='dispatch')
-class OilClassManagementView(ListView):
+class OilClassManagementView(MasterListQueryMixin, ListView):
     model = OilClass
     template_name = 'masters/oilclass_manage.html'
     context_object_name = 'oilclass_list'
@@ -622,7 +643,16 @@ class OilClassManagementView(ListView):
         if search:
             queryset = queryset.filter(name__icontains=search)
         
-        return queryset.order_by('name')
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+                'oldest': ('created_at', 'name'),
+            },
+            ('name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -650,11 +680,11 @@ class OilClassManagementView(ListView):
         else:
             messages.error(request, 'Name is required.')
         
-        return redirect('oilclass_manage')
+        return redirect_back_to_master(request, 'oilclass_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('oilclass_manage'), name='dispatch')
-class OilClassUpdateView(UpdateView):
+class OilClassUpdateView(MasterReturnUrlMixin, UpdateView):
     model = OilClass
     fields = ['name', 'is_active']
     template_name = 'masters/oilclass_form.html'
@@ -674,7 +704,7 @@ def oil_class_delete(request, pk):
     oil_class.delete()
     _log_master_audit(request, 'delete', 'OilClass', str(pk), f'Deleted OilClass: {oil_class_name}')
     messages.success(request, f'Oil class "{oil_class_name}" deleted successfully.')
-    return redirect('oilclass_manage')
+    return redirect_back_to_master(request, 'oilclass_manage')
 
 @login_required
 @_master_module_access('oilclass_manage')
@@ -685,7 +715,7 @@ def oil_class_enable(request, pk):
     oil_class.save()
     _log_master_audit(request, 'update', 'OilClass', str(pk), f'Enabled OilClass: {oil_class.name}')
     messages.success(request, f'Oil class "{oil_class.name}" enabled successfully.')
-    return redirect('oilclass_manage')
+    return redirect_back_to_master(request, 'oilclass_manage')
 
 @login_required
 @_master_module_access('oilclass_manage')
@@ -696,11 +726,11 @@ def oil_class_disable(request, pk):
     oil_class.save()
     _log_master_audit(request, 'update', 'OilClass', str(pk), f'Disabled OilClass: {oil_class.name}')
     messages.success(request, f'Oil class "{oil_class.name}" disabled successfully.')
-    return redirect('oilclass_manage')
+    return redirect_back_to_master(request, 'oilclass_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('usagetype_manage'), name='dispatch')
-class UsageTypeManagementView(ListView):
+class UsageTypeManagementView(MasterListQueryMixin, ListView):
     model = UsageType
     template_name = 'masters/usagetype_manage.html'
     context_object_name = 'usagetype_list'
@@ -732,7 +762,16 @@ class UsageTypeManagementView(ListView):
             queryset = queryset.filter(name__icontains=search)
         
         # Return ordered queryset
-        return queryset.order_by('name')
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+                'oldest': ('created_at', 'name'),
+            },
+            ('name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -760,11 +799,11 @@ class UsageTypeManagementView(ListView):
         else:
             messages.error(request, 'Name is required.')
         
-        return redirect('usagetype_manage')
+        return redirect_back_to_master(request, 'usagetype_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('usagetype_manage'), name='dispatch')
-class UsageTypeUpdateView(UpdateView):
+class UsageTypeUpdateView(MasterReturnUrlMixin, UpdateView):
     model = UsageType
     fields = ['name', 'is_active']
     template_name = 'masters/usagetype_form.html'
@@ -784,7 +823,7 @@ def usage_type_delete(request, pk):
     usage_type.delete()
     _log_master_audit(request, 'delete', 'UsageType', str(pk), f'Deleted UsageType: {usage_type_name}')
     messages.success(request, f'Usage type "{usage_type_name}" deleted successfully.')
-    return redirect('usagetype_manage')
+    return redirect_back_to_master(request, 'usagetype_manage')
 
 @login_required
 @_master_module_access('usagetype_manage')
@@ -795,7 +834,7 @@ def usage_type_enable(request, pk):
     usage_type.save()
     _log_master_audit(request, 'update', 'UsageType', str(pk), f'Enabled UsageType: {usage_type.name}')
     messages.success(request, f'Usage type "{usage_type.name}" enabled successfully.')
-    return redirect('usagetype_manage')
+    return redirect_back_to_master(request, 'usagetype_manage')
 
 @login_required
 @_master_module_access('usagetype_manage')
@@ -806,12 +845,12 @@ def usage_type_disable(request, pk):
     usage_type.save()
     _log_master_audit(request, 'update', 'UsageType', str(pk), f'Disabled UsageType: {usage_type.name}')
     messages.success(request, f'Usage type "{usage_type.name}" disabled successfully.')
-    return redirect('usagetype_manage')
+    return redirect_back_to_master(request, 'usagetype_manage')
 
 # Prescription Usage Management Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('prescription_usage_manage'), name='dispatch')
-class PrescriptionUsageManagementView(ListView):
+class PrescriptionUsageManagementView(MasterListQueryMixin, ListView):
     model = PrescriptionUsage
     template_name = 'masters/prescriptionusage_manage.html'
     context_object_name = 'prescriptionusage_list'
@@ -832,7 +871,17 @@ class PrescriptionUsageManagementView(ListView):
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
         
-        return queryset.order_by('order_no', 'name')
+        return self.apply_sort(
+            queryset,
+            {
+                'order_asc': ('order_no', 'name'),
+                'order_desc': ('-order_no', 'name'),
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+            },
+            ('order_no', 'name'),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -865,11 +914,11 @@ class PrescriptionUsageManagementView(ListView):
         else:
             messages.error(request, 'Name is required.')
         
-        return redirect('prescriptionusage_manage')
+        return redirect_back_to_master(request, 'prescriptionusage_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('prescription_usage_manage'), name='dispatch')
-class PrescriptionUsageUpdateView(UpdateView):
+class PrescriptionUsageUpdateView(MasterReturnUrlMixin, UpdateView):
     model = PrescriptionUsage
     fields = ['name', 'order_no', 'is_active']
     template_name = 'masters/prescriptionusage_form.html'
@@ -889,7 +938,7 @@ def prescription_usage_delete(request, pk):
     prescription_usage.delete()
     _log_master_audit(request, 'delete', 'PrescriptionUsage', str(pk), f'Deleted PrescriptionUsage: {prescription_usage_name}')
     messages.success(request, f'Prescription usage "{prescription_usage_name}" deleted successfully.')
-    return redirect('prescriptionusage_manage')
+    return redirect_back_to_master(request, 'prescriptionusage_manage')
 
 @login_required
 @_master_module_access('prescription_usage_manage')
@@ -900,7 +949,7 @@ def prescription_usage_enable(request, pk):
     prescription_usage.save()
     _log_master_audit(request, 'update', 'PrescriptionUsage', str(pk), f'Enabled PrescriptionUsage: {prescription_usage.name}')
     messages.success(request, f'Prescription usage "{prescription_usage.name}" enabled successfully.')
-    return redirect('prescriptionusage_manage')
+    return redirect_back_to_master(request, 'prescriptionusage_manage')
 
 @login_required
 @_master_module_access('prescription_usage_manage')
@@ -911,12 +960,12 @@ def prescription_usage_disable(request, pk):
     prescription_usage.save()
     _log_master_audit(request, 'update', 'PrescriptionUsage', str(pk), f'Disabled PrescriptionUsage: {prescription_usage.name}')
     messages.success(request, f'Prescription usage "{prescription_usage.name}" disabled successfully.')
-    return redirect('prescriptionusage_manage')
+    return redirect_back_to_master(request, 'prescriptionusage_manage')
 
 # Nurse Treatment Master Management Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('nursetreatment_manage'), name='dispatch')
-class NurseTreatmentMasterManagementView(ListView):
+class NurseTreatmentMasterManagementView(MasterListQueryMixin, ListView):
     model = NurseTreatmentMaster
     template_name = 'masters/nursetreatment_manage.html'
     context_object_name = 'nursetreatment_list'
@@ -939,8 +988,24 @@ class NurseTreatmentMasterManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        
-        return queryset.order_by('treatment_code')
+
+        # Nurses required filter
+        nurses_req = self.request.GET.get('nurses_required', '').strip()
+        if nurses_req.isdigit():
+            queryset = queryset.filter(number_of_nurse_required=int(nurses_req))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'code_asc': ('treatment_code',),
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'nurses_desc': ('-number_of_nurse_required', 'name'),
+                'nurses_asc': ('number_of_nurse_required', 'name'),
+                'newest': ('-created_at',),
+            },
+            ('treatment_code',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -950,11 +1015,17 @@ class NurseTreatmentMasterManagementView(ListView):
         context['optional_fields'] = ['number_of_nurse_required', 'is_active']
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['nurses_required_filter'] = self.request.GET.get('nurses_required', '')
+        context['nurses_required_choices'] = list(
+            NurseTreatmentMaster.objects.values_list('number_of_nurse_required', flat=True)
+            .distinct()
+            .order_by('number_of_nurse_required')
+        )
         return context
     
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('nursetreatment_manage'), name='dispatch')
-class NurseTreatmentMasterCreateView(CreateView):
+class NurseTreatmentMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = NurseTreatmentMaster
     fields = ['name', 'number_of_nurse_required', 'is_active']
     template_name = 'masters/nursetreatment_form.html'
@@ -994,11 +1065,11 @@ class NurseTreatmentMasterCreateView(CreateView):
         instance.save()
         _log_master_audit(self.request, 'create', 'NurseTreatmentMaster', str(instance.pk), f'Created NurseTreatmentMaster: {instance.name} ({treatment_code})')
         messages.success(self.request, f'Nurse treatment "{instance.name}" ({treatment_code}) created successfully.')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('nursetreatment_manage'), name='dispatch')
-class NurseTreatmentMasterUpdateView(UpdateView):
+class NurseTreatmentMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = NurseTreatmentMaster
     fields = ['name', 'number_of_nurse_required', 'is_active']
     template_name = 'masters/nursetreatment_form.html'
@@ -1018,7 +1089,7 @@ def nurse_treatment_delete(request, pk):
     treatment.delete()
     _log_master_audit(request, 'delete', 'NurseTreatmentMaster', str(pk), f'Deleted NurseTreatmentMaster: {treatment_name}')
     messages.success(request, f'Nurse treatment "{treatment_name}" deleted successfully.')
-    return redirect('nursetreatment_manage')
+    return redirect_back_to_master(request, 'nursetreatment_manage')
 
 @login_required
 @_master_module_access('nursetreatment_manage')
@@ -1029,7 +1100,7 @@ def nurse_treatment_enable(request, pk):
     treatment.save()
     _log_master_audit(request, 'update', 'NurseTreatmentMaster', str(pk), f'Enabled NurseTreatmentMaster: {treatment.treatment_code} - {treatment.name}')
     messages.success(request, f'Nurse treatment "{treatment.treatment_code} - {treatment.name}" enabled successfully.')
-    return redirect('nursetreatment_manage')
+    return redirect_back_to_master(request, 'nursetreatment_manage')
 
 @login_required
 @_master_module_access('nursetreatment_manage')
@@ -1040,12 +1111,12 @@ def nurse_treatment_disable(request, pk):
     treatment.save()
     _log_master_audit(request, 'update', 'NurseTreatmentMaster', str(pk), f'Disabled NurseTreatmentMaster: {treatment.treatment_code} - {treatment.name}')
     messages.success(request, f'Nurse treatment "{treatment.treatment_code} - {treatment.name}" disabled successfully.')
-    return redirect('nursetreatment_manage')
+    return redirect_back_to_master(request, 'nursetreatment_manage')
 
 # Nurse Master Management Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('nursemaster_manage'), name='dispatch')
-class NurseMasterManagementView(ListView):
+class NurseMasterManagementView(MasterListQueryMixin, ListView):
     model = NurseMaster
     template_name = 'masters/nursemaster_manage.html'
     context_object_name = 'nursemaster_list'
@@ -1069,8 +1140,23 @@ class NurseMasterManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        
-        return queryset.order_by('nurse_code')
+
+        # Designation filter
+        designation = self.request.GET.get('designation', '').strip()
+        if designation:
+            queryset = queryset.filter(designation__iexact=designation)
+
+        return self.apply_sort(
+            queryset,
+            {
+                'code_asc': ('nurse_code',),
+                'name_asc': ('nurse_name',),
+                'name_desc': ('-nurse_name',),
+                'designation_asc': ('designation', 'nurse_name'),
+                'newest': ('-created_at',),
+            },
+            ('nurse_code',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1081,6 +1167,14 @@ class NurseMasterManagementView(ListView):
 
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['designation_filter'] = self.request.GET.get('designation', '')
+        context['designations'] = list(
+            NurseMaster.objects.exclude(designation__isnull=True)
+            .exclude(designation__exact='')
+            .values_list('designation', flat=True)
+            .distinct()
+            .order_by('designation')
+        )
         return context
     
     def post(self, request, *args, **kwargs):
@@ -1107,12 +1201,12 @@ class NurseMasterManagementView(ListView):
         else:
             messages.error(request, 'Nurse name is required.')
         
-        return redirect('nursemaster_manage')
+        return redirect_back_to_master(request, 'nursemaster_manage')
 
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('nursemaster_manage'), name='dispatch')
-class NurseMasterUpdateView(UpdateView):
+class NurseMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = NurseMaster
     fields = ['nurse_code', 'nurse_name', 'designation', 'is_active']
     template_name = 'masters/nursemaster_form.html'
@@ -1140,7 +1234,7 @@ def nurse_master_delete(request, pk):
     nurse.delete()
     _log_master_audit(request, 'delete', 'NurseMaster', str(pk), f'Deleted NurseMaster: {nurse_name}')
     messages.success(request, f'Nurse "{nurse_name}" deleted successfully.')
-    return redirect('nursemaster_manage')
+    return redirect_back_to_master(request, 'nursemaster_manage')
 
 @login_required
 @_master_module_access('nursemaster_manage')
@@ -1151,7 +1245,7 @@ def nurse_master_enable(request, pk):
     nurse.save()
     _log_master_audit(request, 'update', 'NurseMaster', str(pk), f'Enabled NurseMaster: {nurse.nurse_code} - {nurse.nurse_name}')
     messages.success(request, f'Nurse "{nurse.nurse_code} - {nurse.nurse_name}" enabled successfully.')
-    return redirect('nursemaster_manage')
+    return redirect_back_to_master(request, 'nursemaster_manage')
 
 @login_required
 @_master_module_access('nursemaster_manage')
@@ -1162,11 +1256,11 @@ def nurse_master_disable(request, pk):
     nurse.save()
     _log_master_audit(request, 'update', 'NurseMaster', str(pk), f'Disabled NurseMaster: {nurse.nurse_code} - {nurse.nurse_name}')
     messages.success(request, f'Nurse "{nurse.nurse_code} - {nurse.nurse_name}" disabled successfully.')
-    return redirect('nursemaster_manage')
+    return redirect_back_to_master(request, 'nursemaster_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('prestime_manage'), name='dispatch')
-class PrescriptionTimeManagementView(ListView):
+class PrescriptionTimeManagementView(MasterListQueryMixin, ListView):
     model = PrescriptionTime
     template_name = 'masters/prestime_manage.html'
     context_object_name = 'prestime_list'
@@ -1186,7 +1280,17 @@ class PrescriptionTimeManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        return queryset.order_by('order_no', 'name')
+        return self.apply_sort(
+            queryset,
+            {
+                'order_asc': ('order_no', 'name'),
+                'order_desc': ('-order_no', 'name'),
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+            },
+            ('order_no', 'name'),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1219,11 +1323,11 @@ class PrescriptionTimeManagementView(ListView):
         else:
             messages.error(request, 'Name is required.')
         
-        return redirect('prestime_manage')
+        return redirect_back_to_master(request, 'prestime_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('prestime_manage'), name='dispatch')
-class PrescriptionTimeUpdateView(UpdateView):
+class PrescriptionTimeUpdateView(MasterReturnUrlMixin, UpdateView):
     model = PrescriptionTime
     fields = ['name', 'order_no', 'is_active']
     template_name = 'masters/prestime_form.html'
@@ -1243,7 +1347,7 @@ def prescription_time_delete(request, pk):
     time.delete()
     _log_master_audit(request, 'delete', 'PrescriptionTime', str(pk), f'Deleted PrescriptionTime: {time_name}')
     messages.success(request, f'Prescription time "{time_name}" deleted successfully.')
-    return redirect('prestime_manage')
+    return redirect_back_to_master(request, 'prestime_manage')
 
 @login_required
 @_master_module_access('prestime_manage')
@@ -1254,7 +1358,7 @@ def prescription_time_enable(request, pk):
     time.save()
     _log_master_audit(request, 'update', 'PrescriptionTime', str(pk), f'Enabled PrescriptionTime: {time.name}')
     messages.success(request, f'Prescription time "{time.name}" enabled successfully.')
-    return redirect('prestime_manage')
+    return redirect_back_to_master(request, 'prestime_manage')
 
 @login_required
 @_master_module_access('prestime_manage')
@@ -1265,11 +1369,11 @@ def prescription_time_disable(request, pk):
     time.save()
     _log_master_audit(request, 'update', 'PrescriptionTime', str(pk), f'Disabled PrescriptionTime: {time.name}')
     messages.success(request, f'Prescription time "{time.name}" disabled successfully.')
-    return redirect('prestime_manage')
+    return redirect_back_to_master(request, 'prestime_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('prescope_manage'), name='dispatch')
-class PrescriptionScopeManagementView(ListView):
+class PrescriptionScopeManagementView(MasterListQueryMixin, ListView):
     model = PrescriptionScope
     template_name = 'masters/prescope_manage.html'
     context_object_name = 'prescope_list'
@@ -1290,7 +1394,16 @@ class PrescriptionScopeManagementView(ListView):
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
         
-        return queryset.order_by('name')
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+                'oldest': ('created_at', 'name'),
+            },
+            ('name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1318,11 +1431,11 @@ class PrescriptionScopeManagementView(ListView):
         else:
             messages.error(request, 'Name is required.')
         
-        return redirect('prescope_manage')
+        return redirect_back_to_master(request, 'prescope_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('prescope_manage'), name='dispatch')
-class PrescriptionScopeUpdateView(UpdateView):
+class PrescriptionScopeUpdateView(MasterReturnUrlMixin, UpdateView):
     model = PrescriptionScope
     fields = ['name', 'is_active']
     template_name = 'masters/prescope_form.html'
@@ -1342,7 +1455,7 @@ def prescription_scope_delete(request, pk):
     scope.delete()
     _log_master_audit(request, 'delete', 'PrescriptionScope', str(pk), f'Deleted PrescriptionScope: {scope_name}')
     messages.success(request, f'Prescription scope "{scope_name}" deleted successfully.')
-    return redirect('prescope_manage')
+    return redirect_back_to_master(request, 'prescope_manage')
 
 @login_required
 @_master_module_access('prescope_manage')
@@ -1353,7 +1466,7 @@ def prescription_scope_enable(request, pk):
     scope.save()
     _log_master_audit(request, 'update', 'PrescriptionScope', str(pk), f'Enabled PrescriptionScope: {scope.name}')
     messages.success(request, f'Prescription scope "{scope.name}" enabled successfully.')
-    return redirect('prescope_manage')
+    return redirect_back_to_master(request, 'prescope_manage')
 
 @login_required
 @_master_module_access('prescope_manage')
@@ -1364,12 +1477,12 @@ def prescription_scope_disable(request, pk):
     scope.save()
     _log_master_audit(request, 'update', 'PrescriptionScope', str(pk), f'Disabled PrescriptionScope: {scope.name}')
     messages.success(request, f'Prescription scope "{scope.name}" disabled successfully.')
-    return redirect('prescope_manage')
+    return redirect_back_to_master(request, 'prescope_manage')
 
 # UnitNo views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('unit_list'), name='dispatch')
-class UnitNoListView(ListView):
+class UnitNoListView(MasterListQueryMixin, ListView):
     model = UnitNo
     template_name = 'masters/unitno_master.html'
     context_object_name = 'unitno_list'
@@ -1389,8 +1502,23 @@ class UnitNoListView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        
-        return queryset.order_by('unit_name')
+
+        # Usage filter (linked to ItemMaster)
+        usage = self.request.GET.get('usage', '').strip().lower()
+        if usage in ('used', 'unused'):
+            linked = Exists(ItemMaster.objects.filter(umo=OuterRef('pk')))
+            queryset = queryset.annotate(_is_used=linked).filter(_is_used=(usage == 'used'))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('unit_name',),
+                'name_desc': ('-unit_name',),
+                'newest': ('-created_at', 'unit_name'),
+                'oldest': ('created_at', 'unit_name'),
+            },
+            ('unit_name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1400,6 +1528,7 @@ class UnitNoListView(ListView):
         context['optional_fields'] = ['is_active']
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['usage_filter'] = self.request.GET.get('usage', '')
         return context
     
     def post(self, request, *args, **kwargs):
@@ -1417,11 +1546,11 @@ class UnitNoListView(ListView):
         else:
             messages.error(request, 'Unit name is required.')
         
-        return redirect('unit_list')
+        return redirect_back_to_master(request, 'unit_list')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('unit_list'), name='dispatch')
-class UnitNoCreateView(CreateView):
+class UnitNoCreateView(MasterReturnUrlMixin, CreateView):
     model = UnitNo
     fields = ['unit_name', 'is_active']
     template_name = 'masters/unitno_form.html'
@@ -1435,7 +1564,7 @@ class UnitNoCreateView(CreateView):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('unit_list'), name='dispatch')
-class UnitNoUpdateView(UpdateView):
+class UnitNoUpdateView(MasterReturnUrlMixin, UpdateView):
     model = UnitNo
     fields = ['unit_name', 'is_active']
     template_name = 'masters/unitno_form.html'
@@ -1455,7 +1584,7 @@ def unit_no_delete(request, pk):
     unit.delete()
     _log_master_audit(request, 'delete', 'UnitNo', str(pk), f'Deleted UnitNo: {unit_name}')
     messages.success(request, f'Unit "{unit_name}" deleted successfully.')
-    return redirect('unit_list')
+    return redirect_back_to_master(request, 'unit_list')
 
 @login_required
 @_master_module_access('unit_list')
@@ -1465,7 +1594,7 @@ def unit_no_enable(request, pk):
     unit.save()
     _log_master_audit(request, 'update', 'UnitNo', str(pk), f'Enabled UnitNo: {unit.unit_name}')
     messages.success(request, f'Unit {unit.unit_name} enabled successfully.')
-    return redirect('unit_list')
+    return redirect_back_to_master(request, 'unit_list')
 
 @login_required
 @_master_module_access('unit_list')
@@ -1475,7 +1604,7 @@ def unit_no_disable(request, pk):
     unit.save()
     _log_master_audit(request, 'update', 'UnitNo', str(pk), f'Disabled UnitNo: {unit.unit_name}')
     messages.success(request, f'Unit {unit.unit_name} disabled successfully.')
-    return redirect('unit_list')
+    return redirect_back_to_master(request, 'unit_list')
 
 # Master Management Dashboard
 @login_required
@@ -1625,22 +1754,24 @@ def master_management_dashboard(request):
 # Therapy Master CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapy_master_manage'), name='dispatch')
-class TherapyMasterManagementView(ListView):
+class TherapyMasterManagementView(MasterListQueryMixin, ListView):
     model = TherapyMaster
     template_name = 'masters/therapy_master_manage.html'
     context_object_name = 'therapy_list'
     paginate_by = 20
 
     def get_queryset(self):
-        queryset = TherapyMaster.objects.all()
+        queryset = TherapyMaster.objects.select_related('therapy_group').all()
         
         # Search filter (server-side)
-        search = self.request.GET.get('search', '')
+        search = self.request.GET.get('search', '').strip()
         if search:
             queryset = queryset.filter(
                 db_models.Q(therapy_code__icontains=search) |
                 db_models.Q(therapy_name__icontains=search) |
-                db_models.Q(therapy_group__name__icontains=search)
+                db_models.Q(therapy_group__name__icontains=search) |
+                db_models.Q(therapy_category__icontains=search) |
+                db_models.Q(therapy_duration__icontains=search)
             )
         
         # Status filter (server-side)
@@ -1654,14 +1785,71 @@ class TherapyMasterManagementView(ListView):
         category = self.request.GET.get('category', '')
         if category:
             queryset = queryset.filter(therapy_category=category)
-        
-        return queryset.order_by('therapy_name')
+
+        # Therapy group filter
+        therapy_group = self.request.GET.get('therapy_group', '').strip()
+        if therapy_group == 'none':
+            queryset = queryset.filter(therapy_group__isnull=True)
+        elif therapy_group.isdigit():
+            queryset = queryset.filter(therapy_group_id=int(therapy_group))
+
+        # Patient type filter (IP / OP)
+        patient_type = self.request.GET.get('patient_type', '').strip().upper()
+        if patient_type in ('IP', 'OP'):
+            queryset = queryset.filter(patient_type=patient_type)
+
+        # Bathing required filter
+        bathing = self.request.GET.get('bathing', '').strip()
+        if bathing in ('Yes', 'No'):
+            queryset = queryset.filter(bathing_required__iexact=bathing)
+
+        # Room required filter
+        room_required = self.request.GET.get('room_required', '').strip()
+        if room_required in ('Yes', 'No'):
+            queryset = queryset.filter(treatment_room_required__iexact=room_required)
+
+        # Special therapy type filter
+        special_type = self.request.GET.get('special_type', '').strip().lower()
+        if special_type == 'steam':
+            queryset = queryset.filter(is_steam_therapy=True)
+        elif special_type == 'vamanam':
+            queryset = queryset.filter(is_vamanam=True)
+        elif special_type == 'vasthi':
+            queryset = queryset.filter(is_vasthi=True)
+        elif special_type == 'dhara_pizhichil':
+            queryset = queryset.filter(is_dhara_pizhichil=True)
+        elif special_type == 'regular':
+            queryset = queryset.filter(
+                is_steam_therapy=False,
+                is_vamanam=False,
+                is_vasthi=False,
+                is_dhara_pizhichil=False,
+            )
+
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('therapy_name',),
+                'name_desc': ('-therapy_name',),
+                'code_asc': ('therapy_code',),
+                'cost_asc': ('cost_of_therapy', 'therapy_name'),
+                'cost_desc': ('-cost_of_therapy', 'therapy_name'),
+                'newest': ('-created_at',),
+            },
+            ('therapy_name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
         context['category_filter'] = self.request.GET.get('category', '')
+        context['therapy_group_filter'] = self.request.GET.get('therapy_group', '')
+        context['patient_type_filter'] = self.request.GET.get('patient_type', '')
+        context['bathing_filter'] = self.request.GET.get('bathing', '')
+        context['room_required_filter'] = self.request.GET.get('room_required', '')
+        context['special_type_filter'] = self.request.GET.get('special_type', '')
+        context['therapy_groups'] = TherapyGroup.objects.filter(is_active=True).order_by('name')
         # Bulk upload context
         context['master_type'] = 'therapy'
         context['master_name'] = 'Therapy Master'
@@ -1697,7 +1885,7 @@ class TherapyMasterManagementView(ListView):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapy_master_manage'), name='dispatch')
-class TherapyMasterCreateView(CreateView):
+class TherapyMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = TherapyMaster
     fields = ['therapy_name', 'therapy_group', 'therapy_category', 'therapy_duration', 'bathing_required', 'treatment_room_required', 'cost_of_therapy', 'patient_type', 'is_steam_therapy', 'is_vamanam', 'is_vasthi', 'is_dhara_pizhichil', 'no_of_super_senior_therapist', 'no_of_senior_therapist', 'no_of_junior_therapist', 'no_of_trainee_therapist', 'is_active']
     template_name = 'masters/therapy_master_form.html'
@@ -1798,11 +1986,11 @@ class TherapyMasterCreateView(CreateView):
         instance.save()
         _log_master_audit(self.request, 'create', 'TherapyMaster', str(instance.pk), f'Created TherapyMaster: {instance.therapy_name} ({therapy_code})')
         messages.success(self.request, f'Therapy "{instance.therapy_name}" ({therapy_code}) created successfully.')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapy_master_manage'), name='dispatch')
-class TherapyMasterUpdateView(UpdateView):
+class TherapyMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = TherapyMaster
     fields = ['therapy_name', 'therapy_group', 'therapy_category', 'therapy_duration', 'bathing_required', 'treatment_room_required', 'cost_of_therapy', 'patient_type', 'is_steam_therapy', 'is_vamanam', 'is_vasthi', 'is_dhara_pizhichil', 'no_of_super_senior_therapist', 'no_of_senior_therapist', 'no_of_junior_therapist', 'no_of_trainee_therapist', 'is_active']
     template_name = 'masters/therapy_master_form.html'
@@ -1882,7 +2070,7 @@ class TherapyMasterUpdateView(UpdateView):
         instance.save()
         _log_master_audit(self.request, 'update', 'TherapyMaster', str(self.object.pk), f'Updated TherapyMaster: {instance.therapy_name}')
         messages.success(self.request, f'Therapy "{instance.therapy_name}" updated successfully.')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 @login_required
 @_master_module_access('therapy_master_manage')
@@ -1893,7 +2081,7 @@ def therapy_master_delete(request, pk):
     therapy.delete()
     _log_master_audit(request, 'delete', 'TherapyMaster', str(pk), f'Deleted TherapyMaster: {therapy_name}')
     messages.success(request, f'Therapy "{therapy_name}" deleted successfully.')
-    return redirect('therapy_master_manage')
+    return redirect_back_to_master(request, 'therapy_master_manage')
 
 
 @login_required
@@ -1905,7 +2093,7 @@ def therapy_master_enable(request, pk):
     therapy.save()
     _log_master_audit(request, 'update', 'TherapyMaster', str(pk), f'Enabled TherapyMaster: {therapy.therapy_name}')
     messages.success(request, f'Therapy "{therapy.therapy_name}" enabled successfully.')
-    return redirect('therapy_master_manage')
+    return redirect_back_to_master(request, 'therapy_master_manage')
 
 
 @login_required
@@ -1917,7 +2105,7 @@ def therapy_master_disable(request, pk):
     therapy.save()
     _log_master_audit(request, 'update', 'TherapyMaster', str(pk), f'Disabled TherapyMaster: {therapy.therapy_name}')
     messages.success(request, f'Therapy "{therapy.therapy_name}" disabled successfully.')
-    return redirect('therapy_master_manage')
+    return redirect_back_to_master(request, 'therapy_master_manage')
 
 
 @login_required
@@ -1933,7 +2121,7 @@ def therapy_master_toggle_vasthi(request, pk):
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_vasthi': therapy.is_vasthi, 'message': f'Therapy "{therapy.therapy_name}" is now designated as {status_str}.'})
     messages.success(request, f'Therapy "{therapy.therapy_name}" is now designated as {status_str}.')
-    return redirect('therapy_master_manage')
+    return redirect_back_to_master(request, 'therapy_master_manage')
 
 
 @login_required
@@ -1949,27 +2137,28 @@ def therapy_master_toggle_dhara_pizhichil(request, pk):
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_dhara_pizhichil': therapy.is_dhara_pizhichil, 'message': f'Therapy "{therapy.therapy_name}" is now designated as {status_str}.'})
     messages.success(request, f'Therapy "{therapy.therapy_name}" is now designated as {status_str}.')
-    return redirect('therapy_master_manage')
+    return redirect_back_to_master(request, 'therapy_master_manage')
 
 # Item Master CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('item_master_manage'), name='dispatch')
-class ItemMasterManagementView(ListView):
+class ItemMasterManagementView(MasterListQueryMixin, ListView):
     model = ItemMaster
     template_name = 'masters/item_master_manage.html'
     context_object_name = 'item_list'
     paginate_by = 20
 
     def get_queryset(self):
-        queryset = ItemMaster.objects.all()
+        queryset = ItemMaster.objects.select_related('item_group', 'umo', 'procured_from').all()
         
         # Search filter
-        search = self.request.GET.get('search', '')
+        search = self.request.GET.get('search', '').strip()
         if search:
             queryset = queryset.filter(
                 db_models.Q(item_code__icontains=search) |
                 db_models.Q(item_name__icontains=search) |
                 db_models.Q(item_group__name__icontains=search) |
+                db_models.Q(umo__unit_name__icontains=search) |
                 db_models.Q(procured_from__name__icontains=search)
             )
         
@@ -1981,11 +2170,37 @@ class ItemMasterManagementView(ListView):
             queryset = queryset.filter(is_active=False)
         
         # Group filter
-        group = self.request.GET.get('group', '')
-        if group:
-            queryset = queryset.filter(item_group_id=group)
-        
-        return queryset.order_by('item_name')
+        group = self.request.GET.get('group', '').strip()
+        if group == 'none':
+            queryset = queryset.filter(item_group__isnull=True)
+        elif group.isdigit():
+            queryset = queryset.filter(item_group_id=int(group))
+
+        # UOM filter
+        umo = self.request.GET.get('umo', '').strip()
+        if umo == 'none':
+            queryset = queryset.filter(umo__isnull=True)
+        elif umo.isdigit():
+            queryset = queryset.filter(umo_id=int(umo))
+
+        # Procured From filter
+        procured_from = self.request.GET.get('procured_from', '').strip()
+        if procured_from == 'none':
+            queryset = queryset.filter(procured_from__isnull=True)
+        elif procured_from.isdigit():
+            queryset = queryset.filter(procured_from_id=int(procured_from))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('item_name',),
+                'name_desc': ('-item_name',),
+                'code_asc': ('item_code',),
+                'code_desc': ('-item_code',),
+                'newest': ('-created_at',),
+            },
+            ('item_name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -1996,7 +2211,11 @@ class ItemMasterManagementView(ListView):
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
         context['group_filter'] = self.request.GET.get('group', '')
+        context['umo_filter'] = self.request.GET.get('umo', '')
+        context['procured_from_filter'] = self.request.GET.get('procured_from', '')
         context['item_groups'] = ItemGroup.objects.filter(is_active=True).order_by('name')
+        context['units'] = UnitNo.objects.filter(is_active=True).order_by('unit_name')
+        context['procured_sources'] = Procured.objects.filter(is_active=True).order_by('name')
         return context
 
 
@@ -2043,7 +2262,7 @@ class ItemMasterForm(forms.ModelForm):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('item_master_manage'), name='dispatch')
-class ItemMasterCreateView(CreateView):
+class ItemMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = ItemMaster
     form_class = ItemMasterForm
     template_name = 'masters/item_master_form.html'
@@ -2056,12 +2275,12 @@ class ItemMasterCreateView(CreateView):
         instance.save()
         _log_master_audit(self.request, 'create', 'ItemMaster', str(instance.pk), f'Created ItemMaster: {instance.item_name} ({instance.item_code})')
         messages.success(self.request, f'Item "{instance.item_name}" ({instance.item_code}) created successfully.')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('item_master_manage'), name='dispatch')
-class ItemMasterUpdateView(UpdateView):
+class ItemMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = ItemMaster
     form_class = ItemMasterForm
     template_name = 'masters/item_master_form.html'
@@ -2082,7 +2301,7 @@ def item_master_delete(request, pk):
     item.delete()
     _log_master_audit(request, 'delete', 'ItemMaster', str(pk), f'Deleted ItemMaster: {item_name} ({item_code})')
     messages.success(request, f'Item "{item_name}" ({item_code}) deleted successfully.')
-    return redirect('item_master_manage')
+    return redirect_back_to_master(request, 'item_master_manage')
 
 
 @login_required
@@ -2094,7 +2313,7 @@ def item_master_enable(request, pk):
     item.save()
     _log_master_audit(request, 'update', 'ItemMaster', str(pk), f'Enabled ItemMaster: {item.item_name}')
     messages.success(request, f'Item "{item.item_name}" enabled successfully.')
-    return redirect('item_master_manage')
+    return redirect_back_to_master(request, 'item_master_manage')
 
 
 @login_required
@@ -2106,12 +2325,12 @@ def item_master_disable(request, pk):
     item.save()
     _log_master_audit(request, 'update', 'ItemMaster', str(pk), f'Disabled ItemMaster: {item.item_name}')
     messages.success(request, f'Item "{item.item_name}" disabled successfully.')
-    return redirect('item_master_manage')
+    return redirect_back_to_master(request, 'item_master_manage')
 
 # Item Group Master CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('item_group_manage'), name='dispatch')
-class ItemGroupManagementView(ListView):
+class ItemGroupManagementView(MasterListQueryMixin, ListView):
     model = ItemGroup
     template_name = 'masters/item_group_manage.html'
     context_object_name = 'item_group_list'
@@ -2133,8 +2352,23 @@ class ItemGroupManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        
-        return queryset.order_by('name')
+
+        # Usage filter (linked to ItemMaster)
+        usage = self.request.GET.get('usage', '').strip().lower()
+        if usage in ('used', 'unused'):
+            linked = Exists(ItemMaster.objects.filter(item_group=OuterRef('pk')))
+            queryset = queryset.annotate(_is_used=linked).filter(_is_used=(usage == 'used'))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+                'oldest': ('created_at', 'name'),
+            },
+            ('name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -2144,6 +2378,7 @@ class ItemGroupManagementView(ListView):
         context['optional_fields'] = ['is_active']
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['usage_filter'] = self.request.GET.get('usage', '')
         return context
     
     def post(self, request, *args, **kwargs):
@@ -2164,11 +2399,11 @@ class ItemGroupManagementView(ListView):
         else:
             messages.error(request, 'Name is required.')
         
-        return redirect('item_group_manage')
+        return redirect_back_to_master(request, 'item_group_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('item_group_manage'), name='dispatch')
-class ItemGroupCreateView(CreateView):
+class ItemGroupCreateView(MasterReturnUrlMixin, CreateView):
     model = ItemGroup
     fields = ['name', 'is_active']
     template_name = 'masters/item_group_form.html'
@@ -2182,7 +2417,7 @@ class ItemGroupCreateView(CreateView):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('item_group_manage'), name='dispatch')
-class ItemGroupUpdateView(UpdateView):
+class ItemGroupUpdateView(MasterReturnUrlMixin, UpdateView):
     model = ItemGroup
     fields = ['name', 'is_active']
     template_name = 'masters/item_group_form.html'
@@ -2205,7 +2440,7 @@ def item_group_delete(request, pk):
         items_using_group = ItemMaster.objects.filter(item_group=item_group).count()
         if items_using_group > 0:
             messages.error(request, f'Cannot delete item group "{item_group_name}" because {items_using_group} item(s) are using it. Please update those items first.')
-            return redirect('item_group_manage')
+            return redirect_back_to_master(request, 'item_group_manage')
         
         item_group.delete()
         _log_master_audit(request, 'delete', 'ItemGroup', str(pk), f'Deleted ItemGroup: {item_group_name}')
@@ -2213,7 +2448,7 @@ def item_group_delete(request, pk):
     except Exception as e:
         messages.error(request, f'Error deleting item group: {str(e)}')
     
-    return redirect('item_group_manage')
+    return redirect_back_to_master(request, 'item_group_manage')
 
 @login_required
 @_master_module_access('item_group_manage')
@@ -2224,7 +2459,7 @@ def item_group_enable(request, pk):
     item_group.save()
     _log_master_audit(request, 'update', 'ItemGroup', str(pk), f'Enabled ItemGroup: {item_group.name}')
     messages.success(request, f'Item group "{item_group.name}" enabled successfully.')
-    return redirect('item_group_manage')
+    return redirect_back_to_master(request, 'item_group_manage')
 
 @login_required
 @_master_module_access('item_group_manage')
@@ -2235,12 +2470,12 @@ def item_group_disable(request, pk):
     item_group.save()
     _log_master_audit(request, 'update', 'ItemGroup', str(pk), f'Disabled ItemGroup: {item_group.name}')
     messages.success(request, f'Item group "{item_group.name}" disabled successfully.')
-    return redirect('item_group_manage')
+    return redirect_back_to_master(request, 'item_group_manage')
 
 # Therapy Group Master CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapy_group_manage'), name='dispatch')
-class TherapyGroupManagementView(ListView):
+class TherapyGroupManagementView(MasterListQueryMixin, ListView):
     model = TherapyGroup
     template_name = 'masters/therapy_group_manage.html'
     context_object_name = 'therapy_group_list'
@@ -2262,8 +2497,23 @@ class TherapyGroupManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        
-        return queryset.order_by('name')
+
+        # Usage filter (linked to TherapyMaster)
+        usage = self.request.GET.get('usage', '').strip().lower()
+        if usage in ('used', 'unused'):
+            linked = Exists(TherapyMaster.objects.filter(therapy_group=OuterRef('pk')))
+            queryset = queryset.annotate(_is_used=linked).filter(_is_used=(usage == 'used'))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+                'oldest': ('created_at', 'name'),
+            },
+            ('name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -2273,6 +2523,7 @@ class TherapyGroupManagementView(ListView):
         context['optional_fields'] = ['is_active']
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['usage_filter'] = self.request.GET.get('usage', '')
         return context
     
     def post(self, request, *args, **kwargs):
@@ -2291,11 +2542,11 @@ class TherapyGroupManagementView(ListView):
         else:
             messages.error(request, 'Name is required.')
         
-        return redirect('therapy_group_manage')
+        return redirect_back_to_master(request, 'therapy_group_manage')
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapy_group_manage'), name='dispatch')
-class TherapyGroupCreateView(CreateView):
+class TherapyGroupCreateView(MasterReturnUrlMixin, CreateView):
     model = TherapyGroup
     fields = ['name', 'is_active']
     template_name = 'masters/therapy_group_form.html'
@@ -2309,7 +2560,7 @@ class TherapyGroupCreateView(CreateView):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapy_group_manage'), name='dispatch')
-class TherapyGroupUpdateView(UpdateView):
+class TherapyGroupUpdateView(MasterReturnUrlMixin, UpdateView):
     model = TherapyGroup
     fields = ['name', 'is_active']
     template_name = 'masters/therapy_group_form.html'
@@ -2332,7 +2583,7 @@ def therapy_group_delete(request, pk):
         therapies_using_group = TherapyMaster.objects.filter(therapy_group=therapy_group).count()
         if therapies_using_group > 0:
             messages.error(request, f'Cannot delete therapy group "{therapy_group_name}" because {therapies_using_group} therapy/therapies are using it. Please update those therapies first.')
-            return redirect('therapy_group_manage')
+            return redirect_back_to_master(request, 'therapy_group_manage')
         
         therapy_group.delete()
         _log_master_audit(request, 'delete', 'TherapyGroup', str(pk), f'Deleted TherapyGroup: {therapy_group_name}')
@@ -2340,7 +2591,7 @@ def therapy_group_delete(request, pk):
     except Exception as e:
         messages.error(request, f'Error deleting therapy group: {str(e)}')
     
-    return redirect('therapy_group_manage')
+    return redirect_back_to_master(request, 'therapy_group_manage')
 
 @login_required
 @_master_module_access('therapy_group_manage')
@@ -2351,7 +2602,7 @@ def therapy_group_enable(request, pk):
     therapy_group.save()
     _log_master_audit(request, 'update', 'TherapyGroup', str(pk), f'Enabled TherapyGroup: {therapy_group.name}')
     messages.success(request, f'Therapy group "{therapy_group.name}" enabled successfully.')
-    return redirect('therapy_group_manage')
+    return redirect_back_to_master(request, 'therapy_group_manage')
 
 @login_required
 @_master_module_access('therapy_group_manage')
@@ -2362,12 +2613,12 @@ def therapy_group_disable(request, pk):
     therapy_group.save()
     _log_master_audit(request, 'update', 'TherapyGroup', str(pk), f'Disabled TherapyGroup: {therapy_group.name}')
     messages.success(request, f'Therapy group "{therapy_group.name}" disabled successfully.')
-    return redirect('therapy_group_manage')
+    return redirect_back_to_master(request, 'therapy_group_manage')
 
 # Slot Master CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('slot_master_manage'), name='dispatch')
-class SlotMasterManagementView(ListView):
+class SlotMasterManagementView(MasterListQueryMixin, ListView):
     model = SlotMaster
     template_name = 'masters/slot_master_manage.html'
     context_object_name = 'slot_list'
@@ -2391,12 +2642,36 @@ class SlotMasterManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        
+
+        # Slot type filter (Vamanam / Vasthi / Regular)
+        slot_type = self.request.GET.get('slot_type', '').strip().lower()
+        if slot_type == 'vamanam':
+            queryset = queryset.filter(is_vamanam_slot=True)
+        elif slot_type == 'vasthi':
+            queryset = queryset.filter(is_vasthi_slot=True)
+        elif slot_type == 'regular':
+            queryset = queryset.filter(is_vamanam_slot=False, is_vasthi_slot=False)
+
+        # Session filter (Morning < 12:00 / Afternoon >= 12:00)
+        session = self.request.GET.get('session', '').strip().lower()
+        if session == 'morning':
+            queryset = queryset.filter(slot_time__lt=datetime.time(12, 0))
+        elif session == 'afternoon':
+            queryset = queryset.filter(slot_time__gte=datetime.time(12, 0))
+
         # Standard slots only: strictly exclude early-morning timing entries (< 06:30 AM)
-        # Slot Master strictly includes standard treatment slots
         queryset = queryset.filter(slot_time__gte=datetime.time(6, 30))
         
-        return queryset.order_by('slot_time')
+        return self.apply_sort(
+            queryset,
+            {
+                'time_asc': ('slot_time', 'slot_number'),
+                'time_desc': ('-slot_time', '-slot_number'),
+                'number_asc': ('slot_number',),
+                'number_desc': ('-slot_number',),
+            },
+            ('slot_time',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -2406,14 +2681,14 @@ class SlotMasterManagementView(ListView):
         context['optional_fields'] = ['slot_name', 'is_vamanam_slot', 'is_vasthi_slot', 'is_active']
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['slot_type_filter'] = self.request.GET.get('slot_type', '')
+        context['session_filter'] = self.request.GET.get('session', '')
         
-        # Standard slots list
+        # Standard slots list (preserve paginated queryset)
         from masters.models import VamanamTimingMaster
-        queryset = self.get_queryset()
-        context['regular_slot_list'] = queryset.order_by('slot_time')
+        context['regular_slot_list'] = context['slot_list']
         # All Vamanam timings (procedure start time indicators)
         context['vamanam_timings'] = VamanamTimingMaster.objects.all().order_by('display_order', 'timing_time')
-        context['slot_list'] = context['regular_slot_list']
         # Next available priority
         max_p = VamanamTimingMaster.objects.aggregate(db_models.Max('display_order'))['display_order__max']
         context['next_vamanam_priority'] = (max_p or 0) + 1
@@ -2421,7 +2696,7 @@ class SlotMasterManagementView(ListView):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('slot_master_manage'), name='dispatch')
-class SlotMasterCreateView(CreateView):
+class SlotMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = SlotMaster
     fields = ['slot_name', 'slot_time', 'is_vamanam_slot', 'is_vasthi_slot', 'is_active']
     template_name = 'masters/slot_master_form.html'
@@ -2437,12 +2712,12 @@ class SlotMasterCreateView(CreateView):
             instance.save()
         _log_master_audit(self.request, 'create', 'SlotMaster', str(instance.pk), f'Created SlotMaster: {instance.slot_number}')
         messages.success(self.request, f'Slot {instance.slot_number} created successfully.')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('slot_master_manage'), name='dispatch')
-class SlotMasterUpdateView(UpdateView):
+class SlotMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = SlotMaster
     fields = ['slot_number', 'slot_name', 'slot_time', 'is_vamanam_slot', 'is_vasthi_slot', 'is_active']
     template_name = 'masters/slot_master_form.html'
@@ -2469,7 +2744,7 @@ def slot_master_delete(request, pk):
     slot.delete()
     _log_master_audit(request, 'delete', 'SlotMaster', str(pk), f'Deleted SlotMaster: {slot_number}')
     messages.success(request, f'Slot {slot_number} deleted successfully.')
-    return redirect('slot_master_manage')
+    return redirect_back_to_master(request, 'slot_master_manage')
 
 
 @login_required
@@ -2481,7 +2756,7 @@ def slot_master_enable(request, pk):
     slot.save()
     _log_master_audit(request, 'update', 'SlotMaster', str(pk), f'Enabled SlotMaster: {slot.slot_number}')
     messages.success(request, f'Slot {slot.slot_number} enabled successfully.')
-    return redirect('slot_master_manage')
+    return redirect_back_to_master(request, 'slot_master_manage')
 
 
 @login_required
@@ -2493,7 +2768,7 @@ def slot_master_disable(request, pk):
     slot.save()
     _log_master_audit(request, 'update', 'SlotMaster', str(pk), f'Disabled SlotMaster: {slot.slot_number}')
     messages.success(request, f'Slot {slot.slot_number} disabled successfully.')
-    return redirect('slot_master_manage')
+    return redirect_back_to_master(request, 'slot_master_manage')
 
 @login_required
 @_master_module_access('slot_master_manage')
@@ -2508,7 +2783,7 @@ def slot_master_toggle_vamanam(request, pk):
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_vamanam_slot': slot.is_vamanam_slot, 'message': f'Slot {slot.slot_number} is now designated as {status_str}.'})
     messages.success(request, f'Slot {slot.slot_number} is now designated as {status_str}.')
-    return redirect('slot_master_manage')
+    return redirect_back_to_master(request, 'slot_master_manage')
 
 
 @login_required
@@ -2524,7 +2799,7 @@ def slot_master_toggle_vasthi(request, pk):
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_vasthi_slot': slot.is_vasthi_slot, 'message': f'Slot {slot.slot_number} is now designated as {status_str}.'})
     messages.success(request, f'Slot {slot.slot_number} is now designated as {status_str}.')
-    return redirect('slot_master_manage')
+    return redirect_back_to_master(request, 'slot_master_manage')
 
 
 # -----------------------------------
@@ -2717,7 +2992,7 @@ def vamanam_timing_delete(request, pk):
 # -----------------------
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('shift_master_manage'), name='dispatch')
-class ShiftMasterManagementView(ListView):
+class ShiftMasterManagementView(MasterListQueryMixin, ListView):
     model = ShiftMaster
     template_name = 'masters/shift_master_manage.html'
     context_object_name = 'shift_list'
@@ -2727,7 +3002,7 @@ class ShiftMasterManagementView(ListView):
         queryset = ShiftMaster.objects.all()
 
         # Search filter
-        search = self.request.GET.get('search', '')
+        search = self.request.GET.get('search', '').strip()
         if search:
             queryset = queryset.filter(shift_name__icontains=search)
 
@@ -2738,7 +3013,37 @@ class ShiftMasterManagementView(ListView):
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
 
-        return queryset.order_by('shift_name')
+        # Slot filter (shifts containing a specific slot)
+        slot_id = self.request.GET.get('slot', '').strip()
+        if slot_id.isdigit():
+            queryset = queryset.filter(
+                Exists(
+                    ShiftSlotMapping.objects.filter(
+                        shift=OuterRef('pk'),
+                        slot_id=int(slot_id),
+                        is_active=True,
+                    )
+                )
+            )
+
+        # Has slots filter
+        has_slots = self.request.GET.get('has_slots', '').strip().lower()
+        if has_slots in ('yes', 'no'):
+            mapped = Exists(
+                ShiftSlotMapping.objects.filter(shift=OuterRef('pk'), is_active=True)
+            )
+            queryset = queryset.annotate(_has_slots=mapped).filter(_has_slots=(has_slots == 'yes'))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('shift_name',),
+                'name_desc': ('-shift_name',),
+                'newest': ('-created_at', 'shift_name'),
+                'oldest': ('created_at', 'shift_name'),
+            },
+            ('shift_name',),
+        )
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -2746,6 +3051,9 @@ class ShiftMasterManagementView(ListView):
         context['master_name'] = 'Shift Master'
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['slot_filter'] = self.request.GET.get('slot', '')
+        context['has_slots_filter'] = self.request.GET.get('has_slots', '')
+        context['all_slots'] = SlotMaster.objects.filter(is_active=True).order_by('slot_time', 'slot_number')
 
         # Template-safety: avoid calling queryset methods with args inside templates.
         # Compute active slot counts once per row for display.
@@ -2761,7 +3069,7 @@ class ShiftMasterManagementView(ListView):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('shift_master_manage'), name='dispatch')
-class ShiftMasterCreateView(CreateView):
+class ShiftMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = ShiftMaster
     fields = ['shift_name', 'is_active']
     template_name = 'masters/shift_master_form.html'
@@ -2776,7 +3084,7 @@ class ShiftMasterCreateView(CreateView):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('shift_master_manage'), name='dispatch')
-class ShiftMasterUpdateView(UpdateView):
+class ShiftMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = ShiftMaster
     fields = ['shift_name', 'is_active']
     template_name = 'masters/shift_master_form.html'
@@ -2797,7 +3105,7 @@ def shift_master_delete(request, pk):
     shift.delete()
     _log_master_audit(request, 'delete', 'ShiftMaster', str(pk), f'Deleted ShiftMaster: {shift_name}')
     messages.success(request, f'Shift "{shift_name}" deleted successfully.')
-    return redirect('shift_master_manage')
+    return redirect_back_to_master(request, 'shift_master_manage')
 
 
 @login_required
@@ -2809,7 +3117,7 @@ def shift_master_enable(request, pk):
     shift.save()
     _log_master_audit(request, 'update', 'ShiftMaster', str(pk), f'Enabled ShiftMaster: {shift.shift_name}')
     messages.success(request, f'Shift "{shift.shift_name}" enabled successfully.')
-    return redirect('shift_master_manage')
+    return redirect_back_to_master(request, 'shift_master_manage')
 
 
 @login_required
@@ -2821,7 +3129,7 @@ def shift_master_disable(request, pk):
     shift.save()
     _log_master_audit(request, 'update', 'ShiftMaster', str(pk), f'Disabled ShiftMaster: {shift.shift_name}')
     messages.success(request, f'Shift "{shift.shift_name}" disabled successfully.')
-    return redirect('shift_master_manage')
+    return redirect_back_to_master(request, 'shift_master_manage')
 
 
 @login_required
@@ -2832,6 +3140,8 @@ def shift_assign_slots(request, pk):
     Saves to ShiftSlotMapping, supporting overlap (same slot can be mapped to multiple shifts).
     """
     shift = get_object_or_404(ShiftMaster, pk=pk)
+    next_url = get_safe_master_return_url(request, fallback_url_name=None, allow_referer=True)
+    return_url = next_url or reverse('shift_master_manage')
 
     if request.method == "POST":
         selected_ids_raw = request.POST.getlist("slot_ids")  # list of SlotMaster PKs (strings)
@@ -2874,6 +3184,8 @@ def shift_assign_slots(request, pk):
             additional_data={"selected_slot_ids": sorted(selected_ids)},
         )
         messages.success(request, f"Slots updated for shift \"{shift.shift_name}\".")
+        if next_url:
+            return redirect(next_url)
         return redirect("shift_assign_slots", pk=shift.pk)
 
     # GET: render assignment UI
@@ -2889,13 +3201,15 @@ def shift_assign_slots(request, pk):
             "shift": shift,
             "slot_list": slot_list,
             "mapped_slot_ids": mapped_slot_ids,
+            "next_url": next_url,
+            "return_url": return_url,
         },
     )
 
 # Ingredient Master CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('ingredient_master_manage'), name='dispatch')
-class IngredientMasterManagementView(ListView):
+class IngredientMasterManagementView(MasterListQueryMixin, ListView):
     model = IngredientMaster
     template_name = 'masters/ingredient_master_manage.html'
     context_object_name = 'ingredient_list'
@@ -2919,8 +3233,24 @@ class IngredientMasterManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        
-        return queryset.order_by('ingredient_name')
+
+        # Description filter
+        has_desc = self.request.GET.get('has_description', '').strip().lower()
+        if has_desc == 'yes':
+            queryset = queryset.exclude(description__isnull=True).exclude(description__exact='')
+        elif has_desc == 'no':
+            queryset = queryset.filter(db_models.Q(description__isnull=True) | db_models.Q(description__exact=''))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('ingredient_name',),
+                'name_desc': ('-ingredient_name',),
+                'code_asc': ('ingredient_code',),
+                'newest': ('-created_at',),
+            },
+            ('ingredient_name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -2930,11 +3260,12 @@ class IngredientMasterManagementView(ListView):
         context['optional_fields'] = ['description', 'is_active']
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['has_description_filter'] = self.request.GET.get('has_description', '')
         return context
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('ingredient_master_manage'), name='dispatch')
-class IngredientMasterCreateView(CreateView):
+class IngredientMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = IngredientMaster
     fields = ['ingredient_name', 'description', 'is_active']
     template_name = 'masters/ingredient_master_form.html'
@@ -2974,11 +3305,11 @@ class IngredientMasterCreateView(CreateView):
         instance.save()
         _log_master_audit(self.request, 'create', 'IngredientMaster', str(instance.pk), f'Created IngredientMaster: {instance.ingredient_name} ({ingredient_code})')
         messages.success(self.request, f'Ingredient "{instance.ingredient_name}" ({ingredient_code}) created successfully.')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('ingredient_master_manage'), name='dispatch')
-class IngredientMasterUpdateView(UpdateView):
+class IngredientMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = IngredientMaster
     fields = ['ingredient_name', 'description', 'is_active']
     template_name = 'masters/ingredient_master_form.html'
@@ -3004,7 +3335,7 @@ class IngredientMasterUpdateView(UpdateView):
         instance.save()
         _log_master_audit(self.request, 'update', 'IngredientMaster', str(self.object.pk), f'Updated IngredientMaster: {instance.ingredient_name}')
         messages.success(self.request, f'Ingredient "{instance.ingredient_name}" updated successfully.')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 @login_required
 @_master_module_access('ingredient_master_manage')
@@ -3015,7 +3346,7 @@ def ingredient_master_delete(request, pk):
     ingredient.delete()
     _log_master_audit(request, 'delete', 'IngredientMaster', str(pk), f'Deleted IngredientMaster: {ingredient_name}')
     messages.success(request, f'Ingredient {ingredient_name} deleted successfully.')
-    return redirect('ingredient_master_manage')
+    return redirect_back_to_master(request, 'ingredient_master_manage')
 
 @login_required
 @_master_module_access('ingredient_master_manage')
@@ -3026,7 +3357,7 @@ def ingredient_master_enable(request, pk):
     ingredient.save()
     _log_master_audit(request, 'update', 'IngredientMaster', str(pk), f'Enabled IngredientMaster: {ingredient.ingredient_name}')
     messages.success(request, f'Ingredient {ingredient.ingredient_name} enabled successfully.')
-    return redirect('ingredient_master_manage')
+    return redirect_back_to_master(request, 'ingredient_master_manage')
 
 @login_required
 @_master_module_access('ingredient_master_manage')
@@ -3037,12 +3368,12 @@ def ingredient_master_disable(request, pk):
     ingredient.save()
     _log_master_audit(request, 'update', 'IngredientMaster', str(pk), f'Disabled IngredientMaster: {ingredient.ingredient_name}')
     messages.success(request, f'Ingredient {ingredient.ingredient_name} disabled successfully.')
-    return redirect('ingredient_master_manage')
+    return redirect_back_to_master(request, 'ingredient_master_manage')
 
 # Treatment Room Master CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('treatment_room_master_manage'), name='dispatch')
-class TreatmentRoomManagementView(ListView):
+class TreatmentRoomManagementView(MasterListQueryMixin, ListView):
     model = TreatmentRoom
     template_name = 'masters/treatment_room_master_manage.html'
     context_object_name = 'treatment_room_list'
@@ -3058,6 +3389,7 @@ class TreatmentRoomManagementView(ListView):
                 db_models.Q(tr_code__icontains=search) |
                 db_models.Q(room_name__name__icontains=search) |
                 db_models.Q(floor_master__name__icontains=search) |
+                db_models.Q(floor__icontains=search) |
                 db_models.Q(description__icontains=search)
             )
 
@@ -3079,13 +3411,39 @@ class TreatmentRoomManagementView(ListView):
         elif vamanam == 'no':
             queryset = queryset.filter(is_vamanam_room=False)
 
+        vamanam_type = self.request.GET.get('vamanam_type', '').strip().lower()
+        if vamanam_type in ('primary', 'secondary'):
+            queryset = queryset.filter(is_vamanam_room=True, vamanam_room_type=vamanam_type)
+
         wheelchair = self.request.GET.get('wheelchair', '')
         if wheelchair == 'yes':
             queryset = queryset.filter(is_wheelchair_accessible=True)
         elif wheelchair == 'no':
             queryset = queryset.filter(is_wheelchair_accessible=False)
 
-        return queryset.order_by('room_no')
+        floor_id = self.request.GET.get('floor', '').strip()
+        if floor_id == 'none':
+            queryset = queryset.filter(floor_master__isnull=True)
+        elif floor_id.isdigit():
+            queryset = queryset.filter(floor_master_id=int(floor_id))
+
+        room_name_id = self.request.GET.get('room_name', '').strip()
+        if room_name_id == 'none':
+            queryset = queryset.filter(room_name__isnull=True)
+        elif room_name_id.isdigit():
+            queryset = queryset.filter(room_name_id=int(room_name_id))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'room_asc': ('room_no',),
+                'room_desc': ('-room_no',),
+                'code_asc': ('tr_code', 'room_no'),
+                'floor_asc': ('floor_master__name', 'room_no'),
+                'newest': ('-created_at', 'room_no'),
+            },
+            ('room_no',),
+        )
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -3093,7 +3451,12 @@ class TreatmentRoomManagementView(ListView):
         context['status_filter'] = self.request.GET.get('status', '')
         context['steam_filter'] = self.request.GET.get('steam', '')
         context['vamanam_filter'] = self.request.GET.get('vamanam', '')
+        context['vamanam_type_filter'] = self.request.GET.get('vamanam_type', '')
         context['wheelchair_filter'] = self.request.GET.get('wheelchair', '')
+        context['floor_filter'] = self.request.GET.get('floor', '')
+        context['room_name_filter'] = self.request.GET.get('room_name', '')
+        context['floors'] = Floor.objects.filter(is_active=True).order_by('name')
+        context['room_names'] = RoomName.objects.filter(is_active=True).order_by('name')
         context['master_type'] = 'treatmentroom'
         context['master_name'] = 'Treatment Room Master'
         return context
@@ -3137,7 +3500,7 @@ class TreatmentRoomForm(forms.ModelForm):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('treatment_room_master_manage'), name='dispatch')
-class TreatmentRoomCreateView(CreateView):
+class TreatmentRoomCreateView(MasterReturnUrlMixin, CreateView):
     model = TreatmentRoom
     form_class = TreatmentRoomForm
     template_name = 'masters/treatment_room_master_form.html'
@@ -3148,12 +3511,12 @@ class TreatmentRoomCreateView(CreateView):
         instance.save()
         _log_master_audit(self.request, 'create', 'TreatmentRoom', str(instance.pk), f'Created TreatmentRoom: {instance.room_no}')
         messages.success(self.request, f'Treatment room {instance.room_no} created successfully.')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('treatment_room_master_manage'), name='dispatch')
-class TreatmentRoomUpdateView(UpdateView):
+class TreatmentRoomUpdateView(MasterReturnUrlMixin, UpdateView):
     model = TreatmentRoom
     form_class = TreatmentRoomForm
     template_name = 'masters/treatment_room_master_form.html'
@@ -3178,7 +3541,7 @@ def treatment_room_master_delete(request, pk):
     room.delete()
     _log_master_audit(request, 'delete', 'TreatmentRoom', str(pk), f'Deleted TreatmentRoom: {room_no}')
     messages.success(request, f'Treatment room {room_no} deleted successfully.')
-    return redirect('treatment_room_master_manage')
+    return redirect_back_to_master(request, 'treatment_room_master_manage')
 
 @login_required
 @_master_module_access('treatment_room_master_manage')
@@ -3189,7 +3552,7 @@ def treatment_room_master_enable(request, pk):
     room.save()
     _log_master_audit(request, 'update', 'TreatmentRoom', str(pk), f'Enabled TreatmentRoom: {room.room_no}')
     messages.success(request, f'Treatment room {room.room_no} enabled successfully.')
-    return redirect('treatment_room_master_manage')
+    return redirect_back_to_master(request, 'treatment_room_master_manage')
 
 @login_required
 @_master_module_access('treatment_room_master_manage')
@@ -3200,7 +3563,7 @@ def treatment_room_master_disable(request, pk):
     room.save()
     _log_master_audit(request, 'update', 'TreatmentRoom', str(pk), f'Disabled TreatmentRoom: {room.room_no}')
     messages.success(request, f'Treatment room {room.room_no} disabled successfully.')
-    return redirect('treatment_room_master_manage')
+    return redirect_back_to_master(request, 'treatment_room_master_manage')
 
 @login_required
 @_master_module_access('treatment_room_master_manage')
@@ -3215,7 +3578,7 @@ def treatment_room_master_toggle_steam(request, pk):
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_steam_room': room.is_steam_room, 'message': f'Room {room.room_no} is now designated as {status_str}.'})
     messages.success(request, f'Treatment room {room.room_no} is now designated as {status_str}.')
-    return redirect('treatment_room_master_manage')
+    return redirect_back_to_master(request, 'treatment_room_master_manage')
 
 @login_required
 @_master_module_access('treatment_room_master_manage')
@@ -3230,7 +3593,7 @@ def treatment_room_master_toggle_vamanam(request, pk):
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_vamanam_room': room.is_vamanam_room, 'message': f'Room {room.room_no} is now designated as {status_str}.'})
     messages.success(request, f'Treatment room {room.room_no} is now designated as {status_str}.')
-    return redirect('treatment_room_master_manage')
+    return redirect_back_to_master(request, 'treatment_room_master_manage')
 
 
 @login_required
@@ -3246,13 +3609,13 @@ def treatment_room_master_toggle_wheelchair(request, pk):
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_wheelchair_accessible': room.is_wheelchair_accessible, 'message': f'Room {room.room_no} is now designated as {status_str}.'})
     messages.success(request, f'Treatment room {room.room_no} is now designated as {status_str}.')
-    return redirect('treatment_room_master_manage')
+    return redirect_back_to_master(request, 'treatment_room_master_manage')
 
 
 # Therapist Master CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapist_master_manage'), name='dispatch')
-class TherapistMasterManagementView(ListView):
+class TherapistMasterManagementView(MasterListQueryMixin, ListView):
     model = TherapistMaster
     template_name = 'masters/therapist_master_manage.html'
     context_object_name = 'therapist_list'
@@ -3308,27 +3671,91 @@ class TherapistMasterManagementView(ListView):
             )
         
         # Grade filter
-        grade = self.request.GET.get('grade', '')
-        if grade:
-            queryset = queryset.filter(therapist_grade__id=grade)
+        grade = self.request.GET.get('grade', '').strip()
+        if grade.isdigit():
+            queryset = queryset.filter(therapist_grade__id=int(grade))
         
         # Gender filter
         gender = self.request.GET.get('gender', '').strip()
         if gender:
             queryset = queryset.filter(therapist_gender__iexact=gender)
-        
-        return queryset.prefetch_related('on_call_slots').order_by('therapist_name')
+
+        # Bathing therapist filter
+        bathing = self.request.GET.get('bathing', '').strip().lower()
+        if bathing == 'yes':
+            queryset = queryset.filter(is_bathing_therapist=True)
+        elif bathing == 'no':
+            queryset = queryset.filter(is_bathing_therapist=False)
+
+        # Assigned shift filter
+        shift_id = self.request.GET.get('shift', '').strip()
+        if shift_id == 'unassigned':
+            queryset = queryset.filter(
+                ~Exists(
+                    TherapistShiftMapping.objects.filter(
+                        therapist=OuterRef('pk'), is_active=True
+                    )
+                )
+            )
+        elif shift_id.isdigit():
+            queryset = queryset.filter(
+                Exists(
+                    TherapistShiftMapping.objects.filter(
+                        therapist=OuterRef('pk'),
+                        shift_id=int(shift_id),
+                        is_active=True,
+                    )
+                )
+            )
+
+        # Weekly off day filter (0=Mon .. 6=Sun, or 'none')
+        leave_day = self.request.GET.get('leave_day', '').strip()
+        if leave_day == 'none':
+            queryset = queryset.filter(
+                ~Exists(
+                    TherapistLeaveMaster.objects.filter(
+                        therapist=OuterRef('pk'), is_active=True
+                    )
+                )
+            )
+        elif leave_day.isdigit() and 0 <= int(leave_day) <= 6:
+            queryset = queryset.filter(
+                Exists(
+                    TherapistLeaveMaster.objects.filter(
+                        therapist=OuterRef('pk'),
+                        leave_day=int(leave_day),
+                        is_active=True,
+                    )
+                )
+            )
+
+        return self.apply_sort(
+            queryset.prefetch_related('on_call_slots'),
+            {
+                'name_asc': ('therapist_name',),
+                'name_desc': ('-therapist_name',),
+                'code_asc': ('therapist_code',),
+                'grade_asc': ('therapist_grade__display_order', 'therapist_name'),
+                'newest': ('-created_at',),
+            },
+            ('therapist_name',),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         from authentication.models import CustomUser
         import datetime
         context['grades'] = TherapistGrade.objects.filter(is_active=True).order_by('display_order', 'name')
+        context['shifts'] = ShiftMaster.objects.filter(is_active=True).order_by('shift_name')
+        context['leave_day_choices'] = TherapistLeaveMaster.WEEK_DAYS
         context['doctors'] = CustomUser.objects.filter(role='doctor', is_active=True).order_by('first_name', 'username')
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
         context['grade_filter'] = self.request.GET.get('grade', '')
         context['gender_filter'] = self.request.GET.get('gender', '')
+        context['bathing_filter'] = self.request.GET.get('bathing', '')
+        context['shift_filter'] = self.request.GET.get('shift', '')
+        context['leave_day_filter'] = self.request.GET.get('leave_day', '')
         context['pending_deputations_count'] = TherapistDeputation.objects.filter(status='pending').count()
         context['can_request_deputation'] = can_request_deputation(self.request.user)
         context['can_approve_deputation'] = can_approve_deputation(self.request.user)
@@ -3408,7 +3835,7 @@ class TherapistMasterForm(forms.ModelForm):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapist_master_manage'), name='dispatch')
-class TherapistMasterCreateView(CreateView):
+class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = TherapistMaster
     form_class = TherapistMasterForm
 
@@ -3631,11 +4058,11 @@ class TherapistMasterCreateView(CreateView):
 
         _log_master_audit(self.request, 'create', 'TherapistMaster', str(instance.pk), f'Created TherapistMaster: {therapist_name} ({therapist_code})')
         messages.success(self.request, f'Therapist "{therapist_name}" ({therapist_code}) created successfully. Username: {username}, Default password: {default_password}')
-        return redirect(self.success_url)
+        return redirect(self.get_success_url())
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapist_master_manage'), name='dispatch')
-class TherapistMasterUpdateView(UpdateView):
+class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = TherapistMaster
     form_class = TherapistMasterForm
     template_name = 'masters/therapist_master_form.html'
@@ -5772,7 +6199,7 @@ def therapist_master_delete(request, pk):
     therapist.delete()
     _log_master_audit(request, 'delete', 'TherapistMaster', str(pk), f'Deleted TherapistMaster: {therapist_name} ({therapist_code})')
     messages.success(request, f'Therapist "{therapist_name}" ({therapist_code}) deleted successfully.')
-    return redirect('therapist_master_manage')
+    return redirect_back_to_master(request, 'therapist_master_manage')
 
 
 @login_required
@@ -5784,7 +6211,7 @@ def therapist_master_enable(request, pk):
     therapist.save()
     _log_master_audit(request, 'update', 'TherapistMaster', str(pk), f'Enabled TherapistMaster: {therapist.therapist_name} ({therapist.therapist_code})')
     messages.success(request, f'Therapist "{therapist.therapist_name}" ({therapist.therapist_code}) enabled successfully.')
-    return redirect('therapist_master_manage')
+    return redirect_back_to_master(request, 'therapist_master_manage')
 
 
 @login_required
@@ -5796,12 +6223,12 @@ def therapist_master_disable(request, pk):
     therapist.save()
     _log_master_audit(request, 'update', 'TherapistMaster', str(pk), f'Disabled TherapistMaster: {therapist.therapist_name} ({therapist.therapist_code})')
     messages.success(request, f'Therapist "{therapist.therapist_name}" ({therapist.therapist_code}) disabled successfully.')
-    return redirect('therapist_master_manage')
+    return redirect_back_to_master(request, 'therapist_master_manage')
 
 # Therapist Grade CRUD Views
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapistgrade_manage'), name='dispatch')
-class TherapistGradeManagementView(ListView):
+class TherapistGradeManagementView(MasterListQueryMixin, ListView):
     model = TherapistGrade
     template_name = 'masters/therapistgrade_manage.html'
     context_object_name = 'grade_list'
@@ -5823,19 +6250,35 @@ class TherapistGradeManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        # If status is empty or 'all', show all grades (no filter applied)
-        
-        return queryset.order_by('display_order', 'name')
+
+        # Usage filter (assigned to TherapistMaster)
+        usage = self.request.GET.get('usage', '').strip().lower()
+        if usage in ('used', 'unused'):
+            linked = Exists(TherapistMaster.objects.filter(therapist_grade=OuterRef('pk')))
+            queryset = queryset.annotate(_is_used=linked).filter(_is_used=(usage == 'used'))
+
+        return self.apply_sort(
+            queryset,
+            {
+                'order_asc': ('display_order', 'name'),
+                'order_desc': ('-display_order', 'name'),
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at',),
+            },
+            ('display_order', 'name'),
+        )
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['usage_filter'] = self.request.GET.get('usage', '')
         return context
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapistgrade_manage'), name='dispatch')
-class TherapistGradeCreateView(CreateView):
+class TherapistGradeCreateView(MasterReturnUrlMixin, CreateView):
     model = TherapistGrade
     fields = ['name', 'display_order', 'is_active']
     template_name = 'masters/therapistgrade_form.html'
@@ -5849,7 +6292,7 @@ class TherapistGradeCreateView(CreateView):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapistgrade_manage'), name='dispatch')
-class TherapistGradeUpdateView(UpdateView):
+class TherapistGradeUpdateView(MasterReturnUrlMixin, UpdateView):
     model = TherapistGrade
     fields = ['name', 'display_order', 'is_active']
     template_name = 'masters/therapistgrade_form.html'
@@ -5869,11 +6312,11 @@ def therapist_grade_delete(request, pk):
     # Check if any therapists are using this grade
     if TherapistMaster.objects.filter(therapist_grade=grade).exists():
         messages.error(request, f'Cannot delete grade "{grade_name}" because it is assigned to one or more therapists.')
-        return redirect('therapistgrade_manage')
+        return redirect_back_to_master(request, 'therapistgrade_manage')
     grade.delete()
     _log_master_audit(request, 'delete', 'TherapistGrade', str(pk), f'Deleted TherapistGrade: {grade_name}')
     messages.success(request, f'Therapist grade "{grade_name}" deleted successfully.')
-    return redirect('therapistgrade_manage')
+    return redirect_back_to_master(request, 'therapistgrade_manage')
 
 
 @login_required
@@ -5885,7 +6328,7 @@ def therapist_grade_enable(request, pk):
     grade.save()
     _log_master_audit(request, 'update', 'TherapistGrade', str(pk), f'Enabled TherapistGrade: {grade.name}')
     messages.success(request, f'Therapist grade "{grade.name}" enabled successfully.')
-    return redirect('therapistgrade_manage')
+    return redirect_back_to_master(request, 'therapistgrade_manage')
 
 
 @login_required
@@ -5897,7 +6340,7 @@ def therapist_grade_disable(request, pk):
     grade.save()
     _log_master_audit(request, 'update', 'TherapistGrade', str(pk), f'Disabled TherapistGrade: {grade.name}')
     messages.success(request, f'Therapist grade "{grade.name}" disabled successfully.')
-    return redirect('therapistgrade_manage')
+    return redirect_back_to_master(request, 'therapistgrade_manage')
 
 # Therapist Management API endpoints
 @login_required
@@ -6065,12 +6508,12 @@ def toggle_helping_therapist_status(request, pk):
             return JsonResponse({'success': True, 'is_helping_therapist': therapist.is_helping_therapist, 'message': f'Therapist {therapist.therapist_name} is now designated as {status_str}.'})
         
         messages.success(request, f'Therapist "{therapist.therapist_name}" ({therapist.therapist_code}) updated to {status_str}.')
-        return redirect('therapist_master_manage')
+        return redirect_back_to_master(request, 'therapist_master_manage')
     except Exception as e:
         if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
             return JsonResponse({'error': str(e)}, status=500)
         messages.error(request, f'Error updating therapist: {str(e)}')
-        return redirect('therapist_master_manage')
+        return redirect_back_to_master(request, 'therapist_master_manage')
 
 @login_required
 @_master_module_access('therapist_master_manage')
@@ -6109,7 +6552,7 @@ def delete_therapist_leave(request, leave_id):
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('roomname_manage'), name='dispatch')
-class RoomNameManagementView(ListView):
+class RoomNameManagementView(MasterListQueryMixin, ListView):
     model = RoomName
     template_name = 'masters/roomname_manage.html'
     context_object_name = 'roomname_list'
@@ -6125,12 +6568,26 @@ class RoomNameManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        return queryset
+        usage = self.request.GET.get('usage', '').strip().lower()
+        if usage in ('used', 'unused'):
+            linked = Exists(TreatmentRoom.objects.filter(room_name=OuterRef('pk')))
+            queryset = queryset.annotate(_is_used=linked).filter(_is_used=(usage == 'used'))
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+                'oldest': ('created_at', 'name'),
+            },
+            ('name',),
+        )
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['usage_filter'] = self.request.GET.get('usage', '')
         context['master_type'] = 'roomname'
         return context
 
@@ -6139,19 +6596,19 @@ class RoomNameManagementView(ListView):
         is_active = request.POST.get('is_active') == 'on'
         if not name:
             messages.error(request, 'Room name is required.')
-            return redirect('roomname_manage')
+            return redirect_back_to_master(request, 'roomname_manage')
         if RoomName.objects.filter(name__iexact=name).exists():
             messages.error(request, f'Room name "{name}" already exists.')
-            return redirect('roomname_manage')
+            return redirect_back_to_master(request, 'roomname_manage')
         obj = RoomName.objects.create(name=name, is_active=is_active)
         _log_master_audit(request, 'create', 'RoomName', str(obj.pk), f'Created RoomName: {obj.name}')
         messages.success(request, f'Room name "{obj.name}" created successfully.')
-        return redirect('roomname_manage')
+        return redirect_back_to_master(request, 'roomname_manage')
 
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('roomname_manage'), name='dispatch')
-class RoomNameUpdateView(UpdateView):
+class RoomNameUpdateView(MasterReturnUrlMixin, UpdateView):
     model = RoomName
     fields = ['name', 'is_active']
     template_name = 'masters/roomname_form.html'
@@ -6171,7 +6628,7 @@ def roomname_delete(request, pk):
     obj.delete()
     _log_master_audit(request, 'delete', 'RoomName', str(pk), f'Deleted RoomName: {name}')
     messages.success(request, f'Room name "{name}" deleted successfully.')
-    return redirect('roomname_manage')
+    return redirect_back_to_master(request, 'roomname_manage')
 
 
 @login_required
@@ -6182,7 +6639,7 @@ def roomname_enable(request, pk):
     obj.save()
     _log_master_audit(request, 'update', 'RoomName', str(pk), f'Enabled RoomName: {obj.name}')
     messages.success(request, f'Room name "{obj.name}" enabled successfully.')
-    return redirect('roomname_manage')
+    return redirect_back_to_master(request, 'roomname_manage')
 
 
 @login_required
@@ -6193,14 +6650,14 @@ def roomname_disable(request, pk):
     obj.save()
     _log_master_audit(request, 'update', 'RoomName', str(pk), f'Disabled RoomName: {obj.name}')
     messages.success(request, f'Room name "{obj.name}" disabled successfully.')
-    return redirect('roomname_manage')
+    return redirect_back_to_master(request, 'roomname_manage')
 
 
 # ── Floor Master CRUD ──
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('floor_manage'), name='dispatch')
-class FloorManagementView(ListView):
+class FloorManagementView(MasterListQueryMixin, ListView):
     model = Floor
     template_name = 'masters/floor_manage.html'
     context_object_name = 'floor_list'
@@ -6216,12 +6673,26 @@ class FloorManagementView(ListView):
             queryset = queryset.filter(is_active=True)
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
-        return queryset
+        usage = self.request.GET.get('usage', '').strip().lower()
+        if usage in ('used', 'unused'):
+            linked = Exists(TreatmentRoom.objects.filter(floor_master=OuterRef('pk')))
+            queryset = queryset.annotate(_is_used=linked).filter(_is_used=(usage == 'used'))
+        return self.apply_sort(
+            queryset,
+            {
+                'name_asc': ('name',),
+                'name_desc': ('-name',),
+                'newest': ('-created_at', 'name'),
+                'oldest': ('created_at', 'name'),
+            },
+            ('name',),
+        )
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
+        context['usage_filter'] = self.request.GET.get('usage', '')
         context['master_type'] = 'floor'
         return context
 
@@ -6230,19 +6701,19 @@ class FloorManagementView(ListView):
         is_active = request.POST.get('is_active') == 'on'
         if not name:
             messages.error(request, 'Floor name is required.')
-            return redirect('floor_manage')
+            return redirect_back_to_master(request, 'floor_manage')
         if Floor.objects.filter(name__iexact=name).exists():
             messages.error(request, f'Floor "{name}" already exists.')
-            return redirect('floor_manage')
+            return redirect_back_to_master(request, 'floor_manage')
         obj = Floor.objects.create(name=name, is_active=is_active)
         _log_master_audit(request, 'create', 'Floor', str(obj.pk), f'Created Floor: {obj.name}')
         messages.success(request, f'Floor "{obj.name}" created successfully.')
-        return redirect('floor_manage')
+        return redirect_back_to_master(request, 'floor_manage')
 
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('floor_manage'), name='dispatch')
-class FloorUpdateView(UpdateView):
+class FloorUpdateView(MasterReturnUrlMixin, UpdateView):
     model = Floor
     fields = ['name', 'is_active']
     template_name = 'masters/floor_form.html'
@@ -6262,7 +6733,7 @@ def floor_delete(request, pk):
     obj.delete()
     _log_master_audit(request, 'delete', 'Floor', str(pk), f'Deleted Floor: {name}')
     messages.success(request, f'Floor "{name}" deleted successfully.')
-    return redirect('floor_manage')
+    return redirect_back_to_master(request, 'floor_manage')
 
 
 @login_required
@@ -6273,7 +6744,7 @@ def floor_enable(request, pk):
     obj.save()
     _log_master_audit(request, 'update', 'Floor', str(pk), f'Enabled Floor: {obj.name}')
     messages.success(request, f'Floor "{obj.name}" enabled successfully.')
-    return redirect('floor_manage')
+    return redirect_back_to_master(request, 'floor_manage')
 
 
 @login_required
@@ -6284,7 +6755,7 @@ def floor_disable(request, pk):
     obj.save()
     _log_master_audit(request, 'update', 'Floor', str(pk), f'Disabled Floor: {obj.name}')
     messages.success(request, f'Floor "{obj.name}" disabled successfully.')
-    return redirect('floor_manage')
+    return redirect_back_to_master(request, 'floor_manage')
 
 @login_required
 @require_http_methods(["GET", "POST"])
@@ -6397,15 +6868,12 @@ def toggle_on_call_status_view(request, pk):
             })
 
         messages.success(request, msg)
-        referer = request.META.get('HTTP_REFERER')
-        if referer:
-            return HttpResponseRedirect(referer)
-        return redirect('therapist_master_manage')
+        return redirect_back_to_master(request, 'therapist_master_manage')
     except Exception as e:
         if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.GET.get('ajax') == '1':
             return JsonResponse({'success': False, 'error': str(e)}, status=500)
         messages.error(request, f"Error toggling on-call status: {str(e)}")
-        return redirect('therapist_master_manage')
+        return redirect_back_to_master(request, 'therapist_master_manage')
 
 
 

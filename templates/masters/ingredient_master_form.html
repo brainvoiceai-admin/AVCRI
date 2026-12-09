@@ -22,7 +22,7 @@
                 {% if object %}Edit Ingredient{% else %}Add New Ingredient{% endif %}
             </h2>
             <div>
-                <a href="{% url 'ingredient_master_manage' %}" class="btn btn-secondary">
+                <a href="{% if return_url %}{{ return_url }}{% else %}{% url 'ingredient_master_manage' %}{% endif %}" class="btn btn-secondary">
                     <i class="fas fa-arrow-left me-2"></i>Back to Ingredients
                 </a>
             </div>
@@ -48,6 +48,7 @@
                     <div class="card-body">
                         <form method="post">
                             {% csrf_token %}
+                            {% if next_url %}<input type="hidden" name="next" value="{{ next_url }}">{% endif %}
                             
                             <div class="row">
                                 {% if object %}
@@ -117,7 +118,7 @@
                             </div>
                             
                             <div class="d-flex justify-content-between">
-                                <a href="{% url 'ingredient_master_manage' %}" class="btn btn-secondary">
+                                <a href="{% if return_url %}{{ return_url }}{% else %}{% url 'ingredient_master_manage' %}{% endif %}" class="btn btn-secondary">
                                     <i class="fas fa-times me-2"></i>Cancel
                                 </a>
                                 <button type="submit" class="btn btn-primary">

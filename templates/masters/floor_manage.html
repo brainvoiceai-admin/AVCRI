@@ -64,24 +64,49 @@
         <div class="card mb-4">
             <div class="card-body">
                 <form method="get" action="{% url 'floor_manage' %}" id="filterForm">
-                    <div class="row">
-                        <div class="col-md-6">
-                            <input type="text" class="form-control" name="search" placeholder="Search floors..." value="{{ search }}">
-                        </div>
+                    <div class="row g-2 align-items-end">
                         <div class="col-md-3">
-                            <select class="form-select" name="status">
+                            <label for="searchInput" class="form-label small text-muted mb-1">Search</label>
+                            <input type="text" class="form-control" name="search" id="searchInput" placeholder="Search floors..." value="{{ search }}">
+                        </div>
+                        <div class="col-md-2">
+                            <label for="statusFilter" class="form-label small text-muted mb-1">Status</label>
+                            <select class="form-select" name="status" id="statusFilter">
                                 <option value="">All Status</option>
                                 <option value="active" {% if status_filter == 'active' %}selected{% endif %}>Active</option>
                                 <option value="inactive" {% if status_filter == 'inactive' %}selected{% endif %}>Inactive</option>
                             </select>
                         </div>
-                        <div class="col-md-3">
-                            <button type="submit" class="btn btn-primary w-100"><i class="fas fa-search"></i> Filter</button>
+                        <div class="col-md-2">
+                            <label for="usageFilter" class="form-label small text-muted mb-1">Usage</label>
+                            <select class="form-select" name="usage" id="usageFilter">
+                                <option value="">All</option>
+                                <option value="used" {% if usage_filter == 'used' %}selected{% endif %}>Assigned to Rooms</option>
+                                <option value="unused" {% if usage_filter == 'unused' %}selected{% endif %}>Unused</option>
+                            </select>
                         </div>
-                    </div>
-                    <div class="row mt-2">
-                        <div class="col-md-12">
-                            <a href="{% url 'floor_manage' %}" class="btn btn-outline-secondary btn-sm"><i class="fas fa-times"></i> Clear Filters</a>
+                        <div class="col-md-2">
+                            <label for="sortFilter" class="form-label small text-muted mb-1">Sort By</label>
+                            <select class="form-select" name="sort" id="sortFilter">
+                                <option value="name_asc" {% if sort_filter == 'name_asc' or not sort_filter %}selected{% endif %}>Name (A–Z)</option>
+                                <option value="name_desc" {% if sort_filter == 'name_desc' %}selected{% endif %}>Name (Z–A)</option>
+                                <option value="newest" {% if sort_filter == 'newest' %}selected{% endif %}>Newest First</option>
+                                <option value="oldest" {% if sort_filter == 'oldest' %}selected{% endif %}>Oldest First</option>
+                            </select>
+                        </div>
+                        <div class="col-md-1">
+                            <label for="perPageFilter" class="form-label small text-muted mb-1">Rows</label>
+                            <select class="form-select" name="per_page" id="perPageFilter">
+                                {% for sz in per_page_choices %}
+                                <option value="{{ sz }}" {% if per_page == sz %}selected{% endif %}>{{ sz }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-md-2">
+                            <div class="d-flex gap-2">
+                                <button type="submit" class="btn btn-primary flex-grow-1" id="filterButton"><i class="fas fa-search me-1"></i>Filter</button>
+                                <a href="{% url 'floor_manage' %}" class="btn btn-outline-secondary" id="clearFilters" title="Clear Filters"><i class="fas fa-times"></i></a>
+                            </div>
                         </div>
                     </div>
                 </form>
@@ -119,13 +144,13 @@
                                 </td>
                                 <td>
                                     <div class="btn-group" role="group">
-                                        <a href="{% url 'floor_update' pk=item.pk %}" class="btn btn-sm btn-outline-primary" title="Edit"><i class="fas fa-edit"></i></a>
+                                        <a href="{% url 'floor_update' pk=item.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-primary" title="Edit"><i class="fas fa-edit"></i></a>
                                         {% if item.is_active %}
-                                        <a href="{% url 'floor_disable' pk=item.pk %}" class="btn btn-sm btn-outline-warning" title="Disable" onclick="return confirm('Disable {{ item.name }}?');"><i class="fas fa-ban"></i></a>
+                                        <a href="{% url 'floor_disable' pk=item.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-warning" title="Disable" onclick="return confirm('Disable {{ item.name }}?');"><i class="fas fa-ban"></i></a>
                                         {% else %}
-                                        <a href="{% url 'floor_enable' pk=item.pk %}" class="btn btn-sm btn-outline-success" title="Enable"><i class="fas fa-check"></i></a>
+                                        <a href="{% url 'floor_enable' pk=item.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-success" title="Enable"><i class="fas fa-check"></i></a>
                                         {% endif %}
-                                        <a href="{% url 'floor_delete' pk=item.pk %}" class="btn btn-sm btn-outline-danger" title="Delete" onclick="return confirm('Delete {{ item.name }}? This cannot be undone.');"><i class="fas fa-trash"></i></a>
+                                        <a href="{% url 'floor_delete' pk=item.pk %}?next={{ current_list_url|urlencode }}" class="btn btn-sm btn-outline-danger" title="Delete" onclick="return confirm('Delete {{ item.name }}? This cannot be undone.');"><i class="fas fa-trash"></i></a>
                                     </div>
                                 </td>
                             </tr>
@@ -145,11 +170,11 @@
         <nav class="mt-4">
             <ul class="pagination justify-content-center">
                 {% if page_obj.has_previous %}
-                <li class="page-item"><a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if search %}&search={{ search }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}">Previous</a></li>
+                <li class="page-item"><a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Previous</a></li>
                 {% endif %}
                 <li class="page-item active"><span class="page-link">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span></li>
                 {% if page_obj.has_next %}
-                <li class="page-item"><a class="page-link" href="?page={{ page_obj.next_page_number }}{% if search %}&search={{ search }}{% endif %}{% if status_filter %}&status={{ status_filter }}{% endif %}">Next</a></li>
+                <li class="page-item"><a class="page-link" href="?page={{ page_obj.next_page_number }}{% if filter_querystring %}&{{ filter_querystring }}{% endif %}">Next</a></li>
                 {% endif %}
             </ul>
         </nav>

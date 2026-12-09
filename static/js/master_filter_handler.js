@@ -101,6 +101,19 @@ const MasterFilterHandler = (function () {
      * Reset all filters
      */
     function clearFilters() {
+        const filterForm = document.getElementById(config.filterFormId);
+        if (filterForm) {
+            filterForm.querySelectorAll('input[type="text"], input[type="search"], input[type="number"]').forEach(el => {
+                el.value = '';
+            });
+            filterForm.querySelectorAll('select').forEach(sel => {
+                sel.selectedIndex = 0;
+            });
+            filterForm.submit();
+            return;
+        }
+        const searchInput = document.getElementById(config.searchInputId);
+        const statusFilter = document.getElementById('statusFilter');
         const gradeFilter = document.getElementById('gradeFilter');
         const genderFilter = document.getElementById('genderFilter');
 
@@ -109,9 +122,7 @@ const MasterFilterHandler = (function () {
         if (gradeFilter) gradeFilter.value = '';
         if (genderFilter) genderFilter.value = '';
 
-        if (filterForm) {
-            filterForm.submit();
-        } else if (typeof window.filterTable === 'function') {
+        if (typeof window.filterTable === 'function') {
             window.filterTable();
         } else if (config.onFilter) {
             config.onFilter();
