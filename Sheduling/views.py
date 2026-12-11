@@ -2015,6 +2015,19 @@ def therapy_entry(request):
                         room_obj = TreatmentRoom.objects.filter(room_no=room_no).first()
                         if not room_obj:
                             return JsonResponse({'error': 'room_not_found', 'room_no': room_no}, status=400)
+                        if not is_nurse:
+                            try:
+                                from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms
+                                if is_steam_therapy_treatment(therapy_name_val, therapy_code_val):
+                                    if not getattr(room_obj, 'is_active', False) or not getattr(room_obj, 'is_steam_room', False):
+                                        steam_rooms = get_steam_therapy_rooms()
+                                        rooms_hint = ', '.join(steam_rooms) if steam_rooms else 'configured Steam Rooms'
+                                        return JsonResponse({
+                                            'error': 'steam_room_required',
+                                            'message': f'Steam therapy can only be allocated to an active designated Steam Room ({rooms_hint}). Room {room_obj.room_no} is not an active Steam Room.',
+                                        }, status=400)
+                            except Exception as st_alloc_err:
+                                print(f"[STEAM ALLOCATE VALIDATION] Error: {st_alloc_err}")
 
                 # therapists optional
                 therapist_codes = payload.get('therapists') or []
@@ -4528,6 +4541,22 @@ def allocate_therapy(request):
         room = TreatmentRoom.objects.filter(room_no=room_no).first()
         if not room:
             return JsonResponse({"error": f"TreatmentRoom {room_no} not found"}, status=400)
+        if not nurse_treatment:
+            try:
+                from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms
+                if is_steam_therapy_treatment(payload.get("therapy_name"), payload.get("therapy_code")):
+                    if not getattr(room, "is_active", False) or not getattr(room, "is_steam_room", False):
+                        steam_rooms = get_steam_therapy_rooms()
+                        rooms_hint = ", ".join(steam_rooms) if steam_rooms else "configured Steam Rooms"
+                        return JsonResponse(
+                            {
+                                "error": "steam_room_required",
+                                "message": f"Steam therapy can only be allocated to an active designated Steam Room ({rooms_hint}). Room {room.room_no} is not an active Steam Room.",
+                            },
+                            status=400,
+                        )
+            except Exception as st_err:
+                print(f"[STEAM ALLOCATE VALIDATION] Error: {st_err}")
 
     # therapists: optional list of therapist_codes that should be assigned for every date
     # Skip therapist allocation for nurse treatments (already checked above)
@@ -5790,8 +5819,8 @@ def schedule_therapies_api(request):
         if not date_filter:
             return JsonResponse({'error': 'Date is required'}, status=400)
         
-        # Import the scheduling algorithm
-        from allocation_logic import expand_therapies_for_visit
+        # Import the current scheduling algorithm (enforces Steam, Vamanam, Vasthi, Dhara, Cottage & Wheelchair rules)
+        from final_allocation import expand_therapies_for_visit
         
         # Get draft allocations to process
         from .models import TherapyAllocation
@@ -5805,9 +5834,16 @@ def schedule_therapies_api(request):
             if not allocations.exists():
                 return JsonResponse({'error': 'No draft therapies found with the specified IDs'}, status=400)
         else:
-            # Process all draft allocations (regardless of date range)
-            # This allows scheduling even if no therapies exist for the specific date
-            allocations = TherapyAllocation.objects.filter(status='draft')
+            # Scope to draft allocations having draft bookings on the requested date
+            parsed_date = parse_date(str(date_filter))
+            if parsed_date:
+                allocations = TherapyAllocation.objects.filter(
+                    status='draft',
+                    bookings__date=parsed_date,
+                    bookings__status='draft',
+                ).distinct()
+            else:
+                allocations = TherapyAllocation.objects.filter(status='draft')
             
             if not allocations.exists():
                 return JsonResponse({
@@ -5828,12 +5864,10 @@ def schedule_therapies_api(request):
         # Process each allocation
         for allocation in allocations:
             try:
-                # Convert TherapyAllocation to Visit format for the algorithm
-                # This is a simplified conversion - you may need to adjust based on your data structure
-                visit_id = allocation.id  # Using allocation ID as visit ID for now
+                visit_id = allocation.id
                 
-                # Run the scheduling algorithm
-                tasks = expand_therapies_for_visit(visit_id, create_bookings=True)
+                # Run the scheduling algorithm for the requested date
+                tasks = expand_therapies_for_visit(visit_id, date_filter, create_bookings=True)
                 
                 if isinstance(tasks, dict) and "error" in tasks:
                     # Algorithm returned an error
@@ -7026,7 +7060,26 @@ def reschedule_options_api(request):
                     "display": display_str,
                     "is_registered_slot": is_reg_slot
                 })
-                
+
+        # Compute Available-Grade (1 Senior Mandatory) & Senior Swap options (strictly read-only)
+        grade_swap_options = {
+            "applicable": False,
+            "has_any_option": False,
+            "req_total": int(therapy_req.get("total", 1) or 0),
+            "slots": [],
+        }
+        if str(failure_reason or "").strip().lower() != "patient inactive":
+            try:
+                from allocation_engine.rescheduling.senior_swap_rescheduler import (
+                    preview_available_grade_and_swap_options,
+                )
+                grade_swap_options = preview_available_grade_and_swap_options(
+                    allocation, booking, target_date
+                )
+            except Exception as gs_err:
+                print(f"[WARN reschedule_options_api] grade_swap_options error: {gs_err}")
+                grade_swap_options["error"] = str(gs_err)
+
         return JsonResponse({
             "success": True,
             "allocation_id": allocation.id,
@@ -7039,7 +7092,8 @@ def reschedule_options_api(request):
             "is_shortage_failure": is_shortage_failure,
             "can_use_helping_in_registered_slot": can_use_helping_in_registered_slot,
             "helping_unavailable_reason": helping_unavailable_reason,
-            "available_slots": available_slots
+            "available_slots": available_slots,
+            "grade_swap_options": grade_swap_options,
         })
         
     except json.JSONDecodeError:
@@ -7067,6 +7121,7 @@ def reschedule_therapy_api(request):
         target_slot_id = data.get('target_slot_id')
         use_registered_slot = bool(data.get('use_registered_slot', False))
         registered_slot_id = data.get('registered_slot_id')
+        reschedule_mode = (data.get('reschedule_mode') or '').strip()
         
         if not allocation_id or not date:
             return JsonResponse({'error': 'allocation_id and date are required'}, status=400)
@@ -7086,6 +7141,33 @@ def reschedule_therapy_api(request):
 
             # Check if there's an existing booking for this date
             booking = Booking.objects.filter(allocation=allocation, date=target_date).first()
+
+            # Option C: Available Grades (Mandatory 1 Senior) or Senior Therapist Swap
+            if reschedule_mode in ('direct_available_grades', 'senior_swap'):
+                try:
+                    reg_no = getattr(getattr(allocation, 'patient', None), 'pat_reg_no', None)
+                    _refresh_patient_staying_rooms([reg_no] if reg_no else [])
+                except Exception:
+                    pass
+
+                from allocation_engine.rescheduling.senior_swap_rescheduler import (
+                    execute_available_grade_or_swap_reschedule,
+                )
+                ok, payload, status_code = execute_available_grade_or_swap_reschedule(
+                    allocation=allocation,
+                    booking=booking,
+                    target_date=target_date,
+                    target_slot_id=target_slot_id,
+                    mode=reschedule_mode,
+                    selected_senior_code=data.get('selected_senior_code') or '',
+                    selected_additional_codes=data.get('selected_additional_codes') or [],
+                    donor_booking_id=data.get('donor_booking_id'),
+                    donor_senior_code=data.get('donor_senior_code') or '',
+                    donor_replacement_code=data.get('donor_replacement_code') or '',
+                    reason=data.get('reason') or '',
+                    user=request.user if request.user.is_authenticated else None,
+                )
+                return JsonResponse(payload, status=status_code)
 
             # Capture before state for reschedule history
             before_date = target_date
@@ -7431,12 +7513,12 @@ def reschedule_all_failed_api(request):
                     ]
 
                 if not booking:
-                    # Create booking if it doesn't exist
+                    # Create booking if it doesn't exist (leave room=None so allocator enforces therapy room rules)
                     booking = Booking.objects.create(
                         allocation=allocation,
                         date=filter_date,
                         timeslot=allocation.timeslot,
-                        room=allocation.room,
+                        room=None,
                         status='draft',
                         snapshot_therapy_name=(allocation.therapy_name or '')[:255]
                     )
@@ -9463,6 +9545,7 @@ def patient_emergency_afternoon_slots_api(request):
             room_reason = ''
 
             if needs_room:
+                from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms
                 room_cand = allocate_treatment_room(
                     target_date,
                     slot,
@@ -9472,7 +9555,8 @@ def patient_emergency_afternoon_slots_api(request):
                     patient_staying_room=getattr(pat, 'pat_room_no', None),
                     patient=pat,
                     booking_id=booking.id,
-                    is_wheelchair=getattr(booking, 'is_wheelchair', False)
+                    is_wheelchair=bool(getattr(booking, 'is_wheelchair', False) or (alloc and getattr(alloc, 'is_wheelchair', False))),
+                    therapy_code=alloc.therapy_code if alloc else None,
                 )
                 if room_cand:
                     room_available = True
@@ -9480,7 +9564,14 @@ def patient_emergency_afternoon_slots_api(request):
                     cand_room_id = room_cand.pk
                 else:
                     room_available = False
-                    room_reason = 'No treatment room available'
+                    if alloc and is_steam_therapy_treatment(alloc.therapy_name, alloc.therapy_code):
+                        steam_rooms = get_steam_therapy_rooms()
+                        if steam_rooms:
+                            room_reason = f"No steam therapy room ({', '.join(steam_rooms)}) available"
+                        else:
+                            room_reason = 'No steam therapy rooms configured in Room Master'
+                    else:
+                        room_reason = 'No treatment room available'
             else:
                 room_available = True
                 staying_no = get_staying_room_display_number(getattr(pat, 'pat_room_no', '')) if pat else ''
@@ -9783,22 +9874,100 @@ def patient_emergency_confirm_reschedule_api(request):
 
         final_assigned = retained_therapists + replacement_therapists
 
-        # Determine target room
+        # Determine and strictly validate target room
+        from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms, is_vamanam_treatment
+        alloc_therapy_name = alloc.therapy_name if alloc else None
+        alloc_therapy_code = alloc.therapy_code if alloc else None
+        is_steam = is_steam_therapy_treatment(alloc_therapy_name, alloc_therapy_code)
+        is_vamanam = is_vamanam_treatment(alloc_therapy_name, alloc_therapy_code)
+        is_wc = bool(getattr(booking, 'is_wheelchair', False) or (alloc and getattr(alloc, 'is_wheelchair', False)))
+
         target_room_obj = None
-        if target_room_id:
-            target_room_obj = TreatmentRoom.objects.filter(pk=target_room_id).first()
-        elif needs_room:
-            target_room_obj = allocate_treatment_room(
-                target_date,
-                target_slot,
-                last_room=None,
-                therapy_name=alloc.therapy_name if alloc else None,
-                patient_id=getattr(pat, 'id', None),
-                patient_staying_room=getattr(pat, 'pat_room_no', None),
-                patient=pat,
-                booking_id=booking.id,
-                is_wheelchair=getattr(booking, 'is_wheelchair', False)
-            )
+        if needs_room:
+            if target_room_id:
+                cand_room = TreatmentRoom.objects.filter(pk=target_room_id).first()
+                if not cand_room or not getattr(cand_room, 'is_active', False):
+                    return JsonResponse({'error': 'Selected treatment room is invalid or inactive.'}, status=400)
+                if is_steam and not getattr(cand_room, 'is_steam_room', False):
+                    steam_rooms = get_steam_therapy_rooms()
+                    rooms_hint = ', '.join(steam_rooms) if steam_rooms else 'configured Steam Rooms'
+                    return JsonResponse({
+                        'error': f'Steam therapy can only be allocated to an active designated Steam Room ({rooms_hint}). Room {cand_room.room_no} is not a Steam Room.'
+                    }, status=400)
+                if is_vamanam and not getattr(cand_room, 'is_vamanam_room', False):
+                    return JsonResponse({
+                        'error': f'Vamanam therapy can only be allocated to a designated Vamanam Room. Room {cand_room.room_no} is not a Vamanam Room.'
+                    }, status=400)
+                if is_wc and not getattr(cand_room, 'is_wheelchair_accessible', False):
+                    return JsonResponse({
+                        'error': f'Wheelchair patient requires a wheelchair-accessible treatment room. Room {cand_room.room_no} is not wheelchair accessible.'
+                    }, status=400)
+
+                # Verify selected room is still unoccupied at the target afternoon slot
+                rb_busy = (
+                    RoomBooking.objects.filter(
+                        room=cand_room,
+                        date=target_date,
+                        time_slot=target_slot,
+                        status='BOOKED',
+                    )
+                    .exclude(visit_id=booking.id)
+                    .exclude(visit__status='cancelled')
+                    .exclude(therapy__status='cancelled')
+                    .exists()
+                )
+                bk_busy = (
+                    Booking.objects.filter(
+                        room=cand_room,
+                        date=target_date,
+                        timeslot=target_slot,
+                        status__in=['scheduled', 'BOOKED'],
+                    )
+                    .exclude(pk=booking.id)
+                    .exclude(allocation__status='cancelled')
+                    .exists()
+                )
+                if rb_busy or bk_busy:
+                    # Selected room was taken concurrently; try allocator for an eligible alternative
+                    target_room_obj = allocate_treatment_room(
+                        target_date,
+                        target_slot,
+                        last_room=None,
+                        therapy_name=alloc_therapy_name,
+                        patient_id=getattr(pat, 'id', None),
+                        patient_staying_room=getattr(pat, 'pat_room_no', None),
+                        patient=pat,
+                        booking_id=booking.id,
+                        is_wheelchair=is_wc,
+                        therapy_code=alloc_therapy_code,
+                    )
+                else:
+                    target_room_obj = cand_room
+            else:
+                target_room_obj = allocate_treatment_room(
+                    target_date,
+                    target_slot,
+                    last_room=None,
+                    therapy_name=alloc_therapy_name,
+                    patient_id=getattr(pat, 'id', None),
+                    patient_staying_room=getattr(pat, 'pat_room_no', None),
+                    patient=pat,
+                    booking_id=booking.id,
+                    is_wheelchair=is_wc,
+                    therapy_code=alloc_therapy_code,
+                )
+
+            if not target_room_obj:
+                if is_steam:
+                    steam_rooms = get_steam_therapy_rooms()
+                    if steam_rooms:
+                        err_msg = f"No steam therapy room ({', '.join(steam_rooms)}) is available for the selected afternoon slot."
+                    else:
+                        err_msg = 'No steam therapy rooms are configured in Room Master.'
+                    return JsonResponse({'error': err_msg}, status=400)
+                return JsonResponse({'error': 'No eligible treatment room is available for the selected afternoon slot.'}, status=400)
+        elif target_room_id:
+            target_room_obj = TreatmentRoom.objects.filter(pk=target_room_id, is_active=True).first()
 
         patient_num_id = None
         try:

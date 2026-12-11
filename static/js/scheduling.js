@@ -1620,6 +1620,631 @@ function scheduleAllDrafts() {
 
 let currentSingleRescheduleId = null;
 let currentRegisteredSlotId = null;
+let currentGradeSwapOptions = null;
+let currentGradeSwapSubMode = null; // 'direct_available_grades' | 'senior_swap'
+let currentSingleReschedulePatientName = '';
+let currentSingleRescheduleTherapyName = '';
+
+function _escapeGradeSwapHtml(str) {
+    return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function _formatTherapistOptionLabel(t) {
+    const parts = [`${t.name} (${t.code})`, t.grade || 'General', `${t.daily_sessions || 0}/6 sessions`];
+    if (t.is_helping) parts.push('Helping');
+    if (t.is_bathing_therapist) parts.push('Bathing');
+    return parts.join(' • ');
+}
+
+function _getSelectedGradeSwapSlot() {
+    if (!currentGradeSwapOptions || !Array.isArray(currentGradeSwapOptions.slots)) return null;
+    const dd = document.getElementById('gradeSwapSlotDropdown');
+    if (!dd || !dd.value) return null;
+    const sid = parseInt(dd.value, 10);
+    return currentGradeSwapOptions.slots.find(s => s.slot_id === sid) || null;
+}
+
+function _getGroupedDonorsForSlot(slotObj) {
+    if (!slotObj) return [];
+    if (Array.isArray(slotObj.grouped_donor_treatments)) {
+        return slotObj.grouped_donor_treatments;
+    }
+    // Fallback if older flat payload is ever encountered
+    const byId = {};
+    (slotObj.swap_options || []).forEach(sw => {
+        if (!byId[sw.donor_booking_id]) {
+            byId[sw.donor_booking_id] = {
+                donor_booking_id: sw.donor_booking_id,
+                donor_allocation_id: sw.donor_allocation_id,
+                donor_patient_name: sw.donor_patient_name,
+                donor_patient_reg_no: sw.donor_patient_reg_no,
+                donor_therapy_name: sw.donor_therapy_name,
+                donor_slot_id: sw.donor_slot_id,
+                donor_slot_time: sw.donor_slot_time,
+                donor_room_no: sw.donor_room_no,
+                donor_senior_count: sw.donor_senior_count,
+                swap_type: sw.swap_type,
+                donor_current_therapists: sw.donor_current_therapists,
+                pullable_seniors: [],
+            };
+        }
+        byId[sw.donor_booking_id].pullable_seniors.push({
+            senior: sw.donor_senior,
+            eligible_lower_replacements: sw.eligible_lower_replacements,
+        });
+    });
+    return Object.values(byId);
+}
+
+function _getSelectedGroupedDonor(slotObj) {
+    const donors = _getGroupedDonorsForSlot(slotObj);
+    const dd = document.getElementById('gradeSwapDonorBookingSelect');
+    if (!dd || dd.value === '') return null;
+    const idx = parseInt(dd.value, 10);
+    if (isNaN(idx) || idx < 0 || idx >= donors.length) return null;
+    return donors[idx];
+}
+
+function _getSelectedPullableSenior(donorObj) {
+    if (!donorObj || !Array.isArray(donorObj.pullable_seniors)) return null;
+    const dd = document.getElementById('gradeSwapPullSeniorSelect');
+    if (!dd || dd.value === '') return null;
+    const idx = parseInt(dd.value, 10);
+    if (isNaN(idx) || idx < 0 || idx >= donorObj.pullable_seniors.length) return null;
+    return donorObj.pullable_seniors[idx];
+}
+
+function _renderGradeBreakdownBox(slotObj) {
+    const box = document.getElementById('gradeSwapBreakdownBox');
+    if (!box) return;
+    if (!slotObj || !currentGradeSwapOptions) {
+        box.style.display = 'none';
+        return;
+    }
+
+    const req = currentGradeSwapOptions.required_grades || {
+        super_senior: 0,
+        senior: 0,
+        junior: 0,
+        trainee: 0,
+        total: currentGradeSwapOptions.req_total || 1,
+    };
+    const av = slotObj.available_grades || {
+        super_senior: 0,
+        senior: 0,
+        junior: 0,
+        trainee: 0,
+        other: 0,
+        total: (slotObj.direct_available_therapists || []).length,
+        primary_seniors: 0,
+        helping_seniors: 0,
+        primary_lower: 0,
+        helping_lower: 0,
+    };
+
+    const reqParts = [];
+    if (req.super_senior > 0) reqParts.push(`<span class="grade-chip senior-ok">Super Senior: ${req.super_senior}</span>`);
+    if (req.senior > 0) reqParts.push(`<span class="grade-chip senior-ok">Senior: ${req.senior}</span>`);
+    if (req.junior > 0) reqParts.push(`<span class="grade-chip">Junior: ${req.junior}</span>`);
+    if (req.trainee > 0) reqParts.push(`<span class="grade-chip">Trainee: ${req.trainee}</span>`);
+    if (reqParts.length === 0) reqParts.push(`<span class="grade-chip">Any Grade: ${req.total}</span>`);
+
+    const totalAvailSeniors = (av.super_senior || 0) + (av.senior || 0);
+    const srChipClass = totalAvailSeniors > 0 ? 'senior-ok' : 'senior-zero';
+    const availParts = [
+        `<span class="grade-chip ${srChipClass}">Super Senior: ${av.super_senior || 0}</span>`,
+        `<span class="grade-chip ${srChipClass}">Senior: ${av.senior || 0}</span>`,
+        `<span class="grade-chip ${(av.junior || 0) > 0 ? 'lower-ok' : ''}">Junior: ${av.junior || 0}</span>`,
+        `<span class="grade-chip ${(av.trainee || 0) > 0 ? 'lower-ok' : ''}">Trainee: ${av.trainee || 0}</span>`,
+    ];
+    if (av.other > 0) {
+        availParts.push(`<span class="grade-chip">Other: ${av.other}</span>`);
+    }
+    const helpingTotal = (av.helping_seniors || 0) + (av.helping_lower || 0);
+    if (helpingTotal > 0) {
+        availParts.push(`<span class="grade-chip helping-note">Includes ${helpingTotal} Helping (${av.helping_seniors || 0} Sr, ${av.helping_lower || 0} Lower)</span>`);
+    }
+
+    const totalLower = (av.junior || 0) + (av.trainee || 0) + (av.other || 0);
+    const ruleHint = totalAvailSeniors === 0
+        ? `0 Seniors free in ${_escapeGradeSwapHtml(slotObj.slot_time)} (${totalLower} lower-grade free) — swap 1 Senior from a multi-Senior treatment.`
+        : `Reschedule rule: Min. 1 Senior/Super Senior + ${Math.max(0, (req.total || 1) - 1)} remaining therapist(s) of any available grade.`;
+
+    box.innerHTML = `
+        <div class="grade-breakdown-row">
+            <span class="grade-breakdown-label">Required (${req.total}):</span>
+            ${reqParts.join('')}
+        </div>
+        <div class="grade-breakdown-row">
+            <span class="grade-breakdown-label">Available (${av.total}):</span>
+            ${availParts.join('')}
+        </div>
+        <div style="font-size: 11.8px; color: ${totalAvailSeniors === 0 ? '#b45309' : '#475569'}; font-weight: 600;">
+            ${ruleHint}
+        </div>
+    `;
+    box.style.display = 'flex';
+}
+
+function _renderAdditionalTherapistChecklist(containerId, labelId, slotObj, excludedCodesSet, preselectedCodes, maxCheckCount) {
+    const listEl = document.getElementById(containerId);
+    const labelEl = document.getElementById(labelId);
+    if (!listEl) return;
+
+    const reqTotal = (currentGradeSwapOptions && currentGradeSwapOptions.req_total) || 1;
+    const needed = Math.max(0, reqTotal - 1);
+    const needsBath = Boolean(currentGradeSwapOptions && currentGradeSwapOptions.needs_bath);
+
+    const candidates = (slotObj && Array.isArray(slotObj.direct_available_therapists))
+        ? slotObj.direct_available_therapists.filter(t => !excludedCodesSet.has(t.code))
+        : [];
+
+    // Pick smart default checked set of size `needed`
+    let chosenSet = new Set();
+    if (Array.isArray(preselectedCodes) && preselectedCodes.length > 0) {
+        for (const c of preselectedCodes) {
+            if (!excludedCodesSet.has(c) && candidates.some(t => t.code === c) && chosenSet.size < needed) {
+                chosenSet.add(c);
+            }
+        }
+    }
+    if (chosenSet.size < needed) {
+        // Prefer bathing-capable first when therapy needs bathing
+        const ordered = [...candidates].sort((a, b) => {
+            if (needsBath && a.is_bathing_therapist !== b.is_bathing_therapist) {
+                return a.is_bathing_therapist ? -1 : 1;
+            }
+            return 0;
+        });
+        for (const t of ordered) {
+            if (chosenSet.size >= needed) break;
+            chosenSet.add(t.code);
+        }
+    }
+
+    if (candidates.length === 0) {
+        listEl.innerHTML = '<div style="color:#b91c1c;font-size:12.5px;padding:4px;">No eligible additional therapists available in this slot.</div>';
+    } else {
+        listEl.innerHTML = candidates.map(t => {
+            const checked = chosenSet.has(t.code);
+            const badges = [];
+            badges.push(`<span style="color:#334155;">${_escapeGradeSwapHtml(t.grade || 'General')}</span>`);
+            badges.push(`<span style="color:#64748b;">${t.daily_sessions || 0}/6</span>`);
+            if (t.is_helping) badges.push('<span style="color:#b45309;font-weight:700;">Helping</span>');
+            if (t.is_bathing_therapist) badges.push('<span style="color:#0369a1;font-weight:600;">Bathing</span>');
+            return `
+                <label class="grade-swap-check-item ${checked ? 'checked' : ''}" onclick="event.stopPropagation();">
+                    <input type="checkbox" class="grade-swap-add-cb" value="${_escapeGradeSwapHtml(t.code)}" ${checked ? 'checked' : ''} onchange="onGradeSwapAdditionalCheckChange('${containerId}', '${labelId}', ${maxCheckCount}, this)">
+                    <div>
+                        <div style="font-weight:700;color:#0f172a;">${_escapeGradeSwapHtml(t.name)} <span style="font-weight:500;color:#64748b;">(${_escapeGradeSwapHtml(t.code)})</span></div>
+                        <div style="font-size:11.5px;margin-top:2px;">${badges.join(' • ')}</div>
+                    </div>
+                </label>
+            `;
+        }).join('');
+    }
+
+    _updateAdditionalChecklistLabel(containerId, labelId, needed);
+}
+
+function _updateAdditionalChecklistLabel(containerId, labelId, needed) {
+    const listEl = document.getElementById(containerId);
+    const labelEl = document.getElementById(labelId);
+    if (!listEl || !labelEl) return;
+    const checkedCount = listEl.querySelectorAll('input.grade-swap-add-cb:checked').length;
+    const prefix = containerId === 'gradeDirectAdditionalList'
+        ? `2. Select ${needed} Additional Therapist(s) (Any Available Grade)`
+        : `4. Pick ${needed} Remaining Therapist(s) for Failed Treatment (Any Available Grade)`;
+    labelEl.textContent = `${prefix} — Selected ${checkedCount}/${needed}`;
+}
+
+function onGradeSwapAdditionalCheckChange(containerId, labelId, needed, checkboxEl) {
+    const listEl = document.getElementById(containerId);
+    if (!listEl) return;
+    const checked = listEl.querySelectorAll('input.grade-swap-add-cb:checked');
+    if (checkboxEl && checkboxEl.checked && checked.length > needed) {
+        checkboxEl.checked = false;
+        showAlert('error', `You can only select ${needed} additional therapist(s) for this treatment.`);
+        return;
+    }
+    listEl.querySelectorAll('.grade-swap-check-item').forEach(lbl => {
+        const cb = lbl.querySelector('input.grade-swap-add-cb');
+        if (cb && cb.checked) lbl.classList.add('checked');
+        else lbl.classList.remove('checked');
+    });
+    _updateAdditionalChecklistLabel(containerId, labelId, needed);
+    updateGradeSwapSummaryBox();
+}
+
+function populateGradeSwapOptionsUI(gradeSwapOpts) {
+    currentGradeSwapOptions = gradeSwapOpts || null;
+    currentGradeSwapSubMode = null;
+
+    const container = document.getElementById('optionGradeSwapContainer');
+    const radio = document.getElementById('choice_grade_swap');
+    const controls = document.getElementById('gradeSwapControls');
+    const noMsg = document.getElementById('noGradeSwapOptionsMsg');
+    const diagBanner = document.getElementById('gradeSwapSlotDiagnosticBanner');
+    const slotDd = document.getElementById('gradeSwapSlotDropdown');
+    const reasonInput = document.getElementById('gradeSwapReasonInput');
+
+    if (!container || !radio) return;
+    if (reasonInput) reasonInput.value = '';
+    if (diagBanner) {
+        diagBanner.style.display = 'none';
+        diagBanner.innerHTML = '';
+    }
+
+    if (!gradeSwapOpts || !gradeSwapOpts.applicable) {
+        container.style.display = 'none';
+        radio.disabled = true;
+        radio.checked = false;
+        return;
+    }
+
+    container.style.display = 'block';
+    const slots = Array.isArray(gradeSwapOpts.slots) ? gradeSwapOpts.slots : [];
+    const diagnostics = Array.isArray(gradeSwapOpts.slot_diagnostics) ? gradeSwapOpts.slot_diagnostics : [];
+
+    if (!gradeSwapOpts.has_any_option || slots.length === 0) {
+        radio.disabled = true;
+        radio.checked = false;
+        if (controls) controls.style.display = 'none';
+        if (noMsg) noMsg.style.display = 'block';
+        if (diagBanner && diagnostics.length > 0) {
+            const lines = diagnostics.slice(0, 5).map(d => {
+                const tag = d.is_registered_slot ? ' (Registered Slot)' : '';
+                return `<div>• <strong>${_escapeGradeSwapHtml(d.slot_time)}${tag}:</strong> ${_escapeGradeSwapHtml(d.reason)}</div>`;
+            }).join('');
+            diagBanner.innerHTML = `<div style="font-weight:700;margin-bottom:3px;">Why slots are unavailable:</div>${lines}`;
+            diagBanner.style.display = 'block';
+        }
+        return;
+    }
+
+    radio.disabled = false;
+    if (noMsg) noMsg.style.display = 'none';
+    if (controls) controls.style.display = 'flex';
+
+    // If the registered slot itself failed (e.g. no room / not enough lower-grade therapists), tell the user clearly
+    const regDiag = diagnostics.find(d => d.is_registered_slot);
+    if (diagBanner && regDiag) {
+        diagBanner.innerHTML = `<strong>Registered Slot (${_escapeGradeSwapHtml(regDiag.slot_time)}) Unavailable:</strong> ${_escapeGradeSwapHtml(regDiag.reason)}`;
+        diagBanner.style.display = 'block';
+    }
+
+    if (slotDd) {
+        slotDd.innerHTML = '';
+        slots.forEach(s => {
+            const opt = document.createElement('option');
+            opt.value = s.slot_id;
+            opt.textContent = s.display || s.slot_time;
+            slotDd.appendChild(opt);
+        });
+    }
+
+    onGradeSwapSlotChange();
+}
+
+function onGradeSwapSlotChange() {
+    const slotObj = _getSelectedGradeSwapSlot();
+    const toggleWrap = document.getElementById('gradeSwapModeToggle');
+    const directCountEl = document.getElementById('btnGradeDirectCount');
+    const swapCountEl = document.getElementById('btnGradeSwapCount');
+
+    if (!slotObj) return;
+
+    _renderGradeBreakdownBox(slotObj);
+
+    const canDirect = Boolean(slotObj.can_direct_reschedule);
+    const canSwap = Boolean(slotObj.can_swap_reschedule);
+    const donors = _getGroupedDonorsForSlot(slotObj);
+
+    // Always keep BOTH tabs visible with live counts so staff can inspect either mode & diagnostics
+    if (toggleWrap) toggleWrap.style.display = 'flex';
+    if (directCountEl) directCountEl.textContent = String((slotObj.direct_seniors || []).length);
+    if (swapCountEl) swapCountEl.textContent = String(donors.length);
+
+    if (canDirect) {
+        setGradeSwapSubMode('direct_available_grades');
+    } else if (canSwap) {
+        setGradeSwapSubMode('senior_swap');
+    } else {
+        setGradeSwapSubMode('senior_swap');
+    }
+}
+
+function setGradeSwapSubMode(subMode) {
+    const slotObj = _getSelectedGradeSwapSlot();
+    if (!slotObj) return;
+
+    currentGradeSwapSubMode = subMode;
+    const directPanel = document.getElementById('gradeDirectPanel');
+    const swapPanel = document.getElementById('gradeSwapPanel');
+    const btnDirect = document.getElementById('btnGradeDirectMode');
+    const btnSwap = document.getElementById('btnGradeSwapMode');
+
+    if (btnDirect) btnDirect.classList.toggle('active', subMode === 'direct_available_grades');
+    if (btnSwap) btnSwap.classList.toggle('active', subMode === 'senior_swap');
+
+    const reqTotal = (currentGradeSwapOptions && currentGradeSwapOptions.req_total) || 1;
+    const neededAdditional = Math.max(0, reqTotal - 1);
+
+    if (subMode === 'direct_available_grades') {
+        if (directPanel) directPanel.style.display = 'flex';
+        if (swapPanel) swapPanel.style.display = 'none';
+
+        const unavailMsg = document.getElementById('gradeDirectUnavailableMsg');
+        const fieldsWrap = document.getElementById('gradeDirectFieldsWrap');
+        const canDirect = Boolean(slotObj.can_direct_reschedule);
+
+        if (!canDirect) {
+            if (unavailMsg) {
+                unavailMsg.textContent = slotObj.direct_unavailable_reason || 'No free Senior / Super Senior therapist available in this slot. Switch to the Senior Swap tab.';
+                unavailMsg.style.display = 'block';
+            }
+            if (fieldsWrap) fieldsWrap.style.display = 'none';
+            updateGradeSwapSummaryBox();
+            return;
+        }
+
+        if (unavailMsg) unavailMsg.style.display = 'none';
+        if (fieldsWrap) fieldsWrap.style.display = 'flex';
+
+        const seniorDd = document.getElementById('gradeDirectSeniorSelect');
+        if (seniorDd) {
+            seniorDd.innerHTML = '';
+            (slotObj.direct_seniors || []).forEach(s => {
+                const opt = document.createElement('option');
+                opt.value = s.code;
+                opt.textContent = _formatTherapistOptionLabel(s);
+                seniorDd.appendChild(opt);
+            });
+            if (Array.isArray(slotObj.suggested_direct_codes) && slotObj.suggested_direct_codes.length > 0) {
+                const firstCode = slotObj.suggested_direct_codes[0];
+                if ((slotObj.direct_seniors || []).some(s => s.code === firstCode)) {
+                    seniorDd.value = firstCode;
+                }
+            }
+        }
+        const addField = document.getElementById('gradeDirectAdditionalField');
+        if (addField) addField.style.display = neededAdditional > 0 ? 'block' : 'none';
+        onGradeDirectSeniorChange();
+    } else {
+        if (directPanel) directPanel.style.display = 'none';
+        if (swapPanel) swapPanel.style.display = 'flex';
+
+        const unavailMsg = document.getElementById('gradeSwapUnavailableMsg');
+        const fieldsWrap = document.getElementById('gradeSwapFieldsWrap');
+        const donors = _getGroupedDonorsForSlot(slotObj);
+
+        if (!slotObj.can_swap_reschedule || donors.length === 0) {
+            if (unavailMsg) {
+                unavailMsg.textContent = slotObj.swap_unavailable_reason || 'No eligible scheduled multi-Senior treatment is available to swap in this slot.';
+                unavailMsg.style.display = 'block';
+            }
+            if (fieldsWrap) fieldsWrap.style.display = 'none';
+            updateGradeSwapSummaryBox();
+            return;
+        }
+
+        if (unavailMsg) unavailMsg.style.display = 'none';
+        if (fieldsWrap) fieldsWrap.style.display = 'flex';
+
+        const donorBookingDd = document.getElementById('gradeSwapDonorBookingSelect');
+        if (donorBookingDd) {
+            donorBookingDd.innerHTML = '';
+            donors.forEach((d, idx) => {
+                const opt = document.createElement('option');
+                opt.value = String(idx);
+                const swapTag = d.swap_type === 'same_slot' ? 'Same Slot' : 'Daily Cap Relief (6/6)';
+                const roomLabel = d.donor_room_no && d.donor_room_no !== '—' ? `, Room ${d.donor_room_no}` : '';
+                opt.textContent = `${d.donor_patient_name} — ${d.donor_therapy_name} (${d.donor_slot_time}${roomLabel}) • ${d.donor_senior_count} Seniors [${swapTag}]`;
+                donorBookingDd.appendChild(opt);
+            });
+        }
+        const addField = document.getElementById('gradeSwapAdditionalField');
+        if (addField) addField.style.display = neededAdditional > 0 ? 'block' : 'none';
+        onGradeSwapDonorBookingChange();
+    }
+}
+
+function onGradeDirectSeniorChange() {
+    const slotObj = _getSelectedGradeSwapSlot();
+    if (!slotObj || !slotObj.can_direct_reschedule) return;
+    const reqTotal = (currentGradeSwapOptions && currentGradeSwapOptions.req_total) || 1;
+    const neededAdditional = Math.max(0, reqTotal - 1);
+    const seniorDd = document.getElementById('gradeDirectSeniorSelect');
+    const selectedSenior = seniorDd ? seniorDd.value : '';
+
+    if (neededAdditional > 0) {
+        const excluded = new Set(selectedSenior ? [selectedSenior] : []);
+        _renderAdditionalTherapistChecklist(
+            'gradeDirectAdditionalList',
+            'gradeDirectAdditionalLabel',
+            slotObj,
+            excluded,
+            slotObj.suggested_direct_codes || [],
+            neededAdditional
+        );
+    }
+    updateGradeSwapSummaryBox();
+}
+
+function onGradeSwapDonorBookingChange() {
+    const slotObj = _getSelectedGradeSwapSlot();
+    const donorObj = _getSelectedGroupedDonor(slotObj);
+    const pullSeniorDd = document.getElementById('gradeSwapPullSeniorSelect');
+    const detailsBox = document.getElementById('gradeSwapDonorDetails');
+    const replDd = document.getElementById('gradeSwapReplacementSelect');
+
+    if (!slotObj || !donorObj) {
+        if (detailsBox) detailsBox.style.display = 'none';
+        if (pullSeniorDd) pullSeniorDd.innerHTML = '';
+        if (replDd) replDd.innerHTML = '';
+        updateGradeSwapSummaryBox();
+        return;
+    }
+
+    if (pullSeniorDd) {
+        pullSeniorDd.innerHTML = '';
+        (donorObj.pullable_seniors || []).forEach((ps, idx) => {
+            const opt = document.createElement('option');
+            opt.value = String(idx);
+            const s = ps.senior;
+            const bathTag = s.is_bathing ? ' • ★ Currently Bathing' : '';
+            opt.textContent = `${s.name} (${s.code}) — ${s.grade} • ${s.daily_sessions || 0}/6 sessions${bathTag}`;
+            pullSeniorDd.appendChild(opt);
+        });
+    }
+
+    onGradeSwapPullSeniorChange();
+}
+
+function onGradeSwapPullSeniorChange() {
+    const slotObj = _getSelectedGradeSwapSlot();
+    const donorObj = _getSelectedGroupedDonor(slotObj);
+    const pullEntry = _getSelectedPullableSenior(donorObj);
+    const detailsBox = document.getElementById('gradeSwapDonorDetails');
+    const replDd = document.getElementById('gradeSwapReplacementSelect');
+
+    if (!slotObj || !donorObj || !pullEntry) {
+        if (detailsBox) detailsBox.style.display = 'none';
+        if (replDd) replDd.innerHTML = '';
+        updateGradeSwapSummaryBox();
+        return;
+    }
+
+    if (detailsBox) {
+        const pillsHtml = (donorObj.donor_current_therapists || []).map(t => {
+            const isPulled = t.code === pullEntry.senior.code;
+            const cls = isPulled ? 'pulled' : (t.is_senior ? 'senior' : '');
+            const bathTag = t.is_bathing ? ' ★ Bathing' : '';
+            const pulledTag = isPulled ? ' (Pulling)' : '';
+            return `<span class="grade-swap-pill ${cls}">${_escapeGradeSwapHtml(t.name)} — ${_escapeGradeSwapHtml(t.grade)}${bathTag}${pulledTag}</span>`;
+        }).join('');
+        detailsBox.innerHTML = `
+            <div><strong>Donor Treatment:</strong> ${_escapeGradeSwapHtml(donorObj.donor_patient_name)} (${_escapeGradeSwapHtml(donorObj.donor_patient_reg_no)}) — ${_escapeGradeSwapHtml(donorObj.donor_therapy_name)} | Slot: ${_escapeGradeSwapHtml(donorObj.donor_slot_time)} | Room: ${_escapeGradeSwapHtml(donorObj.donor_room_no)}</div>
+            <div style="margin-top:4px;font-size:12px;">Currently assigned (${donorObj.donor_senior_count} Senior(s) — keeps &ge; 1 Senior after swap):</div>
+            <div class="grade-swap-pills">${pillsHtml}</div>
+        `;
+        detailsBox.style.display = 'block';
+    }
+
+    if (replDd) {
+        replDd.innerHTML = '';
+        (pullEntry.eligible_lower_replacements || []).forEach(r => {
+            const opt = document.createElement('option');
+            opt.value = r.code;
+            opt.textContent = _formatTherapistOptionLabel(r);
+            replDd.appendChild(opt);
+        });
+    }
+
+    onGradeSwapReplacementChange();
+}
+
+function onGradeSwapReplacementChange() {
+    const slotObj = _getSelectedGradeSwapSlot();
+    const donorObj = _getSelectedGroupedDonor(slotObj);
+    const pullEntry = _getSelectedPullableSenior(donorObj);
+    if (!slotObj || !donorObj || !pullEntry) return;
+
+    const reqTotal = (currentGradeSwapOptions && currentGradeSwapOptions.req_total) || 1;
+    const neededAdditional = Math.max(0, reqTotal - 1);
+    const replDd = document.getElementById('gradeSwapReplacementSelect');
+    const selectedReplCode = replDd ? replDd.value : '';
+
+    if (neededAdditional > 0) {
+        const excluded = new Set([pullEntry.senior.code]);
+        if (selectedReplCode) {
+            if (donorObj.swap_type === 'same_slot') {
+                excluded.add(selectedReplCode);
+            } else {
+                const replObj = (pullEntry.eligible_lower_replacements || []).find(r => r.code === selectedReplCode);
+                if (replObj && ((replObj.daily_sessions || 0) + 2 > 6)) {
+                    excluded.add(selectedReplCode);
+                }
+            }
+        }
+        _renderAdditionalTherapistChecklist(
+            'gradeSwapAdditionalList',
+            'gradeSwapAdditionalLabel',
+            slotObj,
+            excluded,
+            [],
+            neededAdditional
+        );
+    }
+    updateGradeSwapSummaryBox();
+}
+
+function updateGradeSwapSummaryBox() {
+    const summaryBox = document.getElementById('gradeSwapSummaryBox');
+    if (!summaryBox) return;
+
+    const slotObj = _getSelectedGradeSwapSlot();
+    if (!slotObj || !currentGradeSwapSubMode) {
+        summaryBox.style.display = 'none';
+        return;
+    }
+
+    const roomPart = (currentGradeSwapOptions && currentGradeSwapOptions.needs_room && slotObj.room_no && slotObj.room_no !== '—')
+        ? `, Room ${slotObj.room_no}`
+        : '';
+
+    const therapistNameByCode = (code) => {
+        const found = (slotObj.direct_available_therapists || []).find(t => t.code === code);
+        return found ? `${found.name} (${found.grade})` : code;
+    };
+
+    if (currentGradeSwapSubMode === 'direct_available_grades') {
+        if (!slotObj.can_direct_reschedule) {
+            summaryBox.style.display = 'none';
+            return;
+        }
+        const seniorDd = document.getElementById('gradeDirectSeniorSelect');
+        const seniorCode = seniorDd ? seniorDd.value : '';
+        const addCodes = Array.from(document.querySelectorAll('#gradeDirectAdditionalList input.grade-swap-add-cb:checked')).map(cb => cb.value);
+        const teamLabels = [therapistNameByCode(seniorCode), ...addCodes.map(therapistNameByCode)].filter(Boolean);
+        summaryBox.innerHTML = `
+            <div><strong>Action Summary (Direct Available Grades):</strong></div>
+            <div>• Schedule <strong>${_escapeGradeSwapHtml(currentSingleRescheduleTherapyName)}</strong> at <strong>${_escapeGradeSwapHtml(slotObj.slot_time)}${_escapeGradeSwapHtml(roomPart)}</strong></div>
+            <div>• Assigned Team: ${_escapeGradeSwapHtml(teamLabels.join(' + '))}</div>
+        `;
+        summaryBox.style.display = 'block';
+    } else if (currentGradeSwapSubMode === 'senior_swap') {
+        if (!slotObj.can_swap_reschedule) {
+            summaryBox.style.display = 'none';
+            return;
+        }
+        const donorObj = _getSelectedGroupedDonor(slotObj);
+        const pullEntry = _getSelectedPullableSenior(donorObj);
+        const replDd = document.getElementById('gradeSwapReplacementSelect');
+        const replCode = replDd ? replDd.value : '';
+        if (!donorObj || !pullEntry) {
+            summaryBox.style.display = 'none';
+            return;
+        }
+        const replObj = (pullEntry.eligible_lower_replacements || []).find(r => r.code === replCode);
+        const replLabel = replObj ? `${replObj.name} (${replObj.grade})` : replCode;
+        const pulledLabel = `${pullEntry.senior.name} (${pullEntry.senior.grade})`;
+        const addCodes = Array.from(document.querySelectorAll('#gradeSwapAdditionalList input.grade-swap-add-cb:checked')).map(cb => cb.value);
+        const targetTeamLabels = [pulledLabel, ...addCodes.map(therapistNameByCode)].filter(Boolean);
+
+        summaryBox.innerHTML = `
+            <div><strong>Action Summary (Atomic Senior Swap + Reschedule):</strong></div>
+            <div>1. Donor (${_escapeGradeSwapHtml(donorObj.donor_patient_name)} — ${_escapeGradeSwapHtml(donorObj.donor_therapy_name)}, ${_escapeGradeSwapHtml(donorObj.donor_slot_time)}): Replace <strong>${_escapeGradeSwapHtml(pulledLabel)}</strong> &rarr; <strong>${_escapeGradeSwapHtml(replLabel)}</strong></div>
+            <div>2. Failed Therapy (${_escapeGradeSwapHtml(currentSingleRescheduleTherapyName)} at <strong>${_escapeGradeSwapHtml(slotObj.slot_time)}${_escapeGradeSwapHtml(roomPart)}</strong>): Assign <strong>${_escapeGradeSwapHtml(targetTeamLabels.join(' + '))}</strong></div>
+        `;
+        summaryBox.style.display = 'block';
+    }
+}
 
 function rescheduleSingleFailed(id) {
     // Get the selected date from the date filter
@@ -1671,6 +2296,8 @@ function openSingleRescheduleModal(id, targetDate) {
         }
 
         currentRegisteredSlotId = data.registered_slot_id || null;
+        currentSingleReschedulePatientName = data.patient_name || 'Patient';
+        currentSingleRescheduleTherapyName = data.therapy_name || 'Therapy';
 
         // Set patient & therapy details
         document.getElementById('singleReschedulePatient').textContent = data.patient_name || 'Patient';
@@ -1681,13 +2308,15 @@ function openSingleRescheduleModal(id, targetDate) {
         const helpingContainer = document.getElementById('optionHelpingTherapistContainer');
         const choiceHelping = document.getElementById('choice_helping');
         const choiceAvailableSlot = document.getElementById('choice_available_slot');
+        const choiceGradeSwap = document.getElementById('choice_grade_swap');
         const dropdown = document.getElementById('availableSlotsDropdown');
         const noSlotsMsg = document.getElementById('noAvailableSlotsMsg');
 
         // Reset dropdown
         dropdown.innerHTML = '<option value="">-- Select Time Slot --</option>';
 
-        if (data.available_slots && data.available_slots.length > 0) {
+        const hasAvailableSlots = Boolean(data.available_slots && data.available_slots.length > 0);
+        if (hasAvailableSlots) {
             data.available_slots.forEach(slot => {
                 const opt = document.createElement('option');
                 opt.value = slot.slot_id;
@@ -1701,9 +2330,15 @@ function openSingleRescheduleModal(id, targetDate) {
             dropdown.disabled = true;
         }
 
+        // Populate Option C (Available Grades with 1 Mandatory Senior / Senior Swap)
+        populateGradeSwapOptionsUI(data.grade_swap_options);
+        const hasGradeSwapOption = Boolean(data.grade_swap_options && data.grade_swap_options.applicable && data.grade_swap_options.has_any_option);
+
         // Show/hide and enable/disable Option 1 (Helping Therapist) based on shortage & availability
         const helpingMsg = document.getElementById('helpingNotAvailableMsg');
         const canUseHelping = data.is_shortage_failure && data.can_use_helping_in_registered_slot;
+
+        if (choiceGradeSwap) choiceGradeSwap.checked = false;
 
         if (data.is_shortage_failure) {
             helpingContainer.style.display = 'block';
@@ -1715,7 +2350,14 @@ function openSingleRescheduleModal(id, targetDate) {
             } else {
                 choiceHelping.disabled = true;
                 choiceHelping.checked = false;
-                choiceAvailableSlot.checked = true;
+                if (hasAvailableSlots) {
+                    choiceAvailableSlot.checked = true;
+                } else if (hasGradeSwapOption && choiceGradeSwap) {
+                    choiceAvailableSlot.checked = false;
+                    choiceGradeSwap.checked = true;
+                } else {
+                    choiceAvailableSlot.checked = true;
+                }
                 if (helpingMsg) {
                     helpingMsg.style.display = 'block';
                     helpingMsg.textContent = data.helping_unavailable_reason || 'Helping therapist not available in registered slot';
@@ -1725,7 +2367,14 @@ function openSingleRescheduleModal(id, targetDate) {
             helpingContainer.style.display = 'none';
             choiceHelping.disabled = true;
             choiceHelping.checked = false;
-            choiceAvailableSlot.checked = true;
+            if (hasAvailableSlots) {
+                choiceAvailableSlot.checked = true;
+            } else if (hasGradeSwapOption && choiceGradeSwap) {
+                choiceAvailableSlot.checked = false;
+                choiceGradeSwap.checked = true;
+            } else {
+                choiceAvailableSlot.checked = true;
+            }
             if (helpingMsg) helpingMsg.style.display = 'none';
         }
 
@@ -1742,8 +2391,10 @@ function openSingleRescheduleModal(id, targetDate) {
 function syncRescheduleCardStyles() {
     const helpingContainer = document.getElementById('optionHelpingTherapistContainer');
     const slotContainer = document.getElementById('optionAvailableSlotContainer');
+    const gradeSwapContainer = document.getElementById('optionGradeSwapContainer');
     const choiceHelping = document.getElementById('choice_helping');
     const choiceSlot = document.getElementById('choice_available_slot');
+    const choiceGradeSwap = document.getElementById('choice_grade_swap');
 
     if (helpingContainer) {
         if (choiceHelping && choiceHelping.disabled) {
@@ -1764,27 +2415,49 @@ function syncRescheduleCardStyles() {
             slotContainer.classList.remove('selected');
         }
     }
+
+    if (gradeSwapContainer) {
+        if (choiceGradeSwap && choiceGradeSwap.disabled) {
+            gradeSwapContainer.classList.add('disabled');
+            gradeSwapContainer.classList.remove('selected');
+        } else if (choiceGradeSwap && choiceGradeSwap.checked) {
+            gradeSwapContainer.classList.add('selected');
+            gradeSwapContainer.classList.remove('disabled');
+        } else {
+            gradeSwapContainer.classList.remove('selected', 'disabled');
+        }
+    }
 }
 
-function selectRescheduleChoice(choice) {
+function selectRescheduleChoice(choice, quiet) {
     const choiceHelping = document.getElementById('choice_helping');
     const choiceSlot = document.getElementById('choice_available_slot');
+    const choiceGradeSwap = document.getElementById('choice_grade_swap');
     const dropdown = document.getElementById('availableSlotsDropdown');
 
     if (choice === 'helping') {
         if (choiceHelping && !choiceHelping.disabled) {
             choiceHelping.checked = true;
             if (choiceSlot) choiceSlot.checked = false;
+            if (choiceGradeSwap) choiceGradeSwap.checked = false;
             syncRescheduleCardStyles();
         }
     } else if (choice === 'slot') {
         if (choiceSlot) {
             choiceSlot.checked = true;
             if (choiceHelping) choiceHelping.checked = false;
+            if (choiceGradeSwap) choiceGradeSwap.checked = false;
             syncRescheduleCardStyles();
-            if (dropdown && !dropdown.disabled) {
+            if (!quiet && dropdown && !dropdown.disabled) {
                 dropdown.focus();
             }
+        }
+    } else if (choice === 'grade_swap') {
+        if (choiceGradeSwap && !choiceGradeSwap.disabled) {
+            choiceGradeSwap.checked = true;
+            if (choiceHelping) choiceHelping.checked = false;
+            if (choiceSlot) choiceSlot.checked = false;
+            syncRescheduleCardStyles();
         }
     }
 }
@@ -1793,9 +2466,11 @@ function onAvailableSlotDropdownChange(e) {
     if (e && e.stopPropagation) e.stopPropagation();
     const choiceSlot = document.getElementById('choice_available_slot');
     const choiceHelping = document.getElementById('choice_helping');
+    const choiceGradeSwap = document.getElementById('choice_grade_swap');
     if (choiceSlot) {
         choiceSlot.checked = true;
         if (choiceHelping) choiceHelping.checked = false;
+        if (choiceGradeSwap) choiceGradeSwap.checked = false;
         syncRescheduleCardStyles();
     }
 }
@@ -1805,6 +2480,8 @@ function closeSingleRescheduleModal() {
     if (modal) modal.style.display = 'none';
     currentSingleRescheduleId = null;
     currentRegisteredSlotId = null;
+    currentGradeSwapOptions = null;
+    currentGradeSwapSubMode = null;
 }
 
 function submitSingleReschedule() {
@@ -1813,6 +2490,7 @@ function submitSingleReschedule() {
     const targetDate = document.getElementById('failed-date').value;
     const choiceHelping = document.getElementById('choice_helping');
     const choiceSlot = document.getElementById('choice_available_slot');
+    const choiceGradeSwap = document.getElementById('choice_grade_swap');
     const dropdown = document.getElementById('availableSlotsDropdown');
 
     let requestData = {
@@ -1822,6 +2500,8 @@ function submitSingleReschedule() {
 
     const helpingContainer = document.getElementById('optionHelpingTherapistContainer');
     const isHelpingVisible = helpingContainer && helpingContainer.style.display !== 'none';
+    const gradeSwapContainer = document.getElementById('optionGradeSwapContainer');
+    const isGradeSwapVisible = gradeSwapContainer && gradeSwapContainer.style.display !== 'none';
 
     if (choiceHelping && choiceHelping.checked && !choiceHelping.disabled && isHelpingVisible) {
         requestData.use_registered_slot = true;
@@ -1838,6 +2518,69 @@ function submitSingleReschedule() {
         requestData.target_slot_id = parseInt(selectedSlotId, 10);
         requestData.use_registered_slot = false;
         requestData.allow_helping_fallback = false;
+    } else if (choiceGradeSwap && choiceGradeSwap.checked && !choiceGradeSwap.disabled && isGradeSwapVisible) {
+        const slotObj = _getSelectedGradeSwapSlot();
+        if (!slotObj) {
+            alert('Please select a target time slot.');
+            return;
+        }
+        const reqTotal = (currentGradeSwapOptions && currentGradeSwapOptions.req_total) || 1;
+        const neededAdditional = Math.max(0, reqTotal - 1);
+        const reasonInput = document.getElementById('gradeSwapReasonInput');
+        const userNote = reasonInput ? reasonInput.value.trim() : '';
+
+        requestData.target_slot_id = slotObj.slot_id;
+        requestData.reschedule_mode = currentGradeSwapSubMode;
+        requestData.reason = userNote;
+
+        if (currentGradeSwapSubMode === 'direct_available_grades') {
+            if (!slotObj.can_direct_reschedule) {
+                alert(slotObj.direct_unavailable_reason || 'No free Senior therapist is available in this slot. Please switch to the Senior Swap tab.');
+                return;
+            }
+            const seniorDd = document.getElementById('gradeDirectSeniorSelect');
+            const selectedSeniorCode = seniorDd ? seniorDd.value : '';
+            if (!selectedSeniorCode) {
+                alert('Please select a mandatory Senior / Super Senior therapist.');
+                return;
+            }
+            const addCodes = Array.from(
+                document.querySelectorAll('#gradeDirectAdditionalList input.grade-swap-add-cb:checked')
+            ).map(cb => cb.value);
+            if (neededAdditional > 0 && addCodes.length !== neededAdditional) {
+                alert(`Please select exactly ${neededAdditional} additional therapist(s) (total required: ${reqTotal}).`);
+                return;
+            }
+            requestData.selected_senior_code = selectedSeniorCode;
+            requestData.selected_additional_codes = addCodes;
+        } else if (currentGradeSwapSubMode === 'senior_swap') {
+            if (!slotObj.can_swap_reschedule) {
+                alert(slotObj.swap_unavailable_reason || 'No multi-Senior donor treatment is available to swap in this slot. Please switch to the Free Senior tab or pick another slot.');
+                return;
+            }
+            const donorObj = _getSelectedGroupedDonor(slotObj);
+            const pullEntry = _getSelectedPullableSenior(donorObj);
+            const replDd = document.getElementById('gradeSwapReplacementSelect');
+            const replCode = replDd ? replDd.value : '';
+            if (!donorObj || !pullEntry || !replCode) {
+                alert('Please select a scheduled multi-Senior donor treatment, a Senior therapist to pull, and an available lower-grade replacement therapist.');
+                return;
+            }
+            const addCodes = Array.from(
+                document.querySelectorAll('#gradeSwapAdditionalList input.grade-swap-add-cb:checked')
+            ).map(cb => cb.value);
+            if (neededAdditional > 0 && addCodes.length !== neededAdditional) {
+                alert(`Please select exactly ${neededAdditional} remaining therapist(s) for the failed treatment (total required: ${reqTotal}).`);
+                return;
+            }
+            requestData.donor_booking_id = donorObj.donor_booking_id;
+            requestData.donor_senior_code = pullEntry.senior.code;
+            requestData.donor_replacement_code = replCode;
+            requestData.selected_additional_codes = addCodes;
+        } else {
+            alert('Please select a valid Available Grades / Senior Swap option.');
+            return;
+        }
     } else {
         alert('Please select a reschedule option.');
         return;

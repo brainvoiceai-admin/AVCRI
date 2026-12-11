@@ -55,6 +55,7 @@ def allocate_treatment_room(
     patient=None,
     booking_id=None,
     is_wheelchair=False,
+    therapy_code=None,
     *,
     config: RoomAllocationConfig = RESCHEDULING_ROOM_CONFIG,
 ):
@@ -161,9 +162,11 @@ def allocate_treatment_room(
             pass
         return None
 
+    effective_therapy_code = therapy_code or (getattr(patient, 'therapy_code', None) if patient else None)
+
     # STEAM THERAPY RESTRICTION: Always allocate strictly to designated steam therapy rooms (dynamic from Room Master)
     try:
-        if is_steam_therapy_treatment(therapy_name):
+        if is_steam_therapy_treatment(therapy_name, therapy_code=effective_therapy_code):
             steam_rooms = get_steam_therapy_rooms()
             for candidate_room_no in steam_rooms:
                 steam_room = check_room_availability(candidate_room_no)
@@ -179,7 +182,7 @@ def allocate_treatment_room(
 
     # VAMANAM THERAPY RESTRICTION: Dedicated Vamanam room allocation (Primary first: TR-11/TR-12, then Secondary: TR-9)
     try:
-        if is_vamanam_treatment(therapy_name):
+        if is_vamanam_treatment(therapy_name, therapy_code=effective_therapy_code):
             v_room = allocate_vamanam_treatment_room(
                 date, time_slot, check_room_availability, booking_id=booking_id
             )
@@ -191,8 +194,7 @@ def allocate_treatment_room(
 
     # VASTHI THERAPY RESTRICTION: Dedicated room allocation function for Vasthi treatments
     try:
-        therapy_code = getattr(patient, 'therapy_code', None) if patient else None
-        if is_vasthi_treatment(therapy_name, therapy_code):
+        if is_vasthi_treatment(therapy_name, effective_therapy_code):
             return allocate_vasthi_treatment_room(
                 date,
                 time_slot,
@@ -210,7 +212,7 @@ def allocate_treatment_room(
     # If this therapy is marked as Dhara & Pizhichil in Therapy Master:
     # Maintain the same room until patient discharge, even across cancellations or rescheduling.
     try:
-        if is_dhara_pizhichil_treatment(therapy_name=therapy_name):
+        if is_dhara_pizhichil_treatment(therapy_name=therapy_name, therapy_code=effective_therapy_code):
             assigned_room = get_dhara_pizhichil_assigned_room(patient_id=patient_id, patient=patient)
             if assigned_room:
                 room_obj = check_room_availability(assigned_room.room_no)
@@ -319,7 +321,11 @@ def allocate_treatment_room(
         return None
 
     # FALLBACK: Legacy logic if patient_staying_room is not provided and not OP
-    is_dhara_pizichil = is_dhara_pizhichil_treatment(therapy_name=therapy_name) if therapy_name else False
+    is_dhara_pizichil = (
+        is_dhara_pizhichil_treatment(therapy_name=therapy_name, therapy_code=effective_therapy_code)
+        if (therapy_name or effective_therapy_code)
+        else False
+    )
 
     if config.use_reschedule_legacy_fallback:
         previous_room_no = None
