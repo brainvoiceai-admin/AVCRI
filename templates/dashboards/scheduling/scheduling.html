@@ -42,8 +42,8 @@
             padding: 0 !important;
             border-radius: 16px !important;
             width: 100% !important;
-            max-width: 660px !important;
-            max-height: 90vh !important;
+            max-width: 780px !important;
+            max-height: 92vh !important;
             display: flex !important;
             flex-direction: column !important;
             box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25), 0 0 0 1px rgba(0, 0, 0, 0.08) !important;
@@ -247,7 +247,8 @@
             outline: none !important;
         }
 
-        #noAvailableSlotsMsg {
+        #noAvailableSlotsMsg,
+        #noGradeSwapOptionsMsg {
             color: #dc2626 !important;
             background: #fef2f2 !important;
             border: 1px solid #fecaca !important;
@@ -256,6 +257,269 @@
             font-size: 13px !important;
             font-weight: 600 !important;
             margin-top: 8px !important;
+        }
+
+        /* Option C: Available Grades (Mandatory Senior) & Senior Swap Controls */
+        .grade-swap-badge {
+            background: #fef3c7 !important;
+            color: #92400e !important;
+            border: 1px solid #fcd34d !important;
+            padding: 2px 9px !important;
+            border-radius: 6px !important;
+            font-weight: 700 !important;
+            font-size: 12.5px !important;
+        }
+
+        .grade-swap-controls {
+            margin-top: 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .grade-swap-field label {
+            display: block;
+            font-size: 13px;
+            font-weight: 700;
+            color: #1e293b;
+            margin-bottom: 5px;
+        }
+
+        .grade-swap-select,
+        .grade-swap-input {
+            width: 100% !important;
+            font-size: 14px !important;
+            font-weight: 500 !important;
+            min-height: 40px !important;
+            padding: 7px 11px !important;
+            border-radius: 8px !important;
+            border: 1.5px solid #cbd5e1 !important;
+            background: #ffffff !important;
+            color: #0f172a !important;
+            box-sizing: border-box !important;
+        }
+
+        .grade-swap-select:focus,
+        .grade-swap-input:focus {
+            border-color: #2563eb !important;
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14) !important;
+            outline: none !important;
+        }
+
+        .grade-swap-mode-toggle {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .grade-swap-mode-btn {
+            flex: 1;
+            min-width: 170px;
+            padding: 8px 12px;
+            border-radius: 8px;
+            border: 1.5px solid #cbd5e1;
+            background: #f8fafc;
+            color: #334155;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            text-align: center;
+            transition: all 0.15s ease;
+        }
+
+        .grade-swap-mode-btn.active {
+            border-color: #2563eb;
+            background: #dbeafe;
+            color: #1e40af;
+        }
+
+        .grade-swap-mode-btn:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+        }
+
+        .grade-swap-donor-box {
+            background: #fffbeb;
+            border: 1px solid #fde68a;
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-size: 13px;
+            color: #78350f;
+            margin-top: 8px;
+        }
+
+        .grade-swap-pills {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-top: 6px;
+        }
+
+        .grade-swap-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 3px 8px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 600;
+            background: #e2e8f0;
+            color: #1e293b;
+        }
+
+        .grade-swap-pill.senior {
+            background: #dbeafe;
+            color: #1e40af;
+            border: 1px solid #93c5fd;
+        }
+
+        .grade-swap-pill.pulled {
+            background: #fee2e2;
+            color: #991b1b;
+            border: 1px solid #fca5a5;
+            text-decoration: line-through;
+        }
+
+        .grade-swap-checklist {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+            gap: 8px;
+            max-height: 170px;
+            overflow-y: auto;
+            padding: 8px;
+            border: 1.5px solid #e2e8f0;
+            border-radius: 8px;
+            background: #f8fafc;
+        }
+
+        .grade-swap-check-item {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            padding: 7px 9px;
+            border-radius: 7px;
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+            font-size: 12.5px;
+            cursor: pointer;
+            margin: 0 !important;
+            line-height: 1.35;
+        }
+
+        .grade-swap-check-item.checked {
+            border-color: #2563eb;
+            background: #eff6ff;
+        }
+
+        .grade-swap-check-item.disabled-item {
+            opacity: 0.45;
+            cursor: not-allowed;
+            background: #f1f5f9;
+        }
+
+        .grade-swap-summary-box {
+            background: #f0fdf4;
+            border: 1.5px solid #86efac;
+            border-radius: 8px;
+            padding: 10px 13px;
+            font-size: 13px;
+            color: #166534;
+            line-height: 1.5;
+        }
+
+        .grade-breakdown-box {
+            background: #f8fafc;
+            border: 1.5px solid #cbd5e1;
+            border-radius: 9px;
+            padding: 10px 12px;
+            font-size: 12.5px;
+            display: flex;
+            flex-direction: column;
+            gap: 7px;
+        }
+
+        .grade-breakdown-row {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+
+        .grade-breakdown-label {
+            font-weight: 700;
+            color: #334155;
+            min-width: 112px;
+        }
+
+        .grade-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 8px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            background: #e2e8f0;
+            color: #1e293b;
+        }
+
+        .grade-chip.senior-ok {
+            background: #dbeafe;
+            color: #1e40af;
+            border: 1px solid #93c5fd;
+        }
+
+        .grade-chip.senior-zero {
+            background: #fef2f2;
+            color: #b91c1c;
+            border: 1px solid #fecaca;
+        }
+
+        .grade-chip.lower-ok {
+            background: #ecfdf5;
+            color: #047857;
+            border: 1px solid #a7f3d0;
+        }
+
+        .grade-chip.helping-note {
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fde68a;
+        }
+
+        .grade-swap-info-banner {
+            background: #fffbeb;
+            border: 1px solid #fcd34d;
+            border-radius: 8px;
+            padding: 8px 12px;
+            font-size: 12.5px;
+            color: #92400e;
+            line-height: 1.45;
+        }
+
+        .grade-swap-tab-empty {
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            border-radius: 8px;
+            padding: 10px 12px;
+            font-size: 13px;
+            color: #991b1b;
+            line-height: 1.45;
+        }
+
+        .grade-swap-mode-btn .tab-count {
+            display: inline-block;
+            margin-left: 5px;
+            padding: 1px 6px;
+            border-radius: 999px;
+            font-size: 11.5px;
+            background: rgba(15, 23, 42, 0.08);
+            color: inherit;
+        }
+
+        .grade-swap-mode-btn.active .tab-count {
+            background: #2563eb;
+            color: #ffffff;
         }
 
         /* Modal Footer */
@@ -1321,6 +1585,96 @@
                                         </div>
                                     </div>
                                 </label>
+                            </div>
+
+                            <!-- Option C: Reschedule with Available Grades (1 Senior Mandatory / Senior Swap) -->
+                            <div id="optionGradeSwapContainer" class="reschedule-option-card" onclick="selectRescheduleChoice('grade_swap')" style="display: none;">
+                                <div style="display: flex; align-items: flex-start; gap: 14px; width: 100%;">
+                                    <input type="radio" name="reschedule_choice" id="choice_grade_swap" value="grade_swap" class="reschedule-radio" onchange="syncRescheduleCardStyles()">
+                                    <div style="flex: 1; min-width: 0;">
+                                        <div class="reschedule-option-title">
+                                            <span>Reschedule with Available Grades (1 Senior Mandatory)</span>
+                                            <span class="grade-swap-badge">Senior Swap Supported</span>
+                                        </div>
+                                        <div class="reschedule-option-desc">
+                                            Assign 1 Senior / Super Senior therapist and fill remaining therapist(s) with any available grade (Primary or Helping). If no Senior is free, swap an extra Senior from a scheduled multi-Senior treatment (VIP &amp; Preferred bookings excluded).
+                                        </div>
+
+                                        <div id="noGradeSwapOptionsMsg" style="display: none;">
+                                            No eligible time slots found with a free Senior therapist or a valid multi-Senior swap.
+                                        </div>
+                                        <div id="gradeSwapSlotDiagnosticBanner" class="grade-swap-info-banner" style="display: none; margin-top: 8px;"></div>
+
+                                        <div id="gradeSwapControls" class="grade-swap-controls" style="display: none;" onclick="event.stopPropagation(); selectRescheduleChoice('grade_swap', true);">
+                                            <!-- Target Slot -->
+                                            <div class="grade-swap-field">
+                                                <label for="gradeSwapSlotDropdown">Select Target Time Slot</label>
+                                                <select id="gradeSwapSlotDropdown" class="grade-swap-select" onchange="onGradeSwapSlotChange()"></select>
+                                            </div>
+
+                                            <!-- Required vs Available Grades Breakdown -->
+                                            <div id="gradeSwapBreakdownBox" class="grade-breakdown-box" style="display: none;"></div>
+
+                                            <!-- Always-visible Mode Tabs with Live Counts -->
+                                            <div id="gradeSwapModeToggle" class="grade-swap-mode-toggle">
+                                                <button type="button" id="btnGradeDirectMode" class="grade-swap-mode-btn" onclick="setGradeSwapSubMode('direct_available_grades')">
+                                                    Use Free Senior <span id="btnGradeDirectCount" class="tab-count">0</span>
+                                                </button>
+                                                <button type="button" id="btnGradeSwapMode" class="grade-swap-mode-btn" onclick="setGradeSwapSubMode('senior_swap')">
+                                                    Swap Senior from Multi-Senior Treatment <span id="btnGradeSwapCount" class="tab-count">0</span>
+                                                </button>
+                                            </div>
+
+                                            <!-- Sub-panel A: Direct Available Grades (Free Senior Available) -->
+                                            <div id="gradeDirectPanel" style="display: none; flex-direction: column; gap: 10px;">
+                                                <div id="gradeDirectUnavailableMsg" class="grade-swap-tab-empty" style="display: none;"></div>
+                                                <div id="gradeDirectFieldsWrap" style="display: flex; flex-direction: column; gap: 10px;">
+                                                    <div class="grade-swap-field">
+                                                        <label for="gradeDirectSeniorSelect">1. Select Mandatory Senior / Super Senior Therapist</label>
+                                                        <select id="gradeDirectSeniorSelect" class="grade-swap-select" onchange="onGradeDirectSeniorChange()"></select>
+                                                    </div>
+                                                    <div id="gradeDirectAdditionalField" class="grade-swap-field" style="display: none;">
+                                                        <label id="gradeDirectAdditionalLabel">2. Select Additional Therapist(s) (Any Available Grade)</label>
+                                                        <div id="gradeDirectAdditionalList" class="grade-swap-checklist"></div>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            <!-- Sub-panel B: Grouped 4-Step Senior Swap from Scheduled Multi-Senior Treatment -->
+                                            <div id="gradeSwapPanel" style="display: none; flex-direction: column; gap: 10px;">
+                                                <div id="gradeSwapUnavailableMsg" class="grade-swap-tab-empty" style="display: none;"></div>
+                                                <div id="gradeSwapFieldsWrap" style="display: flex; flex-direction: column; gap: 10px;">
+                                                    <div class="grade-swap-field">
+                                                        <label for="gradeSwapDonorBookingSelect">1. Pick Scheduled Donor Treatment (&ge; 2 Seniors, VIP &amp; Preferred Excluded)</label>
+                                                        <select id="gradeSwapDonorBookingSelect" class="grade-swap-select" onchange="onGradeSwapDonorBookingChange()"></select>
+                                                        <div id="gradeSwapDonorDetails" class="grade-swap-donor-box" style="display: none;"></div>
+                                                    </div>
+                                                    <div class="grade-swap-field">
+                                                        <label for="gradeSwapPullSeniorSelect">2. Pick Senior / Super Senior Therapist to Pull from Donor Treatment</label>
+                                                        <select id="gradeSwapPullSeniorSelect" class="grade-swap-select" onchange="onGradeSwapPullSeniorChange()"></select>
+                                                    </div>
+                                                    <div class="grade-swap-field">
+                                                        <label for="gradeSwapReplacementSelect">3. Pick Available Lower-Grade Therapist to Swap INTO Donor Treatment</label>
+                                                        <select id="gradeSwapReplacementSelect" class="grade-swap-select" onchange="onGradeSwapReplacementChange()"></select>
+                                                    </div>
+                                                    <div id="gradeSwapAdditionalField" class="grade-swap-field" style="display: none;">
+                                                        <label id="gradeSwapAdditionalLabel">4. Pick Remaining Therapist(s) for Failed Treatment (Any Available Grade)</label>
+                                                        <div id="gradeSwapAdditionalList" class="grade-swap-checklist"></div>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            <!-- Optional Audit Note -->
+                                            <div class="grade-swap-field">
+                                                <label for="gradeSwapReasonInput">Reason / Audit Note (Optional)</label>
+                                                <input type="text" id="gradeSwapReasonInput" class="grade-swap-input" placeholder="e.g. Resolved grade shortage with available grades / senior swap">
+                                            </div>
+
+                                            <!-- Live Summary Preview -->
+                                            <div id="gradeSwapSummaryBox" class="grade-swap-summary-box" style="display: none;"></div>
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
 
                         </div>
