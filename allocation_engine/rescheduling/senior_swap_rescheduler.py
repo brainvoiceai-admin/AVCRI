@@ -334,6 +334,7 @@ def _check_slot_and_room_for_target(allocation, booking, target_date, canonical_
                 patient=patient_obj,
                 booking_id=booking_id,
                 is_wheelchair=is_wc,
+                therapy_code=therapy_code,
                 config=RESCHEDULING_ROOM_CONFIG,
             )
         except Exception:

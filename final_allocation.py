@@ -92,7 +92,7 @@ from allocation_engine.core.allocators.slot_policy import (
 )
 
 
-def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None):
+def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None, therapy_code=None):
     """Backward-compatible scheduling shim delegating to allocation_engine.core.allocators.room_allocator."""
     return _allocate_treatment_room_core(
         date=date,
@@ -104,6 +104,7 @@ def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, 
         patient=patient,
         booking_id=booking_id,
         is_wheelchair=is_wheelchair,
+        therapy_code=therapy_code,
         config=SCHEDULING_ROOM_CONFIG,
     )
 

@@ -100,7 +100,7 @@ def create_therapist_booking_safe(therapist, date, time_slot, therapy_name, pati
     )
 
 
-def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None):
+def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None, therapy_code=None):
     return _allocate_treatment_room_core(
         date=date,
         time_slot=time_slot,
@@ -111,6 +111,7 @@ def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, 
         patient=patient,
         booking_id=booking_id,
         is_wheelchair=is_wheelchair,
+        therapy_code=therapy_code,
         config=SCHEDULING_ROOM_CONFIG,
     )
 
