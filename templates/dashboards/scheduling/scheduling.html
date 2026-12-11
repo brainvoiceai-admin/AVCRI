@@ -1059,9 +1059,6 @@
                                 <label class="filter-label">Filter by Date</label>
                                 <input type="date" id="failed-date" value="{{ date_filter }}">
                             </div>
-                            <button class="btn btn-secondary" id="reschedule-all">
-                                <span>🔄</span> Reschedule All
-                            </button>
                         </div>
 
                         <div class="loading" id="failed-loading">
@@ -1171,10 +1168,10 @@
                                     style="background: #f59e0b; color: white; font-weight: 600; padding: 10px 18px; display: inline-flex; align-items: center; gap: 8px; border: none; border-radius: 8px; cursor: pointer; box-shadow: 0 2px 6px rgba(245,158,11,0.25); white-space: nowrap; font-size: 14px; height: 42px;">
                                     <span style="font-size: 16px;">🚨</span> Emergency Rescheduling
                                 </button>
-                                <button class="btn" id="patient-emergency-reschedule-btn" title="Emergency Reschedule for Fever Patients"
+                                <button class="btn" id="patient-emergency-reschedule-btn" title="Patient Emergency Reschedule"
                                     type="button" onclick="openPatientEmergencyRescheduleModal()"
                                     style="background: #e11d48; color: white; font-weight: 600; padding: 10px 18px; display: inline-flex; align-items: center; gap: 8px; border: none; border-radius: 8px; cursor: pointer; box-shadow: 0 2px 6px rgba(225,29,72,0.25); white-space: nowrap; font-size: 14px; height: 42px;">
-                                    <span style="font-size: 16px;">🤒</span> Patient Emergency Reschedule
+                                    <span style="font-size: 16px;">⚠️</span> Patient Emergency Reschedule
                                 </button>
                                 <button class="btn btn-primary" id="export-therapy-excel" title="Export to Excel"
                                     style="background: #10b981; color: white; font-weight: 600; padding: 10px 18px; display: inline-flex; align-items: center; gap: 8px; border: none; border-radius: 8px; cursor: pointer; white-space: nowrap; font-size: 14px; height: 42px;">
@@ -1190,7 +1187,7 @@
                         <div class="filters">
                             <div class="filter-group">
                                 <label class="filter-label">Filter by Date</label>
-                                <input type="date" id="scheduled-date" value="{{ date_filter }}">
+                                <input type="date" id="scheduled-date" value="{{ date_filter }}" autocomplete="off">
                             </div>
                             <div class="filter-group" style="flex: 1;">
                                 <label class="filter-label">Search by Patient Name</label>
@@ -1226,7 +1223,7 @@
                                     <tbody id="therapist-scheduled-body">
                                         {% if therapist_bookings %}
                                         {% for booking in therapist_bookings %}
-                                        <tr>
+                                        <tr{% if booking.is_rescheduled %} class="row-rescheduled"{% endif %}>
                                             <td>
                                                 <button type="button" class="patient-name-link"
                                                     data-patient-name="{{ booking.allocation.patient.pat_name }}"
@@ -1236,7 +1233,18 @@
                                                     </div>
                                                 </button>
                                             </td>
-                                            <td>{{ booking.allocation.therapy_name }}</td>
+                                            <td>
+                                                {% if booking.is_rescheduled %}
+                                                <div style="display: flex; align-items: center; gap: 8px;">
+                                                    <span>{{ booking.allocation.therapy_name }}</span>
+                                                    <button type="button" class="btn-change-log" data-allocation-id="{{ booking.allocation.id }}" data-booking-id="{{ booking.id }}" data-date="{{ booking.date|date:'Y-m-d' }}" title="View Change Log" style="background: #3b82f6; color: white; border: none; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 11px; font-weight: 600; white-space: nowrap;">
+                                                        📋 Change Log
+                                                    </button>
+                                                </div>
+                                                {% else %}
+                                                {{ booking.allocation.therapy_name }}
+                                                {% endif %}
+                                            </td>
                                             <td>{% if booking.timeslot %}{{ booking.timeslot.slot_time|format_12hour }}{% else %}—{% endif %}{% if booking.vamanam_timing or booking.allocation.vamanam_timing %}<br><span class="badge bg-danger text-white" style="font-size:11px; font-weight:600; padding:2px 6px; border-radius:4px;"><i class="fas fa-stopwatch me-1"></i>Start: {{ booking.vamanam_timing|default:booking.allocation.vamanam_timing }}</span>{% endif %}</td>
                                             <td>{{ booking.date|date:"d/m/Y" }}</td>
                                             <td>
@@ -1328,7 +1336,7 @@
                                     <tbody id="nurse-scheduled-body">
                                         {% if nurse_bookings %}
                                         {% for booking in nurse_bookings %}
-                                        <tr>
+                                        <tr{% if booking.is_rescheduled %} class="row-rescheduled"{% endif %}>
                                             <td>
                                                 <button type="button" class="patient-name-link"
                                                     data-patient-name="{{ booking.allocation.patient.pat_name }}"
@@ -1336,7 +1344,18 @@
                                                     <div style="font-weight: 500;">{{ booking.allocation.patient.pat_name }} ({{ booking.allocation.patient.pat_reg_no }})</div>
                                                 </button>
                                             </td>
-                                            <td>{{ booking.allocation.therapy_name }}</td>
+                                            <td>
+                                                {% if booking.is_rescheduled %}
+                                                <div style="display: flex; align-items: center; gap: 8px;">
+                                                    <span>{{ booking.allocation.therapy_name }}</span>
+                                                    <button type="button" class="btn-change-log" data-allocation-id="{{ booking.allocation.id }}" data-booking-id="{{ booking.id }}" data-date="{{ booking.date|date:'Y-m-d' }}" title="View Change Log" style="background: #3b82f6; color: white; border: none; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 11px; font-weight: 600; white-space: nowrap;">
+                                                        📋 Change Log
+                                                    </button>
+                                                </div>
+                                                {% else %}
+                                                {{ booking.allocation.therapy_name }}
+                                                {% endif %}
+                                            </td>
                                             <td>{{ booking.date|date:"d/m/Y" }}</td>
                                             <td>
                                                 {% if booking.allocation.patient.pat_room_no %}
@@ -1998,16 +2017,16 @@
             </div>
         </div>
 
-        <!-- Patient Emergency Reschedule Modal (Fever Patients) -->
+        <!-- Patient Emergency Reschedule Modal -->
         <div id="patientEmergencyRescheduleModal" class="modal" style="display: none;">
             <div class="modal-content">
                 <div class="modal-header">
                     <div>
                         <h3 class="modal-title">
-                            <span style="font-size: 22px;">🤒</span> Patient Emergency Reschedule (Fever Patients)
+                            <span style="font-size: 22px;">⚠️</span> Patient Emergency Reschedule
                         </h3>
                         <div style="font-size: 12px; color: #64748b; margin-top: 2px;">
-                            Reschedule a patient who developed a fever from morning session to an afternoon slot with maximum original therapist continuity.
+                            Reschedule a patient treatment from morning session to an afternoon slot with maximum original therapist continuity.
                         </div>
                     </div>
                     <span class="close" onclick="closePatientEmergencyRescheduleModal()" title="Close">&times;</span>
@@ -2019,7 +2038,7 @@
                         <div style="background: #fff1f2; border: 1px solid #fecdd3; border-radius: 10px; padding: 16px; margin-bottom: 20px;">
                             <div style="font-size: 13px; font-weight: 700; color: #9f1239; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between;">
                                 <div style="display: flex; align-items: center; gap: 6px;">
-                                    <i class="fas fa-filter" style="color: #e11d48;"></i> Filter Morning Treatments for Fever Reschedule
+                                    <i class="fas fa-filter" style="color: #e11d48;"></i> Filter Morning Treatments for Emergency Reschedule
                                 </div>
                                 <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #881337; cursor: pointer;">
                                     <input type="checkbox" id="pemOnlyMorningToggle" checked onchange="loadPatientEmergencyTreatments()" style="accent-color: #e11d48; cursor: pointer;">
@@ -2085,7 +2104,7 @@
                                 <i class="fas fa-arrow-left"></i> Back to Treatments List
                             </button>
                             <span class="badge" style="background: #fee2e2; color: #b91c1c; font-size: 12px; padding: 6px 12px; font-weight: 600; border-radius: 6px;">
-                                <i class="fas fa-temperature-high"></i> Rescheduling Due to Fever
+                                <i class="fas fa-exclamation-triangle"></i> Patient Emergency Reschedule
                             </span>
                         </div>
 
@@ -2123,12 +2142,12 @@
                                     Reason for Emergency Reschedule <span style="color: #ef4444;">*</span>
                                 </label>
                                 <div style="display: flex; gap: 6px;">
-                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Patient developed fever in morning session - rescheduled to afternoon')">🤒 Morning Fever</button>
-                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Doctor advised afternoon session due to fever / medical condition')">🩺 Doctor Advised</button>
-                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('High body temperature in morning - moved to afternoon')">🌡️ High Temp</button>
+                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Doctor advised moving treatment to afternoon session')">🩺 Doctor Advised</button>
+                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Rescheduled to afternoon session due to patient medical condition')">🏥 Medical Reason</button>
+                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Rescheduled to afternoon session as per patient request')">👤 Patient Request</button>
                                 </div>
                             </div>
-                            <textarea id="pemReasonInput" class="form-control" rows="2" style="font-size: 13px; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 12px;" placeholder="Enter reason for emergency reschedule due to fever..."></textarea>
+                            <textarea id="pemReasonInput" class="form-control" rows="2" style="font-size: 13px; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 12px;" placeholder="Enter reason for emergency reschedule..."></textarea>
                             <div id="pemReasonError" style="display: none; color: #ef4444; font-size: 12px; margin-top: 4px; font-weight: 500;">
                                 Please provide a reason for the emergency reschedule.
                             </div>
@@ -3674,7 +3693,7 @@
 
                 const actionButton = t.is_morning
                     ? `<button type="button" class="btn btn-sm" onclick="selectPatientForEmergencyReschedule(${t.booking_id})" style="background: #e11d48; color: white; font-weight: 600; padding: 6px 14px; border-radius: 6px; font-size: 12px; border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; box-shadow: 0 1px 3px rgba(225,29,72,0.2);">
-                        <i class="fas fa-temperature-high"></i> Reschedule (Fever)
+                        <i class="fas fa-calendar-alt"></i> Reschedule
                     </button>`
                     : `<span style="color: #94a3b8; font-size: 11px; font-style: italic;">Already in afternoon</span>`;
 
@@ -3772,7 +3791,7 @@
             // Set default reason
             const reasonInput = document.getElementById('pemReasonInput');
             if (reasonInput) {
-                reasonInput.value = `Patient developed fever in morning session - rescheduled to afternoon session`;
+                reasonInput.value = '';
             }
             const reasonError = document.getElementById('pemReasonError');
             if (reasonError) reasonError.style.display = 'none';

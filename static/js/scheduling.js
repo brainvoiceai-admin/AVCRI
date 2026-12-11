@@ -1,4 +1,4 @@
-// State: allocation run in progress (Final Schedule or Reschedule All Failed)
+// State: allocation run in progress (Final Schedule)
 let allocationInProgress = false;
 // State: Final Schedule already run for the currently selected draft date (from status API)
 let finalScheduleAlreadyRun = false;
@@ -63,12 +63,10 @@ function isPastDate(dateStr) {
     return dateStr < todayStr;
 }
 
-// Single place to enable/disable Final Schedule and Reschedule All Failed (past date + allocation running).
+// Single place to enable/disable Final Schedule (past date + allocation running).
 function updateScheduleButtonsState() {
     const draftDate = document.getElementById('draft-date') && document.getElementById('draft-date').value;
-    const failedDate = document.getElementById('failed-date') && document.getElementById('failed-date').value;
     const finalScheduleBtn = document.getElementById('final-schedule-btn');
-    const rescheduleAllBtn = document.getElementById('reschedule-all');
 
     if (finalScheduleBtn) {
         const past = isPastDate(draftDate);
@@ -101,23 +99,25 @@ function updateScheduleButtonsState() {
             finalScheduleBtn.classList.add('btn-primary');
         }
     }
+}
 
-    if (rescheduleAllBtn) {
-        const past = isPastDate(failedDate);
-        const disabled = allocationInProgress || !failedDate || past;
-        rescheduleAllBtn.disabled = disabled;
-        if (disabled) {
-            rescheduleAllBtn.setAttribute('disabled', 'disabled');
-        } else {
-            rescheduleAllBtn.removeAttribute('disabled');
-        }
-        if (past) {
-            rescheduleAllBtn.title = 'Not available for past dates. Select today or a future date.';
-        } else if (allocationInProgress) {
-            rescheduleAllBtn.title = 'Scheduling in progress. Please wait.';
-        } else {
-            rescheduleAllBtn.title = '';
-        }
+function syncScheduledDateOnLoad() {
+    const scheduledDateInput = document.getElementById('scheduled-date');
+    if (!scheduledDateInput) return;
+    if (scheduledDateInput.defaultValue && scheduledDateInput.value !== scheduledDateInput.defaultValue) {
+        scheduledDateInput.value = scheduledDateInput.defaultValue;
+    }
+    const expectedDate = (scheduledDateInput.value || '').trim();
+    if (!expectedDate) return;
+    const renderedLinks = document.querySelectorAll(
+        '#therapist-scheduled-body .patient-name-link[data-schedule-date], #nurse-scheduled-body .patient-name-link[data-schedule-date]'
+    );
+    const hasMismatchedRow = Array.from(renderedLinks).some(el => {
+        const rowDate = (el.getAttribute('data-schedule-date') || '').trim();
+        return rowDate && rowDate !== expectedDate;
+    });
+    if (hasMismatchedRow) {
+        loadTherapyData('allocated', expectedDate, getPatientSearchValue());
     }
 }
 
@@ -134,8 +134,15 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
     setupEventListeners();
+    syncScheduledDateOnLoad();
     updateScheduleButtonsState();
     setTimeout(updateScheduleButtonsState, 50);
+});
+
+window.addEventListener('pageshow', function (event) {
+    if (event.persisted) {
+        syncScheduledDateOnLoad();
+    }
 });
 
 function _bindClick(id, handler) {
@@ -184,9 +191,6 @@ function setupEventListeners() {
 
     // Schedule all drafts (hidden by default)
     _bindClick('schedule-all', scheduleAllDrafts);
-
-    // Reschedule all failed
-    _bindClick('reschedule-all', rescheduleAllFailed);
 
     // Modal event listeners
     _bindClick('confirmScheduleBtn', confirmSchedule);
@@ -604,12 +608,18 @@ function updateTable(status, data) {
             return;
         }
 
+        // Strictly display only treatments matching the selected Scheduled Therapies date
+        const activeScheduledDate = (document.getElementById('scheduled-date')?.value || '').trim();
+        const dateFilteredData = activeScheduledDate
+            ? data.filter(item => ((item.date || item.from_date || '').trim() === activeScheduledDate))
+            : [];
+
         // Separate therapist and nurse treatments
         // Filter out zero-therapist therapies (not nurse treatments) from scheduled display
         const therapistData = [];
         const nurseData = [];
 
-        data.forEach(item => {
+        dateFilteredData.forEach(item => {
             const hasNurses = item.nurses && item.nurses.length > 0;
             const hasTherapists = item.therapists && item.therapists.length > 0;
             const nurseFlag = typeof item.is_nurse_treatment !== 'undefined'
@@ -633,8 +643,8 @@ function updateTable(status, data) {
         // Sort both arrays: 1. Timeslot (Chronological), 2. Room Hierarchy (STRICT), 3. Name
         const scheduledSort = (a, b) => {
             // 1. Timeslot (Chronological)
-            const timeA = a.timeslot || '23:59';
-            const timeB = b.timeslot || '23:59';
+            const timeA = (a.timeslot && a.timeslot !== '00:00') ? a.timeslot : '23:59';
+            const timeB = (b.timeslot && b.timeslot !== '00:00') ? b.timeslot : '23:59';
             if (timeA !== timeB) return timeA.localeCompare(timeB);
 
             // 2. Room Hierarchy
@@ -970,6 +980,10 @@ function confirmSchedule() {
             if (data.success) {
                 showAlert('success', data.message);
                 // Reload the data
+                const schedDateInput = document.getElementById('scheduled-date');
+                if (schedDateInput && targetDate) {
+                    schedDateInput.value = targetDate;
+                }
                 loadTherapyData('draft', targetDate);
                 loadTherapyData('failed', targetDate);
                 loadTherapyData('allocated', targetDate, getPatientSearchValue());
@@ -1569,6 +1583,10 @@ function executeFinalSchedule(selectedDate) {
                 }
 
                 showAlert('success', message);
+                const schedDateInput = document.getElementById('scheduled-date');
+                if (schedDateInput && selectedDate) {
+                    schedDateInput.value = selectedDate;
+                }
                 loadTherapyData('draft', selectedDate);
                 clearDraftConflictPanel();
                 loadTherapyData('failed', selectedDate);
@@ -2592,6 +2610,10 @@ function submitSingleReschedule() {
                 message += ` (${data.tasks.length} booking(s) created)`;
             }
             showAlert('success', message);
+            const schedDateInput = document.getElementById('scheduled-date');
+            if (schedDateInput && targetDate) {
+                schedDateInput.value = targetDate;
+            }
             loadTherapyData('failed', targetDate);
             loadTherapyData('draft', targetDate);
             loadTherapyData('allocated', targetDate, getPatientSearchValue());
@@ -2608,100 +2630,6 @@ function submitSingleReschedule() {
             loadTherapyData('failed', targetDate);
         }
     });
-}
-
-function rescheduleAllFailed() {
-    const targetDate = document.getElementById('failed-date').value;
-
-    if (!targetDate) {
-        alert('Please select a date using the date filter first');
-        return;
-    }
-    if (isPastDate(targetDate)) {
-        alert('You cannot make schedule for past days.');
-        return;
-    }
-    if (allocationInProgress) {
-        return;
-    }
-
-    if (!confirm(`Are you sure you want to reschedule all failed therapies for ${targetDate}?`)) {
-        return;
-    }
-
-    // Collect allocation IDs where "Use Helping Therapist" checkbox is checked
-    const helpingAllocationIds = [];
-    document.querySelectorAll('#failed-table .use-helping-cb:checked').forEach(cb => {
-        const id = parseInt(cb.getAttribute('data-id'), 10);
-        if (!isNaN(id)) {
-            helpingAllocationIds.push(id);
-        }
-    });
-
-    setAllocationInProgress(true, `Reschedule All Failed is running for ${targetDate}. Please do not refresh or close this page.`);
-    showLoading('failed');
-
-    const requestData = {
-        date: targetDate,
-        helping_allocation_ids: helpingAllocationIds
-    };
-
-    console.log('Rescheduling all failed therapies for date:', targetDate);
-
-    fetch('/sheduling/scheduling/api/reschedule-all-failed/', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(requestData)
-    })
-        .then(response => {
-            if (!response.ok) {
-                return response.json().then(data => {
-                    const isPastError = response.status === 400 && data && data.error && (String(data.error).toLowerCase().indexOf('past') !== -1);
-                    const errMsg = isPastError ? 'You cannot make schedule for past days.' : ((data && data.error) ? data.error : `Server error: ${response.status}`);
-                    throw new Error(errMsg);
-                }).catch(function (parseErr) {
-                    if (response.status === 400) {
-                        throw new Error('You cannot make schedule for past days.');
-                    }
-                    throw new Error(parseErr.message || `Server error: ${response.status}`);
-                });
-            }
-            return response.json();
-        })
-        .then(data => {
-            if (data.success) {
-                const stats = data.stats || {};
-                const total = stats.total ?? 0;
-                const successful = stats.successful ?? 0;
-                const failed = stats.failed ?? Math.max(total - successful, 0);
-
-                let message = data.message;
-                if (!message) {
-                    message = `Reschedule All Failed completed for ${targetDate}.`;
-                    message += ` Total: ${total}, successfully rescheduled: ${successful}, failed: ${failed}.`;
-                }
-
-                showAlert('success', message);
-                loadTherapyData('failed', targetDate);
-                loadTherapyData('draft', targetDate);
-                loadTherapyData('allocated', targetDate, getPatientSearchValue());
-            } else {
-                showAlert('error', (data && data.error) || 'Rescheduling failed');
-                loadTherapyData('failed', targetDate);
-            }
-        })
-        .catch(error => {
-            const msg = (error && error.message && (String(error.message).indexOf('past') !== -1 || String(error.message).indexOf('400') !== -1))
-                ? 'You cannot make schedule for past days.'
-                : ('Error rescheduling therapies: ' + (error && error.message ? error.message : 'Unknown error'));
-            showAlert('error', msg);
-        })
-        .finally(() => {
-            hideLoading('failed');
-            setAllocationInProgress(false);
-        });
 }
 
 function showLoading(tab) {

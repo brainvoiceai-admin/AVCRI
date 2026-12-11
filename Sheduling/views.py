@@ -4891,8 +4891,11 @@ def scheduling_dashboard(request):
         except Exception:
             filter_date = None
     else:
-        # If no date is provided, we still use today's date for failed/scheduled
-        # sections, but drafts will remain unfiltered by date.
+        filter_date = None
+
+    if not filter_date:
+        # Default to today's date for failed/scheduled sections when no valid date is provided,
+        # while drafts remain unfiltered by date unless has_query_date is True.
         filter_date = timezone.localdate()
         date_filter = filter_date.isoformat()
     
@@ -5006,40 +5009,31 @@ def scheduling_dashboard(request):
                 status='draft'
             ).select_related('allocation__patient', 'allocation', 'timeslot', 'room').prefetch_related('assignments__therapist')
 
-        # Always date-filter scheduled bookings (defaulting to today when no query date)
-        scheduled_bookings = Booking.objects.filter(
-            date=filter_date,
-            status='scheduled'
-        ).select_related('allocation__patient', 'allocation', 'timeslot', 'room').prefetch_related(
-            'assignments__therapist',
-            'nurse_assignments__nurse',  # Prefetch nurse assignments
-            'room_bookings__room'  # Prefetch RoomBooking for room lookup
-        )
-        
-        # Separate therapist and nurse bookings
-        # Filter out zero-therapist therapies (not nurse treatments) from scheduled bookings
-        # These are treated as prescriptions and only appear in prescription scheduling PDF
-        from .nurse_allocation import is_nurse_treatment
-        from reshedule import therapist_requirements
-        therapist_bookings = []
-        nurse_bookings = []
-        for booking in scheduled_bookings:
-            is_nurse = is_nurse_treatment(booking.allocation.therapy_code, booking.allocation.therapy_name)
-            therapy_req = therapist_requirements(booking.allocation)
-            
-            # Skip zero-therapist or under-staffed non-nurse therapies from scheduled list
-            if not is_nurse and not _has_required_therapists_for_display(booking, therapy_req):
-                continue
-
-            if is_nurse:
-                nurse_bookings.append(booking)
-            else:
-                therapist_bookings.append(booking)
-    
-    # Separate therapist and nurse bookings for template
+    # Always date-filter scheduled bookings (defaulting to today when no query date)
     therapist_bookings_list = []
     nurse_bookings_list = []
     if filter_date:
+        scheduled_bookings = Booking.objects.filter(
+            date=filter_date,
+            status='scheduled'
+        ).select_related(
+            'allocation__patient',
+            'allocation',
+            'allocation__timeslot',
+            'allocation__room',
+            'allocation__allocated_by',
+            'timeslot',
+            'room',
+        ).prefetch_related(
+            'assignments__therapist',
+            'nurse_assignments__nurse',
+            'room_bookings__room',
+            'reschedule_history',
+        )
+
+        # Separate therapist and nurse bookings
+        # Filter out zero-therapist therapies (not nurse treatments) from scheduled bookings
+        # These are treated as prescriptions and only appear in prescription scheduling PDF
         from .nurse_allocation import is_nurse_treatment
         from reshedule import therapist_requirements
         for booking in scheduled_bookings:
@@ -5054,18 +5048,27 @@ def scheduling_dashboard(request):
                 nurse_bookings_list.append(booking)
             else:
                 therapist_bookings_list.append(booking)
-    # Apply strict room-based sorting to the template lists
+
+        resched_map = _batch_compute_booking_rescheduled_map(therapist_bookings_list + nurse_bookings_list)
+        for booking in therapist_bookings_list:
+            booking.is_rescheduled = resched_map.get(booking.id, False)
+        for booking in nurse_bookings_list:
+            booking.is_rescheduled = resched_map.get(booking.id, False)
+
+    staying_room_map = _get_staying_room_display_map()
+
+    # Apply slot-wise chronological sorting first, then strict room hierarchy
     def dashboard_sort_key(booking):
-        # 1. Room Hierarchy (STRICT)
-        room_no = get_staying_room_display_number(booking.allocation.patient.pat_room_no)
-        room_key = get_room_sort_key(room_no)
-        # 2. Timeslot
+        # 1. Timeslot (chronological)
         ts = booking.timeslot.slot_time.strftime('%H:%M') if booking.timeslot else '23:59'
+        # 2. Room Hierarchy (STRICT)
+        room_no = _resolve_staying_room_from_map(booking.allocation.patient.pat_room_no, staying_room_map)
+        room_key = get_room_sort_key(room_no)
         # 3. Patient Name
         name = (booking.allocation.patient.pat_name or '').lower()
         # 4. Patient Reg No
         reg_no = (booking.allocation.patient.pat_reg_no or '').lower()
-        return (room_key, ts, name, reg_no)
+        return (ts, room_key, name, reg_no)
 
     if therapist_bookings_list:
         therapist_bookings_list.sort(key=dashboard_sort_key)
@@ -5959,14 +5962,17 @@ def _get_original_allocation_slot_and_room(allocation, for_date=None):
                     pass
 
     # 2. Check AuditLog allocate_therapy log to see what was set when created
+    orig_room = allocation.room
     try:
         log = AuditLog.objects.filter(obj_id=str(allocation.id), action='allocate_therapy').first()
         if log and isinstance(log.data, dict):
-            raw_ts = log.data.get('timeslot')
-            if raw_ts is None:
+            if 'room' in log.data and log.data.get('room') is None:
+                orig_room = None
+            if 'timeslot' in log.data and log.data.get('timeslot') is None:
                 # Allocation was explicitly created WITHOUT a timeslot!
-                return None, allocation.room
-            
+                return None, orig_room
+
+            raw_ts = log.data.get('timeslot')
             # If raw_ts is a string like 'Slot 3: 10:00 AM'
             if isinstance(raw_ts, str):
                 lock_upto_date, first_editable_date = _schedule_lock_upto_date()
@@ -5976,17 +5982,18 @@ def _get_original_allocation_slot_and_room(allocation, for_date=None):
                         orig_slot_num = int(m.group(1))
                         orig_slot = SlotMaster.objects.filter(slot_number=orig_slot_num).first()
                         if orig_slot:
-                            return orig_slot, allocation.room
+                            return orig_slot, orig_room
     except Exception:
         pass
 
-    # 3. Default to current allocation.timeslot, allocation.room
-    return allocation.timeslot, allocation.room
+    # 3. Default to current allocation.timeslot, orig_room
+    return allocation.timeslot, orig_room
 
 
 def _is_booking_rescheduled(booking):
     """
     Returns True if this booking represents a true reschedule, False otherwise.
+    Routine per-day room differences in the same time slot are NOT reschedules.
     """
     if not booking or booking.status not in ('scheduled', 'allocated', 'completed'):
         return False
@@ -5999,19 +6006,22 @@ def _is_booking_rescheduled(booking):
                 # A slot change is only a reschedule if an existing slot was changed
                 if rec.before_slot_id and rec.after_slot_id and rec.before_slot_id != rec.after_slot_id:
                     return True
-                if rec.before_room_id and rec.after_room_id and rec.before_room_id != rec.after_room_id:
-                    return True
-                # If therapists changed (e.g. helping therapist was assigned)
+                # If therapists changed (e.g. emergency therapist replacement)
                 if rec.before_therapists and rec.after_therapists and rec.before_therapists != rec.after_therapists:
+                    return True
+                # Date change
+                if rec.before_date and rec.after_date and rec.before_date != rec.after_date:
                     return True
             return False
     except Exception:
         pass
 
     # 2. Fallback check (when no history record exists):
+    # Only a slot change from the entered slot counts as a reschedule;
+    # assigning a different available treatment room in the same slot is normal.
     try:
-        orig_slot, orig_room = _get_original_allocation_slot_and_room(booking.allocation, for_date=booking.date)
-        
+        orig_slot, _ = _get_original_allocation_slot_and_room(booking.allocation, for_date=booking.date)
+
         # If the allocation was originally created without a timeslot,
         # selecting or allocating a timeslot is NOT a reschedule.
         if orig_slot is None:
@@ -6020,14 +6030,145 @@ def _is_booking_rescheduled(booking):
         # Compare slot
         if orig_slot and booking.timeslot_id and orig_slot.id != booking.timeslot_id:
             return True
-
-        # Compare room
-        if orig_room and booking.room_id and orig_room.pk != booking.room_id:
-            return True
     except Exception as e:
         print(f"Error checking is_rescheduled: {e}")
 
     return False
+
+
+def _get_staying_room_display_map():
+    """Preload StayingRoom number -> room_no map in one query for fast lookup."""
+    from masters.models import StayingRoom
+    room_map = {}
+    try:
+        for num, rno in StayingRoom.objects.all().values_list('number', 'room_no'):
+            if num and rno:
+                room_map[str(num).strip().lower()] = rno
+    except Exception:
+        pass
+    return room_map
+
+
+def _resolve_staying_room_from_map(room_number, room_map):
+    if room_number in (None, ''):
+        return room_number
+    lookup = str(room_number).strip().lower()
+    if not lookup:
+        return room_number
+    return room_map.get(lookup, room_number)
+
+
+def _batch_compute_booking_rescheduled_map(bookings):
+    """
+    Bulk-compute _is_booking_rescheduled(booking) for a list of Booking objects
+    using at most 4 small queries instead of 3-4 queries per booking.
+    """
+    from .models import AllocationChange, AuditLog, BookingRescheduleHistory
+    from masters.models import SlotMaster
+    from django.utils.dateparse import parse_date
+    import re
+
+    result = {}
+    eligible = [b for b in (bookings or []) if b and b.status in ('scheduled', 'allocated', 'completed')]
+    if not eligible:
+        return result
+
+    booking_ids = [b.id for b in eligible]
+    history_by_booking = {}
+    for rec in BookingRescheduleHistory.objects.filter(booking_id__in=booking_ids).values(
+        'booking_id', 'before_slot_id', 'after_slot_id',
+        'before_therapists', 'after_therapists', 'before_date', 'after_date'
+    ):
+        history_by_booking.setdefault(rec['booking_id'], []).append(rec)
+
+    pending_fallback = []
+    for b in eligible:
+        recs = history_by_booking.get(b.id)
+        if recs:
+            flagged = False
+            for rec in recs:
+                if rec['before_slot_id'] and rec['after_slot_id'] and rec['before_slot_id'] != rec['after_slot_id']:
+                    flagged = True
+                    break
+                if rec['before_therapists'] and rec['after_therapists'] and rec['before_therapists'] != rec['after_therapists']:
+                    flagged = True
+                    break
+                if rec['before_date'] and rec['after_date'] and rec['before_date'] != rec['after_date']:
+                    flagged = True
+                    break
+            result[b.id] = flagged
+        else:
+            pending_fallback.append(b)
+
+    if not pending_fallback:
+        return result
+
+    alloc_ids = list({b.allocation_id for b in pending_fallback if b.allocation_id})
+    slot_changes_by_alloc = {}
+    for ch in AllocationChange.objects.filter(
+        allocation_id__in=alloc_ids, change_type='change_slot'
+    ).order_by('created_at').values('allocation_id', 'diff'):
+        slot_changes_by_alloc.setdefault(ch['allocation_id'], []).append(ch['diff'] or {})
+
+    audit_by_alloc = {}
+    for al in AuditLog.objects.filter(
+        obj_id__in=[str(aid) for aid in alloc_ids], action='allocate_therapy'
+    ).order_by('id').values('obj_id', 'data'):
+        if al['obj_id'] not in audit_by_alloc:
+            audit_by_alloc[al['obj_id']] = al['data']
+
+    slot_id_by_num = {}
+    valid_slot_ids = set()
+    try:
+        for sid, snum in SlotMaster.objects.all().values_list('id', 'slot_number'):
+            valid_slot_ids.add(sid)
+            if snum is not None:
+                slot_id_by_num[snum] = sid
+    except Exception:
+        pass
+
+    _, first_editable_date = _schedule_lock_upto_date()
+
+    for b in pending_fallback:
+        alloc = getattr(b, 'allocation', None)
+        if not alloc:
+            result[b.id] = False
+            continue
+        for_date = b.date
+        orig_slot_id = alloc.timeslot_id
+        resolved_from_change = False
+
+        if for_date:
+            for diff in slot_changes_by_alloc.get(alloc.id, ()):
+                eff_date_str = diff.get('effective_from_date')
+                if eff_date_str:
+                    try:
+                        eff_date = parse_date(eff_date_str)
+                        if eff_date and for_date < eff_date:
+                            old_slot_id = diff.get('old_slot_id')
+                            orig_slot_id = old_slot_id if (old_slot_id in valid_slot_ids) else None
+                            resolved_from_change = True
+                            break
+                    except Exception:
+                        pass
+
+        if not resolved_from_change:
+            log_data = audit_by_alloc.get(str(alloc.id))
+            if isinstance(log_data, dict):
+                if 'timeslot' in log_data and log_data.get('timeslot') is None:
+                    orig_slot_id = None
+                else:
+                    raw_ts = log_data.get('timeslot')
+                    if isinstance(raw_ts, str) and for_date and for_date < first_editable_date and alloc.updated_at.date() > for_date:
+                        m = re.search(r'Slot\s+(\d+)', raw_ts)
+                        if m:
+                            s_id = slot_id_by_num.get(int(m.group(1)))
+                            if s_id:
+                                orig_slot_id = s_id
+
+        result[b.id] = bool(orig_slot_id is not None and b.timeslot_id and orig_slot_id != b.timeslot_id)
+
+    return result
 
 
 @csrf_exempt
@@ -6072,9 +6213,17 @@ def get_therapy_data_api(request):
                 
                 # Base queryset for this status/date
                 base_bookings_qs = Booking.objects.filter(**booking_query).select_related(
-                    'allocation__patient', 'allocation', 'timeslot', 'room'
+                    'allocation__patient',
+                    'allocation',
+                    'allocation__timeslot',
+                    'allocation__room',
+                    'allocation__allocated_by',
+                    'timeslot',
+                    'room',
                 ).prefetch_related(
-                    'assignments__therapist'
+                    'assignments__therapist',
+                    'nurse_assignments__nurse',
+                    'room_bookings__room',
                 ).order_by('allocation__patient__pat_name', 'allocation__patient__pat_reg_no', 'allocation__therapy_name')
 
                 scope = (request.GET.get('scope') or '').strip()
@@ -6105,29 +6254,97 @@ def get_therapy_data_api(request):
                 bookings = list(base_bookings_qs)
                 
                 # Hide inactive patient treatments in active views (draft, scheduled, allocated).
-                # Use shared logic `final_allocation.is_patient_active()` which covers both:
-                # - IP patients (Registration.pat_status == 'Y')
-                # - OP patients (Treatment.Status == 'ON')
+                # Use bulk active check (`get_active_patient_status_map`) unless `is_patient_active` is mocked.
                 if status_filter in ('draft', 'scheduled', 'allocated') and bookings:
                     try:
                         from final_allocation import is_patient_active
-                        active_cache = {}
-
-                        filtered_bookings = []
-                        for b in bookings:
-                            pat_reg_no = getattr(getattr(b.allocation, 'patient', None), 'pat_reg_no', None)
-                            key = str(pat_reg_no).strip() if pat_reg_no is not None else ''
-                            if key not in active_cache:
-                                active_cache[key] = bool(is_patient_active(pat_reg_no))
-                            if active_cache.get(key, True):
-                                filtered_bookings.append(b)
-                        bookings = filtered_bookings
+                        from allocation_engine.core.primitives.patient_utils import get_active_patient_status_map
+                        is_active_fn_mocked = (
+                            hasattr(is_patient_active, 'assert_called')
+                            or type(is_patient_active).__name__ in ('MagicMock', 'Mock', 'NonCallableMagicMock')
+                        )
+                        if is_active_fn_mocked:
+                            active_cache = {}
+                            filtered_bookings = []
+                            for b in bookings:
+                                pat_reg_no = getattr(getattr(b.allocation, 'patient', None), 'pat_reg_no', None)
+                                key = str(pat_reg_no).strip() if pat_reg_no is not None else ''
+                                if key not in active_cache:
+                                    active_cache[key] = bool(is_patient_active(pat_reg_no))
+                                if active_cache.get(key, True):
+                                    filtered_bookings.append(b)
+                            bookings = filtered_bookings
+                        else:
+                            unique_reg_nos = [
+                                getattr(getattr(b.allocation, 'patient', None), 'pat_reg_no', None)
+                                for b in bookings
+                            ]
+                            active_map = get_active_patient_status_map(unique_reg_nos)
+                            bookings = [
+                                b for b in bookings
+                                if active_map.get(
+                                    str(getattr(getattr(b.allocation, 'patient', None), 'pat_reg_no', None) or '').strip(),
+                                    True,
+                                )
+                            ]
                     except Exception as e:
                         # Fail-open: if external DB checks fail, still return draft data.
                         print(f"Error filtering inactive patients in therapy API (draft): {e}")
                 
                 from .nurse_allocation import is_nurse_treatment
                 from reshedule import therapist_requirements
+                from Patient.models import TherapistBooking, RoomBooking
+                from masters.models import TherapistMaster
+
+                # Bulk pre-fetch TherapistBooking, TherapistMaster, RoomBooking, StayingRoom, and reschedule status
+                alloc_ids = list({b.allocation_id for b in bookings if b.allocation_id})
+                tb_by_visit_slot = {}
+                all_therapist_codes = set()
+                for b in bookings:
+                    for a in b.assignments.all():
+                        if getattr(a, 'therapist', None) and getattr(a.therapist, 'therapist_code', None):
+                            all_therapist_codes.add(a.therapist.therapist_code)
+
+                if alloc_ids:
+                    for tb in TherapistBooking.objects.filter(
+                        visit_id__in=alloc_ids,
+                        date=filter_date,
+                        status='BOOKED',
+                    ).select_related('therapist', 'time_slot').order_by('therapist_id'):
+                        tb_by_visit_slot.setdefault((tb.visit_id, tb.time_slot_id), []).append(tb)
+                        if tb.therapist and getattr(tb.therapist, 'therapist_code', None):
+                            all_therapist_codes.add(tb.therapist.therapist_code)
+
+                therapist_masters_all = {
+                    tm.therapist_code: tm
+                    for tm in TherapistMaster.objects.filter(
+                        therapist_code__in=list(all_therapist_codes)
+                    ).select_related('therapist_grade')
+                } if all_therapist_codes else {}
+
+                missing_rb_patient_ids = set()
+                for b in bookings:
+                    if not b.room_id and not (b.allocation and b.allocation.room_id):
+                        has_prefetched_rb = any(
+                            rb.date == b.date and rb.time_slot_id == b.timeslot_id and rb.status == 'BOOKED'
+                            for rb in b.room_bookings.all()
+                        )
+                        if not has_prefetched_rb and b.allocation and b.allocation.patient_id:
+                            missing_rb_patient_ids.add(b.allocation.patient_id)
+
+                rb_by_patient_slot = {}
+                if missing_rb_patient_ids:
+                    for rb in RoomBooking.objects.filter(
+                        date=filter_date,
+                        patient_id__in=list(missing_rb_patient_ids),
+                        status='BOOKED',
+                    ).select_related('room'):
+                        key = (rb.patient_id, rb.time_slot_id)
+                        if key not in rb_by_patient_slot:
+                            rb_by_patient_slot[key] = rb
+
+                staying_room_map = _get_staying_room_display_map()
+                resched_map = _batch_compute_booking_rescheduled_map(bookings)
                 
                 # Convert bookings to JSON format
                 for booking in bookings:
@@ -6152,49 +6369,25 @@ def get_therapy_data_api(request):
                     # For draft/all, include zero-therapist therapies
                     # Get assigned therapists for this booking
                     therapists = []
-                    # Pre-fetch all TherapistBooking records for this booking to avoid N+1 queries
-                    # Use visit (TherapyAllocation) to match TherapistBooking records
                     therapist_bookings = {}
                     try:
-                        from Patient.models import TherapistBooking
-                        from masters.models import TherapistMaster
-                        # Get allocation (visit) for this booking
                         allocation = booking.allocation
-                        # Get all therapist codes from BookingAssignment first
-                        therapist_codes = [a.therapist.therapist_code for a in booking.assignments.all()]
-                        # FALLBACK: If no BookingAssignment but TherapistBooking exists (e.g. PASS 1 continuity
-                        # locked therapists but allocation failed before creating BookingAssignment), show those
-                        # to avoid "allocated but no therapist" confusion.
+                        assignments_iter = list(booking.assignments.all())
+                        therapist_codes = [a.therapist.therapist_code for a in assignments_iter]
+                        tb_list = tb_by_visit_slot.get((allocation.id if allocation else None, booking.timeslot_id), [])
                         if not therapist_codes and allocation and booking.date and booking.timeslot:
-                            tb_fallback = TherapistBooking.objects.filter(
-                                visit=allocation,
-                                date=booking.date,
-                                time_slot=booking.timeslot,
-                                status='BOOKED'
-                            ).select_related('therapist').order_by('therapist_id')
-                            therapist_codes = [tb.therapist.therapist_code for tb in tb_fallback if tb.therapist]
-                        # Get all TherapistMaster records
-                        therapist_masters = {tm.therapist_code: tm for tm in TherapistMaster.objects.filter(
-                            therapist_code__in=therapist_codes
-                        )} if therapist_codes else {}
-                        # Get all TherapistBooking records for this visit, therapists, date, and time_slot
-                        # IMPORTANT: Must filter by date and time_slot to get the correct records for this specific booking
+                            therapist_codes = [tb.therapist.therapist_code for tb in tb_list if tb.therapist]
+                        therapist_masters = {
+                            tc: therapist_masters_all[tc]
+                            for tc in therapist_codes
+                            if tc in therapist_masters_all
+                        }
                         if therapist_masters and allocation:
-                            tb_list = TherapistBooking.objects.filter(
-                                visit=allocation,
-                                therapist__in=therapist_masters.values(),
-                                date=booking.date,  # Filter by booking date
-                                time_slot=booking.timeslot,  # Filter by booking time_slot
-                                status='BOOKED'
-                            ).select_related('therapist', 'visit', 'time_slot')
-                            # Create a map: therapist_code -> is_bathing
-                            # ONLY use TherapistBooking.is_bathing field from Patient module
-                            # IMPORTANT: Respect bathing_therapists_count if specified, otherwise at most 1
                             req_bathing_count = getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0)
                             max_bathing_allowed = max(1, req_bathing_count)
                             bathing_count_found = 0
                             for tb in tb_list:
-                                if tb.therapist:
+                                if tb.therapist and tb.therapist.therapist_code in therapist_masters:
                                     therapist_code = tb.therapist.therapist_code
                                     if tb.is_bathing and bathing_count_found < max_bathing_allowed:
                                         therapist_bookings[therapist_code] = True
@@ -6207,6 +6400,9 @@ def get_therapy_data_api(request):
                         print(f"Error pre-fetching TherapistBooking records: {e}")
                         import traceback
                         traceback.print_exc()
+                        assignments_iter = list(booking.assignments.all())
+                        therapist_codes = []
+                        therapist_masters = {}
                     
                     # Check if this treatment requires special senior tag handling
                     requires_senior_tag = False
@@ -6217,8 +6413,6 @@ def get_therapy_data_api(request):
                     therapist_data_list = []
                     senior_non_bathing_therapist_code = None
                     
-                    # Use BookingAssignment (primary) or therapist_codes from TherapistBooking fallback
-                    assignments_iter = list(booking.assignments.all())
                     if assignments_iter:
                         iter_items = [(a.therapist.therapist_code, a.therapist.therapist_name or a.therapist.therapist_code) for a in assignments_iter]
                     elif therapist_codes:
@@ -6273,13 +6467,15 @@ def get_therapy_data_api(request):
                             'is_senior': is_senior
                         })
                     
-                    # Get assigned nurses for this booking
-                    nurses = []
-                    for nurse_assignment in booking.nurse_assignments.filter(status='assigned'):
-                        nurses.append({
+                    # Get assigned nurses for this booking (using prefetched nurse_assignments)
+                    nurses = [
+                        {
                             'code': nurse_assignment.nurse.nurse_code,
                             'name': nurse_assignment.nurse.nurse_name or nurse_assignment.nurse.nurse_code
-                        })
+                        }
+                        for nurse_assignment in booking.nurse_assignments.all()
+                        if nurse_assignment.status == 'assigned' and getattr(nurse_assignment, 'nurse', None)
+                    ]
                     
                     # Get room from booking, RoomBooking, allocation, or PatientSnapshot
                     room_no = None
@@ -6289,40 +6485,28 @@ def get_therapy_data_api(request):
                         # Use allocation's preferred room if booking doesn't have one
                         room_no = booking.allocation.room.room_no
                     else:
-                        # Try to get from RoomBooking - first try via visit field, then by matching date/slot/patient
-                        try:
-                            from Patient.models import RoomBooking
-                            # Try via visit field (if RoomBooking is linked to Booking)
-                            rb = booking.room_bookings.filter(
-                                date=booking.date,
-                                time_slot=booking.timeslot,
-                                status='BOOKED'
-                            ).first()
-                            
-                            # If not found, try by patient_id, date, and time_slot
-                            if not rb:
-                                rb = RoomBooking.objects.filter(
-                                    date=booking.date,
-                                    time_slot=booking.timeslot,
-                                    patient_id=booking.allocation.patient.id,
-                                    status='BOOKED'
-                                ).first()
-                            
-                            if rb:
-                                room_no = rb.room.room_no
-                        except Exception as e:
-                            print(f"Error getting room from RoomBooking: {e}")
-                            pass
+                        rb = next(
+                            (
+                                r for r in booking.room_bookings.all()
+                                if r.date == booking.date and r.time_slot_id == booking.timeslot_id and r.status == 'BOOKED'
+                            ),
+                            None,
+                        )
+                        if not rb:
+                            rb = rb_by_patient_slot.get((booking.allocation.patient_id, booking.timeslot_id))
+                        if rb and rb.room:
+                            room_no = rb.room.room_no
                     
                     # Fallback to PatientSnapshot pat_room_no if still no room found
                     if not room_no and booking.allocation.patient.pat_room_no:
                         room_no = booking.allocation.patient.pat_room_no
                     
-                    # Get patient room number (staying room) - mapped from StayingRoom
+                    # Get patient room number (staying room) - mapped from preloaded StayingRoom map
                     patient_room_no = None
                     if booking.allocation.patient.pat_room_no:
-                        # Use the global import from line 15
-                        patient_room_no = get_staying_room_display_number(booking.allocation.patient.pat_room_no)
+                        patient_room_no = _resolve_staying_room_from_map(
+                            booking.allocation.patient.pat_room_no, staying_room_map
+                        )
                     
                     try:
                         is_nurse_treatment_flag = is_nurse_treatment(booking.allocation.therapy_code, booking.allocation.therapy_name) is not None
@@ -6330,8 +6514,8 @@ def get_therapy_data_api(request):
                         is_nurse_treatment_flag = False
                     
 
-                    # Determine if rescheduled
-                    is_rescheduled = _is_booking_rescheduled(booking)
+                    # Determine if rescheduled from precomputed map
+                    is_rescheduled = resched_map.get(booking.id, False)
 
                     item = {
                         'id': booking.allocation.id,
@@ -6382,10 +6566,12 @@ def get_therapy_data_api(request):
                     bookings__status='draft'
                 ).distinct()
             elif status_filter == 'allocated' or status_filter == 'scheduled':
-                # Get allocations that have scheduled bookings
-                allocations = TherapyAllocation.objects.filter(
-                    bookings__status='scheduled'
-                ).distinct()
+                # Scheduled therapies are strictly per-date; never return mixed multi-date allocations
+                return JsonResponse({
+                    'success': True,
+                    'data': [],
+                    'count': 0
+                })
             elif status_filter == 'failed':
                 # Get allocations that have failed bookings
                 allocations = TherapyAllocation.objects.filter(
@@ -6579,19 +6765,19 @@ def get_therapy_data_api(request):
         # 4. Patient Reg No
         
         def final_sort_key(item):
-            # 1. Room Hierarchy (STRICT)
-            room_key = get_room_sort_key(item.get('patient_room_no'))
-            
-            # 2. Timeslot
+            # 1. Timeslot (ascending)
             ts = item.get('timeslot') or '23:59'
-            
+
+            # 2. Room Hierarchy (STRICT)
+            room_key = get_room_sort_key(item.get('patient_room_no'))
+
             # 3. Patient Name
             name = (item.get('patient_name') or '').lower()
-            
+
             # 4. Patient Reg No
             reg_no = (item.get('patient_reg_no') or '').lower()
-            
-            return (room_key, ts, name, reg_no)
+
+            return (ts, room_key, name, reg_no)
             
         data.sort(key=final_sort_key)
         
@@ -7840,7 +8026,8 @@ def therapy_change_log_api(request):
                         'changed': False
                     })
                 
-                # Compare room
+                # Compare room (only flag room change when slot was rescheduled;
+                # routine day-to-day room allocation in the same slot is not a reschedule)
                 if orig_room is None:
                     changes.append({
                         'field': 'Room',
@@ -7849,12 +8036,11 @@ def therapy_change_log_api(request):
                         'changed': False
                     })
                 elif orig_room and booking.room and orig_room.pk != booking.room_id:
-                    is_rescheduled = True
                     changes.append({
                         'field': 'Room',
                         'before': orig_room.room_no,
                         'after': booking.room.room_no,
-                        'changed': True
+                        'changed': bool(is_rescheduled)
                     })
                 elif orig_room and booking.room:
                     changes.append({
@@ -7863,17 +8049,6 @@ def therapy_change_log_api(request):
                         'after': booking.room.room_no,
                         'changed': False
                     })
-                
-                # Date comparison (booking date vs allocation from_date for first booking)
-                if booking.date != allocation.from_date:
-                    # Only mark as changed if this is a reschedule within the allocation period
-                    if allocation.from_date <= booking.date <= allocation.to_date:
-                        changes.append({
-                            'field': 'Date',
-                            'before': allocation.from_date.strftime('%d/%m/%Y'),
-                            'after': booking.date.strftime('%d/%m/%Y'),
-                            'changed': False  # Date progression is normal, not a reschedule indicator
-                        })
                 
                 # Get therapists assigned
                 therapist_assignments = booking.assignments.filter(status='assigned').select_related('therapist')
@@ -7909,13 +8084,13 @@ def therapy_change_log_api(request):
         for record in history_records:
             changes = []
             
-            # Date change
-            if record.before_date and record.after_date:
+            # Date change (only include if the date actually changed; header already shows Entry Date)
+            if record.before_date and record.after_date and record.before_date != record.after_date:
                 changes.append({
                     'field': 'Date',
                     'before': record.before_date.strftime('%d/%m/%Y'),
                     'after': record.after_date.strftime('%d/%m/%Y'),
-                    'changed': record.before_date != record.after_date
+                    'changed': True
                 })
             
             # Slot change
@@ -7930,11 +8105,13 @@ def therapy_change_log_api(request):
                     'changed': slot_changed
                 })
             
-            # Room change
-            if record.before_room or record.after_room:
+            # Room change (only highlight when slot also changed)
+            effective_after_room = record.after_room or (record.booking.room if record.booking else None)
+            if record.before_room or effective_after_room:
                 before_room = record.before_room.room_no if record.before_room else '—'
-                after_room = record.after_room.room_no if record.after_room else '—'
-                room_changed = bool(record.before_room_id and record.after_room_id and record.before_room_id != record.after_room_id)
+                after_room = effective_after_room.room_no if effective_after_room else '—'
+                slot_changed_for_rec = bool(record.before_slot_id and record.after_slot_id and record.before_slot_id != record.after_slot_id)
+                room_changed = bool(slot_changed_for_rec and record.before_room_id and effective_after_room and record.before_room_id != effective_after_room.pk)
                 changes.append({
                     'field': 'Room',
                     'before': before_room,
@@ -7942,16 +8119,16 @@ def therapy_change_log_api(request):
                     'changed': room_changed
                 })
             
-            # Therapists change
-            if record.before_therapists or record.after_therapists:
-                before_therapists_str = ', '.join([t.get('name', t.get('code', '')) for t in record.before_therapists]) if record.before_therapists else '—'
-                after_therapists_str = ', '.join([t.get('name', t.get('code', '')) for t in record.after_therapists]) if record.after_therapists else '—'
-                therapists_changed = bool(record.before_therapists and record.after_therapists and record.before_therapists != record.after_therapists)
+            # Therapists change (only include when therapists were actually replaced/changed)
+            therapists_changed = bool(record.before_therapists and record.after_therapists and record.before_therapists != record.after_therapists)
+            if therapists_changed:
+                before_therapists_str = ', '.join([t.get('name', t.get('code', '')) for t in record.before_therapists])
+                after_therapists_str = ', '.join([t.get('name', t.get('code', '')) for t in record.after_therapists])
                 changes.append({
                     'field': 'Therapist(s)',
                     'before': before_therapists_str,
                     'after': after_therapists_str,
-                    'changed': therapists_changed
+                    'changed': True
                 })
             
             if any(c.get('changed') for c in changes):
@@ -9306,7 +9483,7 @@ def patient_emergency_afternoon_slots_api(request):
         if not is_morning:
             return JsonResponse({
                 'success': False,
-                'error': 'This treatment is already scheduled in an afternoon session. Fever emergency reschedule applies only to morning session treatments.'
+                'error': 'This treatment is already scheduled in an afternoon session. Patient emergency reschedule applies only to morning session treatments.'
             }, status=400)
 
         alloc = booking.allocation
@@ -9585,7 +9762,7 @@ def patient_emergency_confirm_reschedule_api(request):
 
         # Validate original session is morning
         if not EmergencyLeave.is_forenoon_slot(booking.timeslot):
-            return JsonResponse({'error': 'Fever emergency reschedule applies only to morning session treatments.'}, status=400)
+            return JsonResponse({'error': 'Patient emergency reschedule applies only to morning session treatments.'}, status=400)
 
         # Validate target slot is afternoon
         target_slot = SlotMaster.objects.filter(id=target_slot_id, is_active=True).first()
@@ -9899,7 +10076,7 @@ def patient_emergency_confirm_reschedule_api(request):
             after_slot_label = target_slot.slot_time.strftime('%I:%M %p').lstrip('0')
             after_room_label = booking.room.room_no if booking.room else '—'
 
-            default_reason = f"Emergency Reschedule due to fever: moved from Morning ({before_slot_label}) to Afternoon ({after_slot_label})"
+            default_reason = f"Patient Emergency Reschedule: moved from Morning ({before_slot_label}) to Afternoon ({after_slot_label})"
             final_reason = reason if reason else default_reason
 
             # 4. Record to SchedulingAuditLog

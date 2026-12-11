@@ -141,7 +141,7 @@ class TherapyChangeLogRoomPkTests(TestCase):
         self.assertFalse(changes_by_field["Room"]["changed"])
 
     def test_change_log_fallback_with_room_only_change(self):
-        """Fallback change log succeeds (200) and flags room-only change when slot is unchanged."""
+        """Fallback change log does NOT flag room-only differences when slot is unchanged."""
         alloc = TherapyAllocation.objects.create(
             patient=self.patient,
             therapy_code="THEB_B9_3",
@@ -165,16 +165,10 @@ class TherapyChangeLogRoomPkTests(TestCase):
         resp = self._call_change_log_api(alloc, booking)
         self.assertEqual(resp.status_code, 200, resp.content.decode("utf-8", errors="replace"))
         payload = json.loads(resp.content)
-        self.assertEqual(len(payload["change_log"]), 1)
+        self.assertEqual(len(payload["change_log"]), 0)
 
-        changes_by_field = {c["field"]: c for c in payload["change_log"][0]["changes"]}
-        self.assertFalse(changes_by_field["Slot / Time"]["changed"])
-        self.assertEqual(changes_by_field["Room"]["before"], "TR-1")
-        self.assertEqual(changes_by_field["Room"]["after"], "TR-2")
-        self.assertTrue(changes_by_field["Room"]["changed"])
-
-    def test_is_booking_rescheduled_detects_room_only_change_without_history(self):
-        """_is_booking_rescheduled returns True on room-only change instead of swallowing AttributeError."""
+    def test_is_booking_rescheduled_ignores_room_only_change_without_history(self):
+        """_is_booking_rescheduled returns False when slot is unchanged and only room differs."""
         alloc = TherapyAllocation.objects.create(
             patient=self.patient,
             therapy_code="THEB_B9_4",
@@ -194,7 +188,7 @@ class TherapyChangeLogRoomPkTests(TestCase):
             status="scheduled",
             snapshot_therapy_name=alloc.therapy_name,
         )
-        self.assertTrue(_is_booking_rescheduled(booking_changed))
+        self.assertFalse(_is_booking_rescheduled(booking_changed))
 
         booking_same = Booking.objects.create(
             allocation=alloc,
@@ -205,6 +199,69 @@ class TherapyChangeLogRoomPkTests(TestCase):
             snapshot_therapy_name=alloc.therapy_name,
         )
         self.assertFalse(_is_booking_rescheduled(booking_same))
+
+    def test_multiday_slot_reschedule_date_shows_booking_date_not_from_date(self):
+        """On Day 2+ of a multi-day therapy, fallback Change Log Date shows booking.date (not from_date)."""
+        from datetime import timedelta
+        from Sheduling.models import AuditLog
+
+        day1 = TEST_DATE
+        day4 = TEST_DATE + timedelta(days=3)
+        alloc = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code="THEB_B9_MULTI",
+            therapy_name="BUG9 Multi-day",
+            timeslot=self.slot_morning,
+            room=self.room1,
+            from_date=day1,
+            to_date=day4,
+            days=4,
+            status="allocated",
+        )
+        AuditLog.objects.create(
+            action="allocate_therapy",
+            obj_type="TherapyAllocation",
+            obj_id=str(alloc.id),
+            data={"timeslot": str(self.slot_morning), "room": None},
+        )
+        booking_day4_same_slot = Booking.objects.create(
+            allocation=alloc,
+            date=day4,
+            timeslot=self.slot_morning,
+            room=self.room2,
+            status="scheduled",
+            snapshot_therapy_name=alloc.therapy_name,
+        )
+        self.assertFalse(_is_booking_rescheduled(booking_day4_same_slot))
+
+        booking_day4_new_slot = Booking.objects.create(
+            allocation=alloc,
+            date=day4,
+            timeslot=self.slot_afternoon,
+            room=self.room2,
+            status="scheduled",
+            snapshot_therapy_name=alloc.therapy_name,
+        )
+        self.assertTrue(_is_booking_rescheduled(booking_day4_new_slot))
+
+        req = self.rf.get(
+            "/sheduling/scheduling/api/therapy-change-log/",
+            data={
+                "allocation_id": str(alloc.id),
+                "booking_id": str(booking_day4_new_slot.id),
+                "date": day4.isoformat(),
+            },
+        )
+        req.user = self.user
+        resp = therapy_change_log_api(req)
+        self.assertEqual(resp.status_code, 200)
+        payload = json.loads(resp.content)
+        self.assertEqual(len(payload["change_log"]), 1)
+        changes_by_field = {c["field"]: c for c in payload["change_log"][0]["changes"]}
+        self.assertTrue(changes_by_field["Slot / Time"]["changed"])
+        self.assertFalse(changes_by_field["Room"]["changed"])
+        self.assertNotIn("Date", changes_by_field)
+        self.assertEqual(payload["change_log"][0]["date"], day4.strftime("%d/%m/%Y"))
 
     def test_change_log_with_history_record_preserved(self):
         """Existing BookingRescheduleHistory-backed change log behavior remains unchanged."""
