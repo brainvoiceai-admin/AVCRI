@@ -1330,7 +1330,6 @@
                                             <th>Treatment Name</th>
                                             <th>Date</th>
                                             <th>Patient Room No</th>
-                                            <th>Nurse Assigned</th>
                                         </tr>
                                     </thead>
                                     <tbody id="nurse-scheduled-body">
@@ -1366,22 +1365,11 @@
                                                 —
                                                 {% endif %}
                                             </td>
-                                            <td>
-                                                <div class="nurse-list">
-                                                    {% for nurse_assignment in booking.nurse_assignments.all %}
-                                                    {% if nurse_assignment.status == 'assigned' %}
-                                                    <span class="nurse-badge">{{ nurse_assignment.nurse.nurse_name|default:nurse_assignment.nurse.nurse_code }}
-                                                    {% endif %}
-                                                    {% empty %}
-                                                    —
-                                                    {% endfor %}
-                                                </div>
-                                            </td>
                                         </tr>
                                         {% endfor %}
                                         {% else %}
                                         <tr>
-                                            <td colspan="5" class="empty-state">
+                                            <td colspan="4" class="empty-state">
                                                 <div class="empty-state-icon">✅</div>
                                                 <div>No nurse schedules found for this date.</div>
                                             </td>

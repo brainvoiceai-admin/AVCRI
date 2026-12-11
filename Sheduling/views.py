@@ -39,7 +39,7 @@ from allocation_engine.core.primitives.booking_persistence import (
 
 
 def _schedule_lock_upto_date():
-    """Return (lock_upto_date, first_editable_date). After 5:30 AM (in schedule timezone), today and past are locked."""
+    """Return (lock_upto_date, first_editable_date). Past dates (< today) are locked; today and future are editable."""
     try:
         from django.conf import settings
         tz_name = getattr(settings, 'SCHEDULE_LOCK_TIMEZONE', 'Asia/Kolkata')
@@ -48,12 +48,49 @@ def _schedule_lock_upto_date():
     except Exception:
         now_in_tz = timezone.localtime(timezone.now())
     today = now_in_tz.date()
-    if now_in_tz.time() < time(5, 30):
-        lock_upto = today - timedelta(days=1)
-    else:
-        lock_upto = today
-    first_editable = lock_upto + timedelta(days=1)
+    lock_upto = today - timedelta(days=1)
+    first_editable = today
     return lock_upto, first_editable
+
+
+def _summarize_allocation_bookings(allocation, bookings=None):
+    """Return (status_counts, status_summary, overall_status) from actual Booking rows."""
+    if bookings is None:
+        from .models import Booking as _Booking
+        bookings = _Booking.objects.filter(allocation=allocation)
+
+    status_counts = {
+        'allocated': 0,
+        'scheduled': 0,
+        'failed': 0,
+        'draft': 0,
+        'cancelled': 0,
+    }
+    for b in bookings:
+        booking_status = getattr(b, 'status', 'draft')
+        if booking_status == 'scheduled':
+            status_counts['allocated'] += 1
+            status_counts['scheduled'] += 1
+        elif booking_status == 'completed':
+            status_counts['allocated'] += 1
+        elif booking_status in status_counts:
+            status_counts[booking_status] += 1
+
+    status_summary = {}
+    for key in ('allocated', 'failed', 'cancelled', 'draft'):
+        if status_counts[key] > 0:
+            status_summary[key] = status_counts[key]
+
+    if status_counts['allocated'] > 0:
+        overall_status = 'allocated'
+    elif status_counts['draft'] > 0:
+        overall_status = 'draft'
+    elif status_counts['failed'] > 0:
+        overall_status = 'failed'
+    else:
+        overall_status = 'cancelled'
+
+    return status_counts, status_summary, overall_status
 
 
 def _refresh_patient_staying_rooms(reg_nos):
@@ -889,15 +926,15 @@ def therapy_entry(request):
                 cancel_from_obj = parse_date(cancel_from)
                 cancel_to_obj = parse_date(cancel_to)
 
-                # Guardrail: past dates are never editable; after 5:30 AM (schedule TZ) today is also locked.
-                # If the requested cancel range touches any locked date, block the request (no DB changes).
+                # Guardrail: past dates (< today) are locked; today and future dates can be cancelled.
+                # If the requested cancel range touches any past date, block the request (no DB changes).
                 lock_upto_date, first_editable_date = _schedule_lock_upto_date()
                 if cancel_from_obj is None or cancel_to_obj is None:
                     return JsonResponse({'error': 'invalid_dates'}, status=400)
                 if cancel_from_obj <= lock_upto_date:
                     return JsonResponse({
                         'error': 'schedule_locked',
-                        'message': f"Schedules up to {lock_upto_date.isoformat()} are locked. You can only cancel from {first_editable_date.isoformat()} onwards.",
+                        'message': f"Past schedules (up to {lock_upto_date.isoformat()}) are locked. You can cancel from {first_editable_date.isoformat()} onwards.",
                         'lock_upto_date': lock_upto_date.isoformat(),
                         'first_editable_date': first_editable_date.isoformat(),
                     }, status=400)
@@ -926,13 +963,11 @@ def therapy_entry(request):
                     allocation.cancelled_date_to = cancel_to_obj
                     allocation.cancellation_reason = reason
                 
-                allocation.status = 'cancelled'
                 allocation.cancelled_by = request.user if request.user.is_authenticated else None
                 allocation.cancelled_at = timezone.now()
                 allocation.save()
                 
                 # Update related bookings (clear room so ux_booking_room_date_timeslot is freed)
-                # Update related bookings (clear room to avoid unique constraint collision on room, date, timeslot)
                 cancelled_bookings = Booking.objects.filter(
                     allocation=allocation,
                     date__gte=cancel_from_obj,
@@ -948,6 +983,13 @@ def therapy_entry(request):
                     cancelled_slot_ids = [allocation.timeslot_id]
                 cancelled_count = len(cancelled_booking_ids)
                 cancelled_bookings.update(status='cancelled', room=None)
+                if BookingItem is not None and cancelled_booking_ids:
+                    BookingItem.objects.filter(booking_id__in=cancelled_booking_ids).update(status='cancelled')
+
+                status_counts, status_summary, overall_status = _summarize_allocation_bookings(allocation)
+                if allocation.status != overall_status:
+                    allocation.status = overall_status
+                    allocation.save(update_fields=['status'])
 
                 # Delete assignments to free ux_assignment_therapist_date_timeslot constraint
                 try:
@@ -984,7 +1026,15 @@ def therapy_entry(request):
                     request=request
                 )
                 
-                return JsonResponse({'status': 'ok', 'message': 'Therapy cancelled successfully'})
+                return JsonResponse({
+                    'status': 'ok',
+                    'message': 'Therapy cancelled successfully',
+                    'overall_status': allocation.status,
+                    'status_counts': status_counts,
+                    'status_summary': status_summary,
+                    'cancelled_date_from': allocation.cancelled_date_from.isoformat() if allocation.cancelled_date_from else None,
+                    'cancelled_date_to': allocation.cancelled_date_to.isoformat() if allocation.cancelled_date_to else None,
+                })
             except TherapyAllocation.DoesNotExist:
                 return JsonResponse({'error': 'allocation_not_found'}, status=404)
             except Exception as e:
@@ -1246,13 +1296,9 @@ def therapy_entry(request):
                 allocation.resumed_at = timezone.now()
                 allocation.save()
                 
-                # set overall status after resume
-                if any_success:
-                    allocation.status = 'allocated'
-                elif failed_reasons:
-                    allocation.status = 'failed'
-                else:
-                    allocation.status = 'draft'
+                # Compute overall status and accurate counts from all bookings
+                status_counts, status_summary, overall_status = _summarize_allocation_bookings(allocation)
+                allocation.status = overall_status
                 allocation.save(update_fields=['status'])
                 
                 # Log audit event
@@ -1270,7 +1316,15 @@ def therapy_entry(request):
                     request=request
                 )
                 
-                return JsonResponse({'status': 'ok', 'message': 'Therapy resumed successfully'})
+                return JsonResponse({
+                    'status': 'ok',
+                    'message': 'Therapy resumed successfully',
+                    'overall_status': allocation.status,
+                    'status_counts': status_counts,
+                    'status_summary': status_summary,
+                    'cancelled_date_from': allocation.cancelled_date_from.isoformat() if allocation.cancelled_date_from else None,
+                    'cancelled_date_to': allocation.cancelled_date_to.isoformat() if allocation.cancelled_date_to else None,
+                })
             except TherapyAllocation.DoesNotExist:
                 return JsonResponse({'error': 'allocation_not_found'}, status=404)
             except Exception as e:
@@ -1436,10 +1490,10 @@ def therapy_entry(request):
 
 
                 # Delete bookings outside the new date range if dates changed
-                # After 5:30 AM (schedule timezone): do not change today or past; only future.
+                # Past dates (< today) are locked; today and future are editable.
                 lock_upto_date, first_editable_date = _schedule_lock_upto_date()
                 if dates_changed:
-                    # Only delete bookings from first_editable_date onward (today+ or tomorrow+ depending on 5:30 rule)
+                    # Only delete bookings from first_editable_date (today) onward
                     bookings_to_delete = Booking.objects.filter(
                         allocation=allocation,
                         date__gte=first_editable_date
@@ -1507,7 +1561,7 @@ def therapy_entry(request):
 
                 # Process re-allocation for dates where name/slot/items changed
                 if (name_changed or slot_changed or items_changed) and FinalScheduleRun and expand_therapies_for_visit:
-                    # Only process dates >= first_editable_date (after 5:30 AM in schedule TZ, today and past are locked).
+                    # Only process dates >= first_editable_date (today and future; past dates are locked).
                     start_date_for_realloc = allocation.from_date if allocation.from_date >= first_editable_date else first_editable_date
 
                     if slot_changed:
@@ -1650,7 +1704,7 @@ def therapy_entry(request):
                     allocation.save(update_fields=['status'])
 
                 # Create draft bookings for any dates in the new range that don't have bookings.
-                # Do not create for past or for today after 5:30 AM (use same lock as above).
+                # Do not create for locked past dates (< today).
                 if dates_changed or (name_changed or slot_changed):
                     for d in daterange(allocation.from_date, allocation.to_date):
                         if d <= lock_upto_date:
@@ -1680,7 +1734,7 @@ def therapy_entry(request):
                                     )
                 
                 # Auto-schedule new dates if FinalScheduleRun exists for them (even if name/slot didn't change)
-                # Respect 5:30 lock: do not touch today or past after 5:30 AM.
+                # Respect lock window: do not touch locked past dates (< today).
                 if dates_changed and FinalScheduleRun and expand_therapies_for_visit:
                     for d in daterange(allocation.from_date, allocation.to_date):
                         if d <= lock_upto_date:
@@ -1833,7 +1887,18 @@ def therapy_entry(request):
                     request=request
                 )
                 
-                resp = {'status': 'ok', 'message': 'Therapy updated successfully'}
+                status_counts, status_summary, overall_status = _summarize_allocation_bookings(allocation)
+                if allocation.status != overall_status:
+                    allocation.status = overall_status
+                    allocation.save(update_fields=['status'])
+
+                resp = {
+                    'status': 'ok',
+                    'message': 'Therapy updated successfully',
+                    'overall_status': allocation.status,
+                    'status_counts': status_counts,
+                    'status_summary': status_summary,
+                }
                 if failed_reasons:
                     resp.update({'failed': failed_reasons})
                 return JsonResponse(resp)
@@ -1913,7 +1978,7 @@ def therapy_entry(request):
                 if not fdate or not tdate or fdate > tdate:
                     return JsonResponse({'error': 'invalid_dates'}, status=400)
 
-                # Schedule lock window: after 5:30 AM (schedule TZ), today is locked (auto-cancel today for NEW therapies).
+                # Schedule lock window: past dates (< today) are locked; today and future are editable.
                 lock_upto_date, _ = _schedule_lock_upto_date()
 
                 # resolve timeslot (accept "HH:MM" or slot_number)
@@ -2159,7 +2224,7 @@ def therapy_entry(request):
                     any_auto_cancelled = False
                     for i in range((tdate - fdate).days + 1):
                         single_date = fdate + timedelta(days=i)
-                        # Default: draft. If date is locked (past, or today after 5:30AM), auto-cancel it.
+                        # Default: draft. If date is locked (past date < today), auto-cancel it.
                         if single_date <= lock_upto_date:
                             booking_status = 'cancelled'
                             any_auto_cancelled = True
@@ -2210,20 +2275,18 @@ def therapy_entry(request):
                         if booking_status in status_counts:
                             status_counts[booking_status] += 1
 
-                    # If we auto-cancelled any locked date(s), record it at allocation level as well (so UI shows cancellations).
-                    # Current business rule: after 5:30 AM, "today" should be auto-cancelled for newly added therapies.
+                    # If we auto-cancelled any locked past date(s), record it at allocation level as well (so UI shows cancellations).
                     if any_auto_cancelled:
-                        # Only set cancellation range if today is in the allocation range and is locked.
-                        # (Avoid setting cancellation metadata for unrelated future-only therapies.)
-                        if fdate <= lock_upto_date <= tdate:
-                            # Merge with existing cancellation metadata (shouldn't exist for brand-new alloc, but safe).
+                        locked_from = fdate
+                        locked_to = min(tdate, lock_upto_date)
+                        if locked_from <= locked_to:
                             if alloc.cancelled_date_from and alloc.cancelled_date_to:
-                                alloc.cancelled_date_from = min(alloc.cancelled_date_from, lock_upto_date)
-                                alloc.cancelled_date_to = max(alloc.cancelled_date_to, lock_upto_date)
+                                alloc.cancelled_date_from = min(alloc.cancelled_date_from, locked_from)
+                                alloc.cancelled_date_to = max(alloc.cancelled_date_to, locked_to)
                             else:
-                                alloc.cancelled_date_from = lock_upto_date
-                                alloc.cancelled_date_to = lock_upto_date
-                            auto_reason = "Auto-cancelled (schedule locked after 5:30 AM)."
+                                alloc.cancelled_date_from = locked_from
+                                alloc.cancelled_date_to = locked_to
+                            auto_reason = "Auto-cancelled (past schedule date locked)."
                             alloc.cancellation_reason = (auto_reason if not alloc.cancellation_reason else (alloc.cancellation_reason + " | " + auto_reason))[:1000]
                             alloc.cancelled_by = request.user if request.user.is_authenticated else None
                             alloc.cancelled_at = timezone.now()
@@ -2243,7 +2306,7 @@ def therapy_entry(request):
                         dates_with_final_schedule = []
                         for i in range((tdate - fdate).days + 1):
                             single_date = fdate + timedelta(days=i)
-                            # Skip locked dates (past and, after 5:30AM, today). They must remain unchanged / cancelled.
+                            # Skip locked past dates (< today).
                             if single_date <= lock_upto_date:
                                 continue
                             if FinalScheduleRun.objects.filter(run_date=single_date).exists():
@@ -2893,35 +2956,7 @@ def therapy_entry(request):
                 qs = qs.filter(from_date__gte=visit_date)
             out = []
             for a in qs:
-                # Calculate status counts from bookings
-                status_counts = {
-                    'allocated': 0,
-                    'scheduled': 0,
-                    'failed': 0,
-                    'draft': 0,
-                    'cancelled': 0
-                }
-                for b in a.bookings.all():
-                    booking_status = getattr(b, 'status', 'draft')
-                    if booking_status == 'scheduled':
-                        status_counts['allocated'] += 1
-                        status_counts['scheduled'] += 1
-                    elif booking_status in status_counts:
-                        status_counts[booking_status] += 1
-                
-                # Build status summary (only include non-zero counts)
-                # Note: 'scheduled' bookings are counted in both 'allocated' and 'scheduled' in status_counts.
-                # For summary, we use 'allocated' count (which includes scheduled bookings) to avoid double-counting.
-                status_summary = {}
-                # Use 'allocated' count which already includes all scheduled bookings
-                if status_counts['allocated'] > 0:
-                    status_summary['allocated'] = status_counts['allocated']
-                if status_counts['failed'] > 0:
-                    status_summary['failed'] = status_counts['failed']
-                if status_counts['cancelled'] > 0:
-                    status_summary['cancelled'] = status_counts['cancelled']
-                if status_counts['draft'] > 0:
-                    status_summary['draft'] = status_counts['draft']
+                status_counts, status_summary, _ = _summarize_allocation_bookings(a, a.bookings.all())
                 
                 # Get slot time in HH:MM format
                 slot_value = ''

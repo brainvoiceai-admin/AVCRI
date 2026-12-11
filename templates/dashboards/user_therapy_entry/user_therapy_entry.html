@@ -416,7 +416,6 @@
                                             <th>Therapy</th>
                                             <th>Date</th>
                                             <th>Patient Room No</th>
-                                            <th>Nurse Assigned</th>
                                             <th>Entered By</th>
                                         </tr>
                                     </thead>
@@ -439,22 +438,13 @@
                                                         {% endif %}
                                                     </td>
                                                     <td>
-                                                        {% if booking.nurse_assignments.all %}
-                                                            {% for na in booking.nurse_assignments.all %}
-                                                                {{ na.nurse.nurse_name|default:na.nurse.nurse_code }}{% if not forloop.last %}, {% endif %}
-                                                            {% endfor %}
-                                                        {% else %}
-                                                            —
-                                                        {% endif %}
-                                                    </td>
-                                                    <td>
                                                         {{ booking.allocation.allocated_by.username|default:"System" }}
                                                     </td>
                                                 </tr>
                                             {% endfor %}
                                         {% else %}
                                             <tr>
-                                            <td colspan="6" class="empty-state">
+                                            <td colspan="5" class="empty-state">
                                                     <div class="empty-state-icon">✅</div>
                                                     <div>{% if is_doctor_patients_dashboard %}No nurse schedules for your patients on this date.{% else %}No nurse schedules found for this date/user.{% endif %}</div>
                                                 </td>

@@ -223,28 +223,23 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
     nurse_treatment = is_nurse_treatment(allocation.therapy_code, allocation.therapy_name)
     
     if nurse_treatment:
-        # For nurse treatments, skip therapist allocation and just allocate nurses
+        # For nurse treatments, mark as scheduled/allocated without assigning specific nurse staff
         bookings_qs = Booking.objects.filter(allocation_id=therapy_allocation_id, date=target_date)
         if not bookings_qs.exists():
             return {"error": f"No Booking rows found for allocation {therapy_allocation_id} on {target_date.isoformat()}."}
-        
+
         tasks = []
-        from Sheduling.nurse_allocation import allocate_nurses_for_booking
-        
         for booking in bookings_qs:
             booking_id = booking.pk
             therapy_name = allocation.therapy_name
-            
-            # Allocate nurses
+
             try:
-                nurse_assignments = allocate_nurses_for_booking(booking)
-                # Mark booking as scheduled (nurse treatments don't need therapists)
-                booking.status = 'scheduled'
-                booking.save(update_fields=['status', 'updated_at'])
-                
-                # Get nurse names for response
-                nurse_names = [f"{na.nurse.nurse_name} ({na.nurse.nurse_code})" for na in nurse_assignments]
-                
+                if create_bookings:
+                    booking.nurse_assignments.filter(status='assigned').update(status='released')
+                    booking.status = 'scheduled'
+                    booking.failure_reason = ''
+                    booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+
                 tasks.append({
                     "booking_id": booking_id,
                     "allocation_id": therapy_allocation_id,
@@ -254,14 +249,15 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     "status": "BOOKED",
                     "reason": None,
                     "room_no": getattr(booking.room, 'room_no', None) if booking.room else None,
-                    "therapists": [],  # No therapists for nurse treatments
-                    "nurses": nurse_names  # Include nurses in response
+                    "therapists": [],
+                    "nurses": []
                 })
             except Exception as e:
-                print(f"Error allocating nurses for booking {booking_id}: {e}")
-                booking.status = 'failed'
-                booking.failure_reason = (f"nurse_allocation_error: {e}" or '')[:512]
-                booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+                print(f"Error scheduling nurse treatment for booking {booking_id}: {e}")
+                if create_bookings:
+                    booking.status = 'failed'
+                    booking.failure_reason = (f"nurse_allocation_error: {e}" or '')[:512]
+                    booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
                 tasks.append({
                     "booking_id": booking_id,
                     "allocation_id": therapy_allocation_id,
@@ -269,12 +265,12 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     "therapy_name": therapy_name,
                     "slot": None,
                     "status": "FAILED",
-                    "reason": f"Error allocating nurses: {str(e)}",
+                    "reason": f"Error scheduling nurse treatment: {str(e)}",
                     "room_no": None,
                     "therapists": [],
                     "nurses": []
                 })
-        
+
         return tasks
 
     bookings_qs = Booking.objects.filter(allocation_id=therapy_allocation_id, date=target_date)
