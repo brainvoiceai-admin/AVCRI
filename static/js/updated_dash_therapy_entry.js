@@ -244,17 +244,13 @@ $(function () {
       });
   }
 
-  // From date: allow only today or future (no past dates)
-  // After 5:30 PM, default to tomorrow but still allow today
+  // From date: allow today or future (no past dates)
   function _todayStr() {
     const d = new Date();
     return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
   }
   function _defaultFromDate() {
-    const now = new Date();
-    const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 5, 30, 0);
-    const target = now >= cutoff ? new Date(now.getTime() + 86400000) : now;
-    return target.getFullYear() + '-' + String(target.getMonth() + 1).padStart(2, '0') + '-' + String(target.getDate()).padStart(2, '0');
+    return _todayStr();
   }
   (function setFromDateMin() {
     $fromDate.attr('min', _todayStr());
@@ -1760,7 +1756,7 @@ $(function () {
       // Only fall back to date range calculation if status_summary is not available
       if (statusSummary.cancelled !== undefined && statusSummary.cancelled > 0) {
         statusParts.push(`${statusSummary.cancelled} Cancelled`);
-      } else if (hasCancelledDates && !statusSummary.cancelled) {
+      } else if (hasCancelledDates && Object.keys(statusSummary).length === 0) {
         // Fallback: Calculate cancelled days from date range only if status_summary doesn't have cancelled count
         // This handles cases where status_summary might not be populated yet
         const fromParts = t.cancelled_date_from.split('-');
@@ -2091,42 +2087,51 @@ $(function () {
           return;
         }
 
-        // Apply local UI update after success
-        const cancelledDates = getDateRange(cfrom, cto);
-        const cancelledDaysCount = cancelledDates.length;
+        // Apply accurate status counts from server when returned
+        if (j.status_summary && typeof j.status_summary === 'object') {
+          t.status_summary = j.status_summary;
+          if (j.status_counts) t.status_counts = j.status_counts;
+          if (j.overall_status) t.status = j.overall_status;
+          if ('cancelled_date_from' in j) t.cancelled_date_from = j.cancelled_date_from || null;
+          if ('cancelled_date_to' in j) t.cancelled_date_to = j.cancelled_date_to || null;
+        } else {
+          // Fallback optimistic calculation if server did not return status_summary
+          const cancelledDates = getDateRange(cfrom, cto);
+          const cancelledDaysCount = cancelledDates.length;
 
-        if (!t.status_summary) t.status_summary = {};
+          if (!t.status_summary) t.status_summary = {};
 
-        let alreadyCancelledInRange = 0;
-        if (t.cancelled_date_from && t.cancelled_date_to) {
-          const existingCancelledDates = getDateRange(t.cancelled_date_from, t.cancelled_date_to);
-          alreadyCancelledInRange = cancelledDates.filter(d => existingCancelledDates.includes(d)).length;
-        }
+          let alreadyCancelledInRange = 0;
+          if (t.cancelled_date_from && t.cancelled_date_to) {
+            const existingCancelledDates = getDateRange(t.cancelled_date_from, t.cancelled_date_to);
+            alreadyCancelledInRange = cancelledDates.filter(d => existingCancelledDates.includes(d)).length;
+          }
 
-        const newlyCancelledDays = cancelledDaysCount - alreadyCancelledInRange;
-        if (newlyCancelledDays > 0) {
-          t.status_summary.cancelled = (t.status_summary.cancelled || 0) + newlyCancelledDays;
-          const currentDraft = t.status_summary.draft || 0;
-          const currentAllocated = t.status_summary.allocated || 0;
+          const newlyCancelledDays = cancelledDaysCount - alreadyCancelledInRange;
+          if (newlyCancelledDays > 0) {
+            t.status_summary.cancelled = (t.status_summary.cancelled || 0) + newlyCancelledDays;
+            const currentDraft = t.status_summary.draft || 0;
+            const currentAllocated = t.status_summary.allocated || 0;
 
-          if (currentDraft >= newlyCancelledDays) {
-            t.status_summary.draft = currentDraft - newlyCancelledDays;
-            if (t.status_summary.draft === 0) delete t.status_summary.draft;
-          } else {
-            const remainingToCancel = newlyCancelledDays - currentDraft;
-            if (currentDraft > 0) delete t.status_summary.draft;
-            if (currentAllocated >= remainingToCancel) {
-              t.status_summary.allocated = currentAllocated - remainingToCancel;
-              if (t.status_summary.allocated === 0) delete t.status_summary.allocated;
+            if (currentDraft >= newlyCancelledDays) {
+              t.status_summary.draft = currentDraft - newlyCancelledDays;
+              if (t.status_summary.draft === 0) delete t.status_summary.draft;
             } else {
-              if (currentAllocated > 0) delete t.status_summary.allocated;
+              const remainingToCancel = newlyCancelledDays - currentDraft;
+              if (currentDraft > 0) delete t.status_summary.draft;
+              if (currentAllocated >= remainingToCancel) {
+                t.status_summary.allocated = currentAllocated - remainingToCancel;
+                if (t.status_summary.allocated === 0) delete t.status_summary.allocated;
+              } else {
+                if (currentAllocated > 0) delete t.status_summary.allocated;
+              }
             }
           }
-        }
 
-        if (!t.cancelled_date_from || cfrom < t.cancelled_date_from) t.cancelled_date_from = cfrom;
-        if (!t.cancelled_date_to || cto > t.cancelled_date_to) t.cancelled_date_to = cto;
-        t.status = 'cancelled';
+          if (!t.cancelled_date_from || cfrom < t.cancelled_date_from) t.cancelled_date_from = cfrom;
+          if (!t.cancelled_date_to || cto > t.cancelled_date_to) t.cancelled_date_to = cto;
+          t.status = 'cancelled';
+        }
         t.cancellation_reason = reason;
         t.last_action = 'cancelled';
         rememberTherapyAction(t.allocation_id || t.therapy_code || t.id, 'cancelled');
@@ -2137,7 +2142,7 @@ $(function () {
 
         // Reload from server in background for merged cancellation range / accurate counts
         if (selectedPatient) {
-          const patientRegNo = selectedPatient.pat_op_reg_no || selectedPatient.pat_reg_no;
+          const patientRegNo = t.patient_reg_no || selectedPatient.pat_reg_no || selectedPatient.pat_op_reg_no;
           if (patientRegNo) {
             ajax({ action: 'patient_therapies', patient_reg_no: patientRegNo }).then(therapies => {
               if (therapies && Array.isArray(therapies)) {
@@ -2421,6 +2426,11 @@ $(function () {
         body: JSON.stringify(updatePayload)
       }).then(r => r.json()).then(j => {
         if (j.status === 'ok') {
+          if (j.status_summary && typeof j.status_summary === 'object') {
+            t.status_summary = j.status_summary;
+            if (j.status_counts) t.status_counts = j.status_counts;
+            if (j.overall_status) t.status = j.overall_status;
+          }
           alert('Therapy updated successfully on server.');
           t.last_action = 'updated';
           rememberTherapyAction(t.allocation_id || t.therapy_code || t.id, 'updated');
@@ -2778,9 +2788,15 @@ $(function () {
         body: JSON.stringify({ allocation_id: therapy.allocation_id, resume_date: date })
       }).then(r => r.json()).then(j => {
         if (j.status === 'ok') {
-          // UI already updated above, alert already shown, server sync will happen in background
-
-          // Then reload from server to get accurate updated cancelled dates and status_summary (in background)
+          if (j.status_summary && typeof j.status_summary === 'object') {
+            therapy.status_summary = j.status_summary;
+            if (j.status_counts) therapy.status_counts = j.status_counts;
+            if (j.overall_status) therapy.status = j.overall_status;
+            if ('cancelled_date_from' in j) therapy.cancelled_date_from = j.cancelled_date_from || null;
+            if ('cancelled_date_to' in j) therapy.cancelled_date_to = j.cancelled_date_to || null;
+            renderAll();
+          }
+          // Reload from server to get accurate updated cancelled dates and status_summary (in background)
           if (selectedPatient && therapy.allocation_id) {
             const patientRegNo = therapy.patient_reg_no || selectedPatient.pat_reg_no || selectedPatient.pat_op_reg_no;
             if (patientRegNo) {
