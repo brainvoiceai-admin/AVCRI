@@ -752,7 +752,7 @@ function updateTable(status, data) {
         if (nurseData.length === 0) {
             nurseTbody.innerHTML = `
                         <tr>
-                            <td colspan="5" class="empty-state">
+                            <td colspan="4" class="empty-state">
                                 <div class="empty-state-icon">✅</div>
                                 <div>No nurse schedules found for this date.</div>
                             </td>
@@ -761,9 +761,6 @@ function updateTable(status, data) {
         } else {
             nurseData.forEach(item => {
                 const scheduleDate = item.date || item.from_date || '';
-                const nursesHtml = item.nurses && item.nurses.length > 0
-                    ? `<div class="nurse-list">${item.nurses.map(n => `<span class="nurse-badge">${n.name || n.code || n}</span>`).join('')}</div>`
-                    : '<span class="muted">Not assigned</span>';
 
                 // Generate therapy name with Change Log button if rescheduled
                 let therapyNameHtml = escapeHtml(item.therapy_name);
@@ -792,7 +789,6 @@ function updateTable(status, data) {
                             <td>${therapyNameHtml}</td>
                             <td>${formatDateDMYForDraftPdf(scheduleDate) || '—'}</td>
                             <td>${escapeHtml(item.patient_room_no || '—')}</td>
-                            <td>${nursesHtml}</td>
                         `;
                 nurseTbody.appendChild(row);
             });
@@ -2850,17 +2846,12 @@ function generateTherapyExcel(therapyData, date, patientFilter) {
 
     // Prepare nurse schedule data
     const nurseRows = nurseData.map(item => {
-        const nurses = item.nurses && item.nurses.length > 0
-            ? item.nurses.map(n => n.name || n.code || n).join(', ')
-            : 'Not assigned';
-
         return {
             'Patient Name': item.patient_name || '—',
             'Patient Reg No': item.patient_reg_no || '—',
             'Treatment Name': item.therapy_name || '—',
             'Date': item.date || item.from_date || '—',
-            'Patient Room No': item.patient_room_no || '—',
-            'Nurse Assigned': nurses
+            'Patient Room No': item.patient_room_no || '—'
         };
     });
 
@@ -3652,10 +3643,7 @@ function generateTherapyPDF(therapyData, date) {
                 item.patient_room_no || '—',
                 item.patient_name || 'N/A',
                 item.therapy_name || 'N/A',
-                item.date || item.from_date || '—',
-                item.nurses && item.nurses.length > 0
-                    ? item.nurses.map(n => n.name || n.code || n).join(', ')
-                    : '—'
+                item.date || item.from_date || '—'
             ]);
 
             // Store the starting page number before this table
@@ -3664,7 +3652,7 @@ function generateTherapyPDF(therapyData, date) {
 
             // Generate table for nurse treatments
             doc.autoTable({
-                head: [['Patient Room', 'Patient Name', 'Treatment Name', 'Date', 'Nurse Assigned']],
+                head: [['Patient Room', 'Patient Name', 'Treatment Name', 'Date']],
                 body: nurseTableData,
                 startY: yPos,
                 margin: { left: margin, right: margin },
@@ -3682,11 +3670,10 @@ function generateTherapyPDF(therapyData, date) {
                     fillColor: [240, 253, 244], // Light green alternate rows
                 },
                 columnStyles: {
-                    0: { cellWidth: 28 },
-                    1: { cellWidth: 40 },
-                    2: { cellWidth: 52 },
-                    3: { cellWidth: 28 },
-                    4: { cellWidth: 'auto' },
+                    0: { cellWidth: 35 },
+                    1: { cellWidth: 65 },
+                    2: { cellWidth: 'auto' },
+                    3: { cellWidth: 35 },
                 },
                 didDrawPage: function (data) {
                     // Calculate actual page number: nurseTableStartPage is the page we're starting on
