@@ -2270,9 +2270,9 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                         print(f"[CONTINUITY PASS2] ✗ TherapistBooking pk={tb_obj.pk} for {t.therapist_code} belongs to active allocation {tb_obj.visit_id} — not stealing")
                                         assigned_therapists = [at for at in assigned_therapists if at != t]
                                         continue
-                                    # Update is_bathing if needed
-                                    if is_bath_for_t and hasattr(tb_obj, 'is_bathing') and not tb_obj.is_bathing:
-                                        tb_obj.is_bathing = True
+                                    # Sync is_bathing flag in both directions (e.g. if bathing_therapists_count changed)
+                                    if hasattr(tb_obj, 'is_bathing') and bool(tb_obj.is_bathing) != bool(is_bath_for_t):
+                                        tb_obj.is_bathing = bool(is_bath_for_t)
                                         tb_obj.save(update_fields=['is_bathing'])
                                     # Update visit FK if needed (only when unclaimed or cancelled)
                                     if tb_obj.visit_id != allocation.id:
@@ -2750,7 +2750,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 # Mark task as BOOKED
                 tasks.append({
                     "booking_id": booking_id, "allocation_id": therapy_allocation_id, "date": target_date.isoformat(),
-                    "therapy_name": therapy_name, "slot": requested_slot_value, "status": "BOOKED", "reason": None,
+                    "therapy_name": therapy_name, "therapy_code": getattr(allocation, 'therapy_code', None),
+                    "slot": requested_slot_value, "status": "BOOKED", "reason": None,
                     "room_no": getattr(room_candidate,"room_no",None) if room_candidate else getattr(booking.room,"room_no",None) if getattr(booking,"room",None) else None,
                     "therapists": therapists_for_audit
                 })

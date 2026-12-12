@@ -277,6 +277,14 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         if not pref_slot:
             if force_slot_only:
                 print(f"[DEBUG Reschedule] No preferred/registered slot and force_slot_only=True. Failing.")
+                if create_bookings:
+                    try:
+                        booking.status = 'failed'
+                        booking.room = None
+                        booking.failure_reason = 'no_registered_slot'
+                        booking.save(update_fields=['status', 'room', 'failure_reason', 'updated_at'])
+                    except Exception:
+                        pass
                 tasks.append({
                     "booking_id": booking_id,
                     "allocation_id": therapy_allocation_id,
@@ -300,6 +308,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 getattr(allocation, "therapy_code", None),
                 patient_id=patient_id,
                 target_date=target_date,
+                exclude_booking_id=booking_id,
+                exclude_allocation_id=therapy_allocation_id,
             )
             allocated_here = False
             
@@ -361,6 +371,14 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 # Could not allocate any automatic slot (neither with nor without continuity)
                 reason = "no_slot_available_auto"
                 print(f"[DEBUG Reschedule] [FAIL] Could not allocate to any slot (tried WITH and WITHOUT continuity)")
+                if create_bookings:
+                    try:
+                        booking.status = 'failed'
+                        booking.room = None
+                        booking.failure_reason = reason[:512]
+                        booking.save(update_fields=['status', 'room', 'failure_reason', 'updated_at'])
+                    except Exception:
+                        pass
                 tasks.append({
                     "booking_id": booking_id,
                     "allocation_id": therapy_allocation_id,
@@ -413,8 +431,17 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
             except Exception as e:
                 print(f"[SLOT RESTRICTION] Vasthi therapy group preferred-slot normalization error: {e}")
 
+        therapy_req = therapist_requirements(allocation)
+        needs_room_flag = therapy_needs_room(allocation)
+        needs_bath_flag = therapy_needs_bath(allocation)
+
         # HARD TREATMENT RESTRICTION: Check if preferred slot is in a session where patient already has a hard treatment
-        if canonical_pref and (is_hard_treatment(allocation, therapy_name=therapy_name) or (therapy_req.get("therapy_category") and str(therapy_req.get("therapy_category")).strip().lower() == 'hard')):
+        if canonical_pref and is_hard_treatment(
+            allocation,
+            therapy_name=therapy_name,
+            therapy_code=getattr(allocation, "therapy_code", None),
+            category=therapy_req.get("therapy_category"),
+        ):
             pref_session = get_slot_session(canonical_pref)
             if pref_session and patient_id and patient_has_hard_treatment_in_session(
                 patient_id=patient_id,
@@ -426,10 +453,6 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 print(f"[HARD TREATMENT RESTRICTION] Patient {patient_id} already has a hard treatment in {pref_session} session on {target_date}. Rejecting preferred slot and trying alternate slots.")
                 canonical_pref = None
                 preferred_rejected_reason = "hard_treatment_same_session_conflict"
-
-        therapy_req = therapist_requirements(allocation)
-        needs_room_flag = therapy_needs_room(allocation)
-        needs_bath_flag = therapy_needs_bath(allocation)
 
         # If preferred slot was rejected (e.g. Lepam at 06:30, or Vasthi group with no 08:30 master), skip attempting it
         if not canonical_pref:
@@ -527,6 +550,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     getattr(allocation, "therapy_code", None),
                     patient_id=patient_id,
                     target_date=target_date,
+                    exclude_booking_id=booking_id,
+                    exclude_allocation_id=therapy_allocation_id,
                 )
                 print(f"[DEBUG Reschedule] Allowed slot values for patient_type={patient_type}, category={therapy_req.get('therapy_category')}: {allowed_slot_values}")
                 
@@ -634,14 +659,26 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     print(f"[DEBUG Reschedule] [FAIL] All alternate slots failed (both WITH and WITHOUT continuity). Original failure reason: {reason}")
                 # else fall through to return original failure reason task
             # Preferred failed and no fallback succeeded -> include the failure task (task contains reason)
-            try:
-                booking.status = 'failed'
-                booking.room = None
-                booking.failure_reason = str(reason or 'All slots failed')[:512]
-                booking.save(update_fields=['status', 'room', 'failure_reason', 'updated_at'])
-            except Exception:
-                pass
-            tasks.append(task)
+            final_reason = str(reason or 'All slots failed')[:512]
+            if create_bookings:
+                try:
+                    booking.status = 'failed'
+                    booking.room = None
+                    booking.failure_reason = final_reason
+                    booking.save(update_fields=['status', 'room', 'failure_reason', 'updated_at'])
+                except Exception:
+                    pass
+            tasks.append(task if isinstance(task, dict) else {
+                "booking_id": booking_id,
+                "allocation_id": therapy_allocation_id,
+                "date": target_date.isoformat() if hasattr(target_date, 'isoformat') else str(target_date),
+                "therapy_name": therapy_name,
+                "slot": requested_slot_value,
+                "status": "FAILED",
+                "reason": final_reason,
+                "room_no": None,
+                "therapists": []
+            })
 
     # update allocation header
     try:

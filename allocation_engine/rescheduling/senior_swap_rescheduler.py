@@ -306,8 +306,11 @@ def _check_slot_and_room_for_target(allocation, booking, target_date, canonical_
     ):
         return False, None, "Patient already has another booking in this time slot."
 
-    if is_hard_treatment(allocation, therapy_name=therapy_name) or (
-        str((therapy_req or {}).get("therapy_category") or "").strip().lower() == "hard"
+    if is_hard_treatment(
+        allocation,
+        therapy_name=therapy_name,
+        therapy_code=therapy_code,
+        category=((therapy_req or {}).get("therapy_category")),
     ):
         slot_session = get_slot_session(canonical_slot)
         if slot_session and patient_id and patient_has_hard_treatment_in_session(

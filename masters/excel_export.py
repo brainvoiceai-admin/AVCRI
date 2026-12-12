@@ -45,7 +45,7 @@ def _fmt_time(val):
     if not val:
         return ""
     try:
-        return val.strftime("%H:%M")
+        return val.strftime("%I:%M %p")
     except Exception:
         return str(val)
 
@@ -235,14 +235,22 @@ def _collect_master_rows(canonical_key):
         return "Slot Master", "slot_master", headers, rows
 
     if canonical_key == "shift":
+        from datetime import time as dt_time
         qs = ShiftMaster.objects.prefetch_related("shift_slots__slot").all().order_by("shift_name")
         headers = ["Shift Name", "Assigned Slots", "Status", "Created At", "Updated At"]
         rows = []
         for o in qs:
             active_slots = [
                 f"Slot {m.slot.slot_number} ({_fmt_time(m.slot.slot_time)})"
-                for m in o.shift_slots.all()
-                if m.is_active and m.slot_id
+                for m in sorted(
+                    o.shift_slots.all(),
+                    key=lambda x: (getattr(x.slot, "slot_time", dt_time(0, 0)), getattr(x.slot, "slot_number", 0)),
+                )
+                if m.is_active
+                and m.slot_id
+                and m.slot.slot_time >= dt_time(6, 30)
+                and "vamanam" not in (m.slot.slot_name or "").lower()
+                and not (m.slot.is_vamanam_slot and m.slot.slot_time > dt_time(6, 30))
             ]
             rows.append([
                 o.shift_name,

@@ -8,12 +8,30 @@ def clear_therapy_cache():
     therapy_cache.clear()
 
 
-def get_therapy_details(therapy_name):
+def get_therapy_details(therapy_name=None, therapy_code=None):
     """
-    Robust therapy lookup that tolerates minor name formatting differences.
-    Tries exact iexact on original name first, then whitespace-normalized match.
+    Robust therapy lookup that resolves by therapy_code first (when provided),
+    then exact iexact on therapy_name, then whitespace-normalized therapy_name.
+    Always prefers active (is_active=True) TherapyMaster rows over inactive ones.
     """
     from masters.models import TherapyMaster
+
+    code = (therapy_code or "").strip()
+    if code:
+        details = (
+            TherapyMaster.objects.filter(therapy_code__iexact=code, is_active=True)
+            .order_by("id")
+            .first()
+        )
+        if details is not None:
+            return details
+        details = (
+            TherapyMaster.objects.filter(therapy_code__iexact=code)
+            .order_by("id")
+            .first()
+        )
+        if details is not None:
+            return details
 
     raw = (therapy_name or "").strip()
     if not raw:
@@ -22,22 +40,32 @@ def get_therapy_details(therapy_name):
     norm_key = " ".join(raw.lower().split())
 
     details = (
-        TherapyMaster.objects.filter(therapy_name__iexact=raw)
+        TherapyMaster.objects.filter(therapy_name__iexact=raw, is_active=True)
         .order_by("id")
         .first()
     )
+    if details is None:
+        details = (
+            TherapyMaster.objects.filter(therapy_name__iexact=raw)
+            .order_by("id")
+            .first()
+        )
 
     if details is None:
         try:
-            candidates = TherapyMaster.objects.all()
-            best = None
+            candidates = list(TherapyMaster.objects.all().order_by("id"))
+            best_active = None
+            best_any = None
             for tm in candidates:
                 tname = getattr(tm, "therapy_name", "") or ""
                 t_norm = " ".join(tname.lower().split())
                 if t_norm == norm_key:
-                    best = tm
-                    break
-            details = best
+                    if getattr(tm, "is_active", True) and best_active is None:
+                        best_active = tm
+                        break
+                    if best_any is None:
+                        best_any = tm
+            details = best_active or best_any
         except Exception:
             details = None
 
@@ -45,8 +73,16 @@ def get_therapy_details(therapy_name):
 
 
 def therapy_needs_room(allocation_or_booking):
-    th_name = getattr(allocation_or_booking, 'therapy_name', None) or getattr(allocation_or_booking, 'therapy', None)
-    details = get_therapy_details(th_name) if th_name else None
+    booking_alloc = getattr(allocation_or_booking, 'allocation', None)
+    th_code = getattr(allocation_or_booking, 'therapy_code', None) or (
+        getattr(booking_alloc, 'therapy_code', None) if booking_alloc else None
+    )
+    th_name = (
+        getattr(allocation_or_booking, 'therapy_name', None)
+        or (getattr(booking_alloc, 'therapy_name', None) if booking_alloc else None)
+        or getattr(allocation_or_booking, 'therapy', None)
+    )
+    details = get_therapy_details(th_name, therapy_code=th_code) if (th_code or th_name) else None
     if not details:
         return False
     val = getattr(details, 'treatment_room_required', '')
@@ -59,8 +95,15 @@ def therapy_needs_bath(allocation_or_booking):
     booking_alloc = getattr(allocation_or_booking, 'allocation', None)
     if booking_alloc and getattr(booking_alloc, 'bathing_therapists_count', 0) > 0:
         return True
-    th_name = getattr(allocation_or_booking, 'therapy_name', None) or getattr(allocation_or_booking, 'therapy', None)
-    details = get_therapy_details(th_name) if th_name else None
+    th_code = getattr(allocation_or_booking, 'therapy_code', None) or (
+        getattr(booking_alloc, 'therapy_code', None) if booking_alloc else None
+    )
+    th_name = (
+        getattr(allocation_or_booking, 'therapy_name', None)
+        or (getattr(booking_alloc, 'therapy_name', None) if booking_alloc else None)
+        or getattr(allocation_or_booking, 'therapy', None)
+    )
+    details = get_therapy_details(th_name, therapy_code=th_code) if (th_code or th_name) else None
     if not details:
         return False
     val = getattr(details, 'bathing_required', '')
@@ -87,11 +130,16 @@ def therapist_requirements(allocation_or_therapy_obj, *, default_total_if_missin
             - final_allocation uses 1 (prevents unknown therapies auto-scheduling with 0 therapists).
             - reshedule historically used 0.
     """
-    name = getattr(allocation_or_therapy_obj, 'therapy_name', None)
-    details = get_therapy_details(name) if name else None
+    booking_alloc = getattr(allocation_or_therapy_obj, 'allocation', None)
+    code = getattr(allocation_or_therapy_obj, 'therapy_code', None) or (
+        getattr(booking_alloc, 'therapy_code', None) if booking_alloc else None
+    )
+    name = getattr(allocation_or_therapy_obj, 'therapy_name', None) or (
+        getattr(booking_alloc, 'therapy_name', None) if booking_alloc else None
+    )
+    details = get_therapy_details(name, therapy_code=code) if (code or name) else None
     bathing_therapists_count = getattr(allocation_or_therapy_obj, 'bathing_therapists_count', 0) or 0
     if not bathing_therapists_count:
-        booking_alloc = getattr(allocation_or_therapy_obj, 'allocation', None)
         if booking_alloc:
             bathing_therapists_count = getattr(booking_alloc, 'bathing_therapists_count', 0) or 0
 

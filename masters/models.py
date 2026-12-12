@@ -403,7 +403,7 @@ class ShiftSlotMapping(models.Model):
         ]
 
     def __str__(self):
-        return f"{self.shift.shift_name} -> {self.slot.slot_time.strftime('%H:%M')}"
+        return f"{self.shift.shift_name} -> {self.slot.slot_time.strftime('%I:%M %p')}"
 
 
 class TherapistShiftMapping(models.Model):

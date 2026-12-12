@@ -727,3 +727,573 @@ class TestHardTreatmentScheduling(TestCase):
             assert get_slot_session(slot_val) == "evening", (
                 f"Expected only evening slots in reschedule options, but got {slot_val}"
             )
+
+    def _make_ip_patient(self, reg_no="200001", name="IP Hard Patient"):
+        return PatientSnapshot.objects.create(
+            pat_reg_no=reg_no,
+            pat_name=name,
+            pat_age="45",
+            pat_sex="male",
+            pat_room_no="DS-1",
+        )
+
+    def test_duplicate_therapy_master_name_downgraded_by_code_allows_reschedule(self):
+        """
+        Regression: When two TherapyMaster rows share the same therapy_name (e.g. OP + IP)
+        and the IP row matching allocation.therapy_code is changed from Hard to Medium,
+        therapist_requirements, reschedule_options_api, and rescheduling must honor the
+        matching therapy_code (not the lower-id Hard duplicate).
+        """
+        from allocation_engine.core.primitives.therapy_catalog import therapist_requirements as core_req
+        from Sheduling.views import reschedule_therapy_api
+
+        ip_patient = self._make_ip_patient("200001")
+
+        # Lower-id OP duplicate remains Hard
+        TherapyMaster.objects.create(
+            therapy_code="TH_DUP_OP",
+            therapy_name="Elakizhi Shared",
+            therapy_category="Hard",
+            therapy_duration="45",
+            bathing_required="No",
+            treatment_room_required="Yes",
+            total_no_of_therapist=1,
+            no_of_senior_therapist=1,
+            patient_type="OP",
+            is_active=True,
+        )
+        # Higher-id IP row used by allocation is downgraded to Medium
+        tm_ip = TherapyMaster.objects.create(
+            therapy_code="TH_DUP_IP",
+            therapy_name="Elakizhi Shared",
+            therapy_category="Medium",
+            therapy_duration="45",
+            bathing_required="No",
+            treatment_room_required="Yes",
+            total_no_of_therapist=1,
+            no_of_senior_therapist=0,
+            no_of_junior_therapist=1,
+            patient_type="IP",
+            is_active=True,
+        )
+
+        # Scheduled afternoon Hard booking at 14:30
+        alloc_h1 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_1.therapy_code,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1430,
+            status="allocated",
+        )
+        Booking.objects.create(
+            allocation=alloc_h1,
+            date=self.target_date,
+            timeslot=self.slot_1430,
+            room=self.room1,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy_hard_1.therapy_name,
+        )
+
+        # Failed afternoon booking at 16:00 referencing TH_DUP_IP (now Medium)
+        alloc_ip = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=tm_ip.therapy_code,
+            therapy_name=tm_ip.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1600,
+            status="failed",
+        )
+        b_ip = Booking.objects.create(
+            allocation=alloc_ip,
+            date=self.target_date,
+            timeslot=self.slot_1600,
+            status="failed",
+            failure_reason="hard_treatment_same_session_conflict",
+            snapshot_therapy_name=tm_ip.therapy_name,
+        )
+
+        # 1. therapist_requirements must resolve TH_DUP_IP -> Medium
+        req_info = core_req(alloc_ip)
+        assert req_info["therapy_code"] == "TH_DUP_IP"
+        assert req_info["therapy_category"] == "Medium"
+
+        # 2. reschedule_options_api must include the registered 16:00 afternoon slot
+        opt_req = self.factory.post(
+            "/sheduling/scheduling/api/reschedule-options/",
+            data=json.dumps({
+                "allocation_id": alloc_ip.id,
+                "date": self.target_date.strftime("%Y-%m-%d"),
+            }),
+            content_type="application/json",
+        )
+        opt_req.user = self.admin_user
+        opt_res = reschedule_options_api(opt_req)
+        assert opt_res.status_code == 200, opt_res.content
+        opt_data = json.loads(opt_res.content.decode("utf-8"))
+        avail_ids = [s["slot_id"] for s in opt_data.get("available_slots", [])]
+        assert self.slot_1600.id in avail_ids, (
+            f"Expected registered afternoon slot 16:00 to be available after downgrade, got {opt_data}"
+        )
+
+        # 3. Rescheduling into 16:00 must succeed and clear failure_reason
+        resched_req = self.factory.post(
+            "/sheduling/scheduling/api/reschedule-therapy/",
+            data=json.dumps({
+                "allocation_id": alloc_ip.id,
+                "date": self.target_date.strftime("%Y-%m-%d"),
+                "target_slot_id": self.slot_1600.id,
+            }),
+            content_type="application/json",
+        )
+        resched_req.user = self.admin_user
+        resched_res = reschedule_therapy_api(resched_req)
+        assert resched_res.status_code == 200, resched_res.content
+        resched_data = json.loads(resched_res.content.decode("utf-8"))
+        assert resched_data.get("success") is True, resched_data
+        b_ip.refresh_from_db()
+        assert b_ip.status == "scheduled"
+        assert b_ip.failure_reason == ""
+
+    def test_therapy_master_downgrade_failed_afternoon_auto_schedules_booking(self):
+        """
+        Exact user scenario: Afternoon Hard booking failed with hard_treatment_same_session_conflict;
+        changing that treatment from Hard to Medium via TherapyMasterUpdateView automatically
+        schedules the previously conflicted booking.
+        """
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.contrib.sessions.middleware import SessionMiddleware
+        from masters.views import TherapyMasterUpdateView
+
+        ip_patient = self._make_ip_patient("200002")
+
+        # 14:30 afternoon Hard booking (scheduled)
+        alloc_h1 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_1.therapy_code,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1430,
+            status="allocated",
+        )
+        Booking.objects.create(
+            allocation=alloc_h1,
+            date=self.target_date,
+            timeslot=self.slot_1430,
+            room=self.room1,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy_hard_1.therapy_name,
+        )
+
+        # 16:00 afternoon Hard booking (failed due to same-session hard conflict)
+        alloc_h2 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_2.therapy_code,
+            therapy_name=self.therapy_hard_2.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1600,
+            status="failed",
+        )
+        b_h2 = Booking.objects.create(
+            allocation=alloc_h2,
+            date=self.target_date,
+            timeslot=self.slot_1600,
+            status="failed",
+            failure_reason="hard_treatment_same_session_conflict",
+            snapshot_therapy_name=self.therapy_hard_2.therapy_name,
+        )
+
+        # Change therapy_hard_2 from Hard -> Medium via TherapyMasterUpdateView
+        post_data = {
+            "therapy_name": self.therapy_hard_2.therapy_name,
+            "therapy_category": "Medium",
+            "therapy_duration": self.therapy_hard_2.therapy_duration,
+            "bathing_required": self.therapy_hard_2.bathing_required,
+            "treatment_room_required": self.therapy_hard_2.treatment_room_required,
+            "cost_of_therapy": "0.00",
+            "patient_type": "IP",
+            "no_of_super_senior_therapist": 0,
+            "no_of_senior_therapist": 1,
+            "no_of_junior_therapist": 0,
+            "no_of_trainee_therapist": 0,
+            "is_active": "on",
+        }
+        req = self.factory.post(f"/masters/therapy/{self.therapy_hard_2.pk}/update/", data=post_data)
+        req.user = self.admin_user
+        SessionMiddleware(lambda r: None).process_request(req)
+        req.session.save()
+        setattr(req, "_messages", FallbackStorage(req))
+
+        view = TherapyMasterUpdateView.as_view()
+        resp = view(req, pk=self.therapy_hard_2.pk)
+        assert resp.status_code == 302
+
+        self.therapy_hard_2.refresh_from_db()
+        assert self.therapy_hard_2.therapy_category == "Medium"
+        b_h2.refresh_from_db()
+        assert b_h2.status == "scheduled"
+        assert b_h2.failure_reason == ""
+        assert b_h2.assignments.filter(status="assigned").count() == 1
+
+    def test_therapy_master_downgrade_peer_scheduled_afternoon_auto_schedules_failed_booking(self):
+        """
+        Exact user scenario (peer treatment downgraded): 14:30 (scheduled) and 16:00 (failed)
+        are both Hard in the afternoon; changing the scheduled 14:30 treatment from Hard to Medium
+        automatically schedules the failed 16:00 Hard booking.
+        """
+        from allocation_engine.scheduling.hard_conflict_recovery import (
+            retry_hard_conflict_bookings_for_therapy_downgrade,
+        )
+
+        ip_patient = self._make_ip_patient("200003")
+
+        alloc_h1 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_1.therapy_code,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1430,
+            status="allocated",
+        )
+        Booking.objects.create(
+            allocation=alloc_h1,
+            date=self.target_date,
+            timeslot=self.slot_1430,
+            room=self.room1,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy_hard_1.therapy_name,
+        )
+
+        alloc_h2 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_2.therapy_code,
+            therapy_name=self.therapy_hard_2.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1600,
+            status="failed",
+        )
+        b_h2 = Booking.objects.create(
+            allocation=alloc_h2,
+            date=self.target_date,
+            timeslot=self.slot_1600,
+            status="failed",
+            failure_reason="hard_treatment_same_session_conflict",
+            snapshot_therapy_name=self.therapy_hard_2.therapy_name,
+        )
+
+        # Downgrade the already-scheduled 14:30 therapy (therapy_hard_1) to Medium
+        self.therapy_hard_1.therapy_category = "Medium"
+        self.therapy_hard_1.save(update_fields=["therapy_category"])
+
+        summary = retry_hard_conflict_bookings_for_therapy_downgrade(
+            therapy_code=self.therapy_hard_1.therapy_code,
+            therapy_name=self.therapy_hard_1.therapy_name,
+        )
+        assert summary["scheduled"] == 1
+        b_h2.refresh_from_db()
+        assert b_h2.status == "scheduled"
+        assert b_h2.failure_reason == ""
+
+    def test_therapy_master_downgrade_updates_stale_failure_reason_when_other_blocker_exists(self):
+        """
+        When a treatment is downgraded from Hard to Medium but another blocker prevents
+        scheduling (e.g. no room available at 16:00), booking.failure_reason must update
+        from stale 'hard_treatment_same_session_conflict' to the real blocker.
+        """
+        from allocation_engine.scheduling.hard_conflict_recovery import (
+            retry_hard_conflict_bookings_for_therapy_downgrade,
+        )
+
+        ip_patient = self._make_ip_patient("200004")
+
+        # Occupy ALL active rooms at 16:00 so room allocation fails
+        for r in TreatmentRoom.objects.filter(is_active=True):
+            RoomBooking.objects.create(
+                room=r,
+                date=self.target_date,
+                time_slot=self.slot_1600,
+                therapy_name="Other Therapy",
+                patient_id=999999,
+                status="BOOKED",
+            )
+
+        alloc_h1 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_1.therapy_code,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1430,
+            status="allocated",
+        )
+        Booking.objects.create(
+            allocation=alloc_h1,
+            date=self.target_date,
+            timeslot=self.slot_1430,
+            room=self.room1,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy_hard_1.therapy_name,
+        )
+
+        alloc_h2 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_2.therapy_code,
+            therapy_name=self.therapy_hard_2.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1600,
+            status="failed",
+        )
+        b_h2 = Booking.objects.create(
+            allocation=alloc_h2,
+            date=self.target_date,
+            timeslot=self.slot_1600,
+            status="failed",
+            failure_reason="hard_treatment_same_session_conflict",
+            snapshot_therapy_name=self.therapy_hard_2.therapy_name,
+        )
+
+        self.therapy_hard_2.therapy_category = "Medium"
+        self.therapy_hard_2.save(update_fields=["therapy_category"])
+
+        summary = retry_hard_conflict_bookings_for_therapy_downgrade(
+            therapy_code=self.therapy_hard_2.therapy_code,
+            therapy_name=self.therapy_hard_2.therapy_name,
+        )
+        assert summary["retried"] == 1
+        assert summary["scheduled"] == 0
+        b_h2.refresh_from_db()
+        assert b_h2.status == "failed"
+        assert b_h2.failure_reason != "hard_treatment_same_session_conflict"
+        assert "room" in b_h2.failure_reason.lower()
+
+    def test_cancelled_therapist_and_room_bookings_do_not_trigger_hard_session_conflict(self):
+        """
+        Cancelled allocations/bookings with leftover BOOKED TherapistBooking or RoomBooking rows,
+        or a RoomBooking belonging to exclude_booking_id, must not trigger false Hard conflicts.
+        """
+        ip_patient = self._make_ip_patient("200005")
+
+        # Cancelled allocation with leftover BOOKED TherapistBooking and RoomBooking
+        cancelled_alloc = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_1.therapy_code,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1430,
+            status="cancelled",
+        )
+        cancelled_bk = Booking.objects.create(
+            allocation=cancelled_alloc,
+            date=self.target_date,
+            timeslot=self.slot_1430,
+            status="cancelled",
+            snapshot_therapy_name=self.therapy_hard_1.therapy_name,
+        )
+        TherapistBooking.objects.create(
+            therapist=self.th1,
+            date=self.target_date,
+            time_slot=self.slot_1430,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            patient_id=ip_patient.id,
+            visit=cancelled_alloc,
+            therapy=self.therapy_hard_1,
+            status="BOOKED",
+        )
+        RoomBooking.objects.create(
+            room=self.room1,
+            date=self.target_date,
+            time_slot=self.slot_1430,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            patient_id=ip_patient.id,
+            visit=cancelled_bk,
+            therapy=cancelled_alloc,
+            status="BOOKED",
+        )
+
+        assert patient_has_hard_treatment_in_session(
+            ip_patient.id, self.target_date, "evening"
+        ) is False
+
+        # Active booking excluded via exclude_booking_id (even when RoomBooking.therapy is None)
+        active_alloc = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_2.therapy_code,
+            therapy_name=self.therapy_hard_2.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1600,
+            status="allocated",
+        )
+        active_bk = Booking.objects.create(
+            allocation=active_alloc,
+            date=self.target_date,
+            timeslot=self.slot_1600,
+            room=self.room2,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy_hard_2.therapy_name,
+        )
+        RoomBooking.objects.create(
+            room=self.room2,
+            date=self.target_date,
+            time_slot=self.slot_1600,
+            therapy_name=self.therapy_hard_2.therapy_name,
+            patient_id=ip_patient.id,
+            visit=active_bk,
+            therapy=None,
+            status="BOOKED",
+        )
+
+        assert patient_has_hard_treatment_in_session(
+            ip_patient.id,
+            self.target_date,
+            "evening",
+            exclude_booking_id=active_bk.id,
+        ) is False
+
+    def test_visit_rescheduler_handles_prepopulated_continuity_map_and_both_sessions_hard(self):
+        """
+        Regression for visit_rescheduler.py:
+        1. Does not raise UnboundLocalError on `therapy_req` when booking_continuity_map is passed.
+        2. Never appends None to tasks when canonical_pref is rejected and no alternate slots exist.
+        """
+        ip_patient = self._make_ip_patient("200006")
+
+        # Existing Hard in morning (08:30) and Hard in evening (14:30)
+        for slot_obj, tm_obj in ((self.slot_0830, self.therapy_hard_1), (self.slot_1430, self.therapy_hard_2)):
+            a = TherapyAllocation.objects.create(
+                patient=ip_patient,
+                therapy_code=tm_obj.therapy_code,
+                therapy_name=tm_obj.therapy_name,
+                from_date=self.target_date,
+                to_date=self.target_date,
+                days=1,
+                timeslot=slot_obj,
+                status="allocated",
+            )
+            Booking.objects.create(
+                allocation=a,
+                date=self.target_date,
+                timeslot=slot_obj,
+                status="scheduled",
+                snapshot_therapy_name=tm_obj.therapy_name,
+            )
+
+        # Third Hard treatment at 16:00 -> blocked in BOTH morning and evening
+        alloc_h3 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_1.therapy_code,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1600,
+            status="failed",
+        )
+        b_h3 = Booking.objects.create(
+            allocation=alloc_h3,
+            date=self.target_date,
+            timeslot=self.slot_1600,
+            status="failed",
+            failure_reason="hard_treatment_same_session_conflict",
+            snapshot_therapy_name=self.therapy_hard_1.therapy_name,
+        )
+
+        tasks = reshedule.expand_therapies_for_visit(
+            alloc_h3.id,
+            self.target_date,
+            create_bookings=True,
+            booking_continuity_map={b_h3.id: {}},
+            force_slot_only=False,
+        )
+        assert isinstance(tasks, list) and len(tasks) == 1
+        assert isinstance(tasks[0], dict), f"Expected dict task, got {tasks[0]!r}"
+        assert tasks[0]["status"] == "FAILED"
+        assert tasks[0]["reason"] == "hard_treatment_same_session_conflict"
+
+    def test_update_therapy_to_medium_auto_retries_peer_hard_conflict_booking(self):
+        """
+        When FinalScheduleRun exists on a date and the user edits the scheduled afternoon
+        Hard treatment to a Medium therapy via Therapy Entry (`update_therapy`), the patient's
+        other afternoon booking that had failed with `hard_treatment_same_session_conflict`
+        is automatically re-attempted and scheduled.
+        """
+        from Sheduling.models import FinalScheduleRun
+
+        ip_patient = self._make_ip_patient("200007")
+        FinalScheduleRun.objects.create(run_date=self.target_date, status="success")
+
+        alloc_h1 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_1.therapy_code,
+            therapy_name=self.therapy_hard_1.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1430,
+            status="allocated",
+        )
+        Booking.objects.create(
+            allocation=alloc_h1,
+            date=self.target_date,
+            timeslot=self.slot_1430,
+            room=self.room1,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy_hard_1.therapy_name,
+        )
+
+        alloc_h2 = TherapyAllocation.objects.create(
+            patient=ip_patient,
+            therapy_code=self.therapy_hard_2.therapy_code,
+            therapy_name=self.therapy_hard_2.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_1600,
+            status="failed",
+        )
+        b_h2 = Booking.objects.create(
+            allocation=alloc_h2,
+            date=self.target_date,
+            timeslot=self.slot_1600,
+            status="failed",
+            failure_reason="hard_treatment_same_session_conflict",
+            snapshot_therapy_name=self.therapy_hard_2.therapy_name,
+        )
+
+        update_payload = {
+            "action": "update_therapy",
+            "allocation_id": alloc_h1.id,
+            "therapy_code": self.therapy_medium.therapy_code,
+            "therapy_name": self.therapy_medium.therapy_name,
+            "timeslot": "14:30",
+        }
+        req = self.factory.post(
+            "/sheduling/therapy-entry/",
+            data=json.dumps(update_payload),
+            content_type="application/json",
+        )
+        req.user = self.admin_user
+        res = therapy_entry(req)
+        assert res.status_code == 200, res.content
+
+        b_h2.refresh_from_db()
+        assert b_h2.status == "scheduled"
+        assert b_h2.failure_reason == ""

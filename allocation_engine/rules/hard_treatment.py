@@ -41,17 +41,44 @@ def is_hard_treatment(therapy_obj=None, therapy_name=None, therapy_code=None, ca
         from masters.models import TherapyMaster
         tm = None
         if therapy_code:
-            tm = TherapyMaster.objects.filter(therapy_code__iexact=str(therapy_code).strip()).first()
+            code_clean = str(therapy_code).strip()
+            tm = (
+                TherapyMaster.objects.filter(therapy_code__iexact=code_clean, is_active=True)
+                .order_by("id")
+                .first()
+            )
+            if not tm:
+                tm = (
+                    TherapyMaster.objects.filter(therapy_code__iexact=code_clean)
+                    .order_by("id")
+                    .first()
+                )
         if not tm and therapy_name:
             tname = str(therapy_name).strip()
-            tm = TherapyMaster.objects.filter(therapy_name__iexact=tname).first()
+            tm = (
+                TherapyMaster.objects.filter(therapy_name__iexact=tname, is_active=True)
+                .order_by("id")
+                .first()
+            )
+            if not tm:
+                tm = (
+                    TherapyMaster.objects.filter(therapy_name__iexact=tname)
+                    .order_by("id")
+                    .first()
+                )
             if not tm:
                 norm_key = " ".join(tname.lower().split())
-                for cand in TherapyMaster.objects.all():
+                best_active = None
+                best_any = None
+                for cand in TherapyMaster.objects.all().order_by("id"):
                     cand_name = getattr(cand, "therapy_name", "") or ""
                     if " ".join(cand_name.lower().split()) == norm_key:
-                        tm = cand
-                        break
+                        if getattr(cand, "is_active", True) and best_active is None:
+                            best_active = cand
+                            break
+                        if best_any is None:
+                            best_any = cand
+                tm = best_active or best_any
         if tm and getattr(tm, "therapy_category", None):
             return str(tm.therapy_category).strip().lower() == "hard"
     except Exception:
@@ -158,6 +185,7 @@ def patient_has_hard_treatment_in_session(
             pass
 
     try:
+        from django.db.models import Q
         from Sheduling.models import PatientSnapshot, Booking
         from Patient.models import TherapistBooking, RoomBooking
 
@@ -186,40 +214,94 @@ def patient_has_hard_treatment_in_session(
             other_ids = PatientSnapshot.objects.filter(pat_reg_no=str(pat_reg_no).strip()).values_list('id', flat=True)
             patient_snapshot_ids.update(other_ids)
 
+        # Track (allocation_id, timeslot_id) pairs whose Booking on target_date is cancelled
+        # and has no active Booking in that same slot, so leftover BOOKED rows never block.
+        cancelled_day_pairs = set()
+        if patient_snapshot_ids:
+            active_day_pairs = set(
+                Booking.objects.filter(
+                    date=target_date,
+                    status__in=['scheduled', 'allocated', 'BOOKED'],
+                    allocation__patient__id__in=patient_snapshot_ids,
+                )
+                .exclude(allocation__status='cancelled')
+                .values_list('allocation_id', 'timeslot_id')
+            )
+            cancelled_day_pairs = (
+                set(
+                    Booking.objects.filter(
+                        date=target_date,
+                        status='cancelled',
+                        allocation__patient__id__in=patient_snapshot_ids,
+                    ).values_list('allocation_id', 'timeslot_id')
+                )
+                - active_day_pairs
+            )
+
         # 2. Check TherapistBooking records (status='BOOKED')
-        tb_qs = TherapistBooking.objects.filter(date=target_date, status='BOOKED')
+        tb_qs = TherapistBooking.objects.filter(date=target_date, status='BOOKED').exclude(
+            visit__status='cancelled'
+        )
         if patient_snapshot_ids:
             tb_qs = tb_qs.filter(patient_id__in=patient_snapshot_ids)
         if exclude_allocation_id:
             tb_qs = tb_qs.exclude(visit_id=exclude_allocation_id)
 
-        for tb in tb_qs.select_related('time_slot'):
+        for tb in tb_qs.select_related('time_slot', 'therapy', 'visit'):
+            if tb.visit_id and (tb.visit_id, tb.time_slot_id) in cancelled_day_pairs:
+                continue
             tb_session = get_slot_session(tb.time_slot)
             if tb_session == session:
+                visit_alloc = getattr(tb, 'visit', None)
                 th_obj = getattr(tb, 'therapy', None)
                 th_name = getattr(tb, 'therapy_name', None)
-                if is_hard_treatment(therapy_obj=th_obj, therapy_name=th_name):
+                if visit_alloc is not None and getattr(visit_alloc, 'therapy_code', None):
+                    if is_hard_treatment(
+                        therapy_obj=visit_alloc,
+                        therapy_name=getattr(visit_alloc, 'therapy_name', None) or th_name,
+                        therapy_code=visit_alloc.therapy_code,
+                    ):
+                        return True
+                elif is_hard_treatment(therapy_obj=th_obj, therapy_name=th_name):
                     return True
 
         # 3. Check RoomBooking records (status in ['BOOKED', 'scheduled'])
-        rb_qs = RoomBooking.objects.filter(date=target_date, status__in=['BOOKED', 'scheduled'])
+        rb_qs = RoomBooking.objects.filter(
+            date=target_date, status__in=['BOOKED', 'scheduled']
+        ).exclude(
+            Q(therapy__status='cancelled')
+            | Q(visit__status='cancelled')
+            | Q(visit__allocation__status='cancelled')
+        )
         if patient_snapshot_ids:
             rb_qs = rb_qs.filter(patient_id__in=patient_snapshot_ids)
         if exclude_allocation_id:
-            rb_qs = rb_qs.exclude(therapy_id=exclude_allocation_id)
-            if hasattr(RoomBooking, 'visit'):
-                rb_qs = rb_qs.exclude(visit_id=exclude_allocation_id)
+            rb_qs = rb_qs.exclude(therapy_id=exclude_allocation_id).exclude(
+                visit__allocation_id=exclude_allocation_id
+            )
+        if exclude_booking_id:
+            rb_qs = rb_qs.exclude(visit_id=exclude_booking_id)
 
-        for rb in rb_qs.select_related('time_slot'):
+        for rb in rb_qs.select_related('time_slot', 'therapy', 'visit', 'visit__allocation'):
+            rb_alloc = getattr(rb, 'therapy', None) or (
+                getattr(rb.visit, 'allocation', None) if getattr(rb, 'visit', None) else None
+            )
+            if rb_alloc is not None and (rb_alloc.id, rb.time_slot_id) in cancelled_day_pairs:
+                continue
             rb_session = get_slot_session(rb.time_slot)
             if rb_session == session:
-                th_obj = getattr(rb, 'therapy', None)
-                th_name = getattr(rb, 'therapy_name', None)
-                if is_hard_treatment(therapy_obj=th_obj, therapy_name=th_name):
+                th_name = (
+                    (getattr(rb_alloc, 'therapy_name', None) if rb_alloc else None)
+                    or getattr(rb, 'therapy_name', None)
+                )
+                th_code = getattr(rb_alloc, 'therapy_code', None) if rb_alloc else None
+                if is_hard_treatment(therapy_obj=rb_alloc, therapy_name=th_name, therapy_code=th_code):
                     return True
 
         # 4. Check Booking records (status in ['scheduled', 'allocated', 'BOOKED'])
-        b_qs = Booking.objects.filter(date=target_date, status__in=['scheduled', 'allocated', 'BOOKED'])
+        b_qs = Booking.objects.filter(
+            date=target_date, status__in=['scheduled', 'allocated', 'BOOKED']
+        ).exclude(allocation__status='cancelled')
         if patient_snapshot_ids:
             b_qs = b_qs.filter(allocation__patient__id__in=patient_snapshot_ids)
         if exclude_booking_id:
@@ -232,7 +314,13 @@ def patient_has_hard_treatment_in_session(
             if b_session == session:
                 alloc = getattr(b, 'allocation', None)
                 snap_name = getattr(b, 'snapshot_therapy_name', None)
-                if is_hard_treatment(therapy_obj=alloc, therapy_name=snap_name):
+                alloc_code = getattr(alloc, 'therapy_code', None) if alloc else None
+                alloc_name = getattr(alloc, 'therapy_name', None) if alloc else None
+                if is_hard_treatment(
+                    therapy_obj=alloc,
+                    therapy_name=alloc_name or snap_name,
+                    therapy_code=alloc_code,
+                ):
                     return True
 
         # 5. Check in_memory_tasks if provided
@@ -247,7 +335,8 @@ def patient_has_hard_treatment_in_session(
                     t_session = get_slot_session(t_slot)
                     if t_session == session:
                         t_name = task.get('therapy_name')
-                        if is_hard_treatment(therapy_name=t_name):
+                        t_code = task.get('therapy_code')
+                        if is_hard_treatment(therapy_name=t_name, therapy_code=t_code):
                             return True
 
     except Exception as e:

@@ -1291,6 +1291,8 @@ def therapy_entry(request):
                 old_slot_id = getattr(allocation.timeslot, 'id', None)
                 old_from_date = allocation.from_date
                 old_to_date = allocation.to_date
+                old_is_wheelchair = bool(getattr(allocation, 'is_wheelchair', False))
+                old_bathing_count = int(getattr(allocation, 'bathing_therapists_count', 0) or 0)
 
                 # optional timeslot update ("HH:MM" or slot_number)
                 new_timeslot = None
@@ -1399,7 +1401,10 @@ def therapy_entry(request):
                 if 'is_wheelchair' in payload:
                     wc_bool = bool(payload['is_wheelchair'])
                     allocation.is_wheelchair = wc_bool
-                    b_count = int(payload.get('bathing_therapists_count', 0) or 0) if wc_bool else 0
+                    if 'bathing_therapists_count' in payload:
+                        b_count = int(payload.get('bathing_therapists_count', 0) or 0) if wc_bool else 0
+                    else:
+                        b_count = int(getattr(allocation, 'bathing_therapists_count', 0) or 0) if wc_bool else 0
                     allocation.bathing_therapists_count = b_count
                     Booking.objects.filter(allocation=allocation, status='draft').update(
                         is_wheelchair=wc_bool,
@@ -1499,14 +1504,18 @@ def therapy_entry(request):
 
                 name_changed = ('therapy_name' in payload) and (allocation.therapy_name != old_name)
                 slot_changed = (new_timeslot is not None) and (getattr(new_timeslot, 'id', None) != old_slot_id)
+                wheelchair_or_bathing_changed = (
+                    (bool(getattr(allocation, 'is_wheelchair', False)) != old_is_wheelchair)
+                    or (int(getattr(allocation, 'bathing_therapists_count', 0) or 0) != old_bathing_count)
+                )
 
                 failed_reasons = []
                 any_success = False
                 date_change_success = False
                 date_change_failed_reasons = []
 
-                # Process re-allocation for dates where name/slot/items changed
-                if (name_changed or slot_changed or items_changed) and FinalScheduleRun and expand_therapies_for_visit:
+                # Process re-allocation for dates where name/slot/items/wheelchair/bathing count changed
+                if (name_changed or slot_changed or items_changed or wheelchair_or_bathing_changed) and FinalScheduleRun and expand_therapies_for_visit:
                     # Only process dates >= first_editable_date (after 5:30 AM in schedule TZ, today and past are locked).
                     start_date_for_realloc = allocation.from_date if allocation.from_date >= first_editable_date else first_editable_date
 
@@ -1528,25 +1537,53 @@ def therapy_entry(request):
                             print(f"Error logging AllocationChange in update_therapy: {ac_err}")
 
                     for d in daterange(start_date_for_realloc, allocation.to_date):
+                        day_bookings = Booking.objects.filter(allocation=allocation, date=d)
+                        # Do not resurrect single-day cancelled bookings on non-date edits
+                        if day_bookings.exists() and not day_bookings.exclude(status='cancelled').exists():
+                            continue
+
+                        # Collect all relevant slot IDs on this date for clean cancellation
+                        day_slot_ids = list(
+                            day_bookings.exclude(timeslot__isnull=True)
+                            .values_list('timeslot_id', flat=True)
+                            .distinct()
+                        )
+                        if old_slot_id and old_slot_id not in day_slot_ids:
+                            day_slot_ids.append(old_slot_id)
+                        if allocation.timeslot_id and allocation.timeslot_id not in day_slot_ids:
+                            day_slot_ids.append(allocation.timeslot_id)
+
+                        # Preserve an individually rescheduled slot when slot itself was not edited
+                        preserved_booking_slot = None
+                        if not slot_changed:
+                            existing_active_bk = (
+                                day_bookings.exclude(status='cancelled')
+                                .select_related('timeslot')
+                                .first()
+                            )
+                            if existing_active_bk and existing_active_bk.timeslot:
+                                preserved_booking_slot = existing_active_bk.timeslot
+                        effective_day_slot = preserved_booking_slot or allocation.timeslot
+
                         # Only run allocation for dates where FinalScheduleRun exists.
                         # If final schedule has not run for this date, keep as draft (no room/therapist allocation).
                         if not FinalScheduleRun.objects.filter(run_date=d).exists():
                             try:
-                                day_bookings = Booking.objects.filter(allocation=allocation, date=d)
                                 day_booking_ids = list(day_bookings.values_list('id', flat=True))
                                 BookingAssignment.objects.filter(booking_id__in=day_booking_ids).update(status='released')
-                                # Use the OLD timeslot when cancelling existing TherapistBooking/RoomBooking,
-                                # otherwise old-slot rows (e.g. 06:30) are left behind when the slot is changed.
-                                day_timeslot = old_slot or allocation.timeslot
                                 _safe_cancel_patient_bookings(
                                     allocation,
                                     dates=[d],
                                     booking_ids=day_booking_ids,
-                                    timeslot=day_timeslot,
+                                    slot_ids=day_slot_ids or None,
                                 )
-                                # Update to draft with new therapy name; do NOT run allocation
+                                # Update to draft with updated therapy details; do NOT run allocation
                                 day_bookings.update(
-                                    status='draft', timeslot=allocation.timeslot, room=None,
+                                    status='draft',
+                                    timeslot=effective_day_slot,
+                                    room=None,
+                                    is_wheelchair=allocation.is_wheelchair,
+                                    bathing_therapists_count=getattr(allocation, 'bathing_therapists_count', 0),
                                     snapshot_therapy_name=(allocation.therapy_name or '')[:255]
                                 )
                                 BookingItem.objects.filter(booking__in=day_bookings).update(status='draft')
@@ -1557,20 +1594,18 @@ def therapy_entry(request):
 
                         # FinalScheduleRun exists for this date: delete old bookings, create fresh, run algorithm
                         try:
-                            day_bookings = Booking.objects.filter(allocation=allocation, date=d)
                             day_booking_ids = list(day_bookings.values_list('id', flat=True))
                             # release therapist assignments for those bookings
                             BookingAssignment.objects.filter(booking_id__in=day_booking_ids).update(status='released')
                             # cancel external TherapistBooking/RoomBooking safely
-                            day_timeslot = old_slot or allocation.timeslot
                             _safe_cancel_patient_bookings(
                                 allocation,
                                 dates=[d],
                                 booking_ids=day_booking_ids,
-                                timeslot=day_timeslot,
+                                slot_ids=day_slot_ids or None,
                             )
                             
-                            # Delete ALL old bookings for this date (they're for the old therapy)
+                            # Delete ALL old bookings for this date (they're for the old therapy/settings)
                             # Ensure we delete all to avoid duplicates
                             booking_ids_to_delete = list(day_bookings.values_list('id', flat=True))
                             day_bookings.delete()
@@ -1585,9 +1620,11 @@ def therapy_entry(request):
                             new_booking = Booking.objects.create(
                                 allocation=allocation,
                                 date=d,
-                                timeslot=allocation.timeslot,
+                                timeslot=effective_day_slot,
                                 room=None,
+                                vamanam_timing=getattr(allocation, 'vamanam_timing', None),
                                 is_wheelchair=allocation.is_wheelchair,
+                                is_vip=bool(getattr(allocation, 'is_vip', False)),
                                 bathing_therapists_count=getattr(allocation, 'bathing_therapists_count', 0),
                                 status='draft',
                                 snapshot_therapy_name=(allocation.therapy_name or '')[:255]
@@ -1626,6 +1663,17 @@ def therapy_entry(request):
                                     any_success = True
                                     from allocation_engine.core.primitives.booking_persistence import finalize_complete_bookings_for_date
                                     finalize_complete_bookings_for_date(allocation, d, include_failed=False)
+                                    try:
+                                        from allocation_engine.scheduling.hard_conflict_recovery import (
+                                            retry_hard_conflict_bookings_for_patient_date,
+                                        )
+                                        retry_hard_conflict_bookings_for_patient_date(
+                                            patient_id=getattr(allocation, 'patient_id', None),
+                                            target_date=d,
+                                            exclude_allocation_id=allocation.id,
+                                        )
+                                    except Exception as _hcr_err:
+                                        print(f"[HARD CONFLICT RECOVERY] Error after update_therapy for date {d}: {_hcr_err}")
                                 elif failed_tasks:
                                     # If any failed, mark as failed and store exact reason for dashboard
                                     reason = failed_tasks[0].get('reason', 'unknown')
@@ -1661,6 +1709,10 @@ def therapy_entry(request):
                                 date=d, 
                                 timeslot=allocation.timeslot, 
                                 room=None, 
+                                vamanam_timing=getattr(allocation, 'vamanam_timing', None),
+                                is_wheelchair=allocation.is_wheelchair,
+                                is_vip=bool(getattr(allocation, 'is_vip', False)),
+                                bathing_therapists_count=getattr(allocation, 'bathing_therapists_count', 0),
                                 status='draft',
                                 snapshot_therapy_name=(allocation.therapy_name or '')[:255]
                             )
@@ -1696,6 +1748,10 @@ def therapy_entry(request):
                                     date=d,
                                     timeslot=allocation.timeslot,
                                     room=None,
+                                    vamanam_timing=getattr(allocation, 'vamanam_timing', None),
+                                    is_wheelchair=allocation.is_wheelchair,
+                                    is_vip=bool(getattr(allocation, 'is_vip', False)),
+                                    bathing_therapists_count=getattr(allocation, 'bathing_therapists_count', 0),
                                     status='draft',
                                     snapshot_therapy_name=(allocation.therapy_name or '')[:255]
                                 )
@@ -1743,6 +1799,10 @@ def therapy_entry(request):
                                 date=d,
                                 timeslot=allocation.timeslot,
                                 room=None,
+                                vamanam_timing=getattr(allocation, 'vamanam_timing', None),
+                                is_wheelchair=allocation.is_wheelchair,
+                                is_vip=bool(getattr(allocation, 'is_vip', False)),
+                                bathing_therapists_count=getattr(allocation, 'bathing_therapists_count', 0),
                                 status='draft',
                                 snapshot_therapy_name=(allocation.therapy_name or '')[:255]
                             )
@@ -6908,6 +6968,92 @@ def reschedule_options_api(request):
             'therapists': continuity_therapist_codes
         }
 
+        all_slots_by_time = {
+            s.slot_time.strftime("%H:%M"): s
+            for s in SlotMaster.objects.filter(is_active=True).exclude(slot_time__isnull=True)
+        }
+
+        available_slots = []
+        reg_slot_live_reason = ""
+        for sv in allowed_slot_values:
+            canonical_slot = all_slots_by_time.get(sv)
+            if not canonical_slot:
+                try:
+                    parsed_time = datetime.strptime(sv, "%H:%M").time()
+                    canonical_slot = SlotMaster.objects.filter(slot_time=parsed_time).first()
+                except Exception:
+                    canonical_slot = None
+                
+            if not canonical_slot:
+                continue
+
+            is_reg_slot = bool(registered_slot_id and canonical_slot.id == registered_slot_id)
+            slot_last_allocation = dummy_registered_allocation if is_reg_slot else dummy_general_allocation
+
+            task, success, reason = attempt_allocate_slot(
+                allocation,
+                booking,
+                target_date,
+                canonical_slot,
+                therapy_req,
+                needs_room_flag,
+                needs_bath_flag,
+                used_slots=[],
+                create_bookings=False,
+                patient_id=patient_id,
+                last_allocation=slot_last_allocation,
+                AllocationAttempt=None,
+                allow_helping_fallback=False
+            )
+
+            # Tier 2 fallback: If continuity allocation failed, try without continuity constraints
+            if not success and (dummy_last_allocation.get('therapists') or dummy_last_allocation.get('continuity_assigned')):
+                empty_last_alloc = {'therapists': [], 'continuity_assigned': {}, 'history_checked': True}
+                task, success, reason = attempt_allocate_slot(
+                    allocation,
+                    booking,
+                    target_date,
+                    canonical_slot,
+                    therapy_req,
+                    needs_room_flag,
+                    needs_bath_flag,
+                    used_slots=[],
+                    create_bookings=False,
+                    patient_id=patient_id,
+                    last_allocation=empty_last_alloc,
+                    AllocationAttempt=None,
+                    allow_helping_fallback=False
+                )
+            
+            if success:
+                room_no = task.get("room_no")
+                assigned_th = task.get("therapists") or []
+                req_total = int(therapy_req.get("total", 1) or 1)
+                if needs_room_flag and (not room_no or room_no == "—"):
+                    continue
+                if len(assigned_th) < req_total:
+                    continue
+
+                st = canonical_slot.slot_time
+                st_12h = st.strftime("%I:%M %p").lstrip('0') if hasattr(st, 'strftime') else str(st)
+                reg_suffix = " (Registered Slot)" if is_reg_slot else ""
+                display_str = f"{st_12h}{reg_suffix} (Room: {room_no})" if needs_room_flag and room_no and room_no != "—" else f"{st_12h}{reg_suffix}"
+                
+                available_slots.append({
+                    "slot_id": canonical_slot.id,
+                    "slot_time": st_12h,
+                    "room_no": room_no or "—",
+                    "display": display_str,
+                    "is_registered_slot": is_reg_slot
+                })
+            elif is_reg_slot and reason:
+                reg_slot_live_reason = str(reason)
+
+        if not is_shortage_failure and reg_slot_live_reason:
+            rl_lower = reg_slot_live_reason.lower()
+            if "insufficient_therapists" in rl_lower or "therapist shortage" in rl_lower or "shortage" in rl_lower:
+                is_shortage_failure = True
+
         # Check helping therapist availability in registered slot
         can_use_helping_in_registered_slot = False
         helping_unavailable_reason = ""
@@ -6982,84 +7128,6 @@ def reschedule_options_api(request):
         else:
             can_use_helping_in_registered_slot = False
             helping_unavailable_reason = "Helping therapist not applicable" if not is_shortage_failure else "No registered time slot"
-
-        all_slots_by_time = {
-            s.slot_time.strftime("%H:%M"): s
-            for s in SlotMaster.objects.filter(is_active=True).exclude(slot_time__isnull=True)
-        }
-
-        available_slots = []
-        for sv in allowed_slot_values:
-            canonical_slot = all_slots_by_time.get(sv)
-            if not canonical_slot:
-                try:
-                    parsed_time = datetime.strptime(sv, "%H:%M").time()
-                    canonical_slot = SlotMaster.objects.filter(slot_time=parsed_time).first()
-                except Exception:
-                    canonical_slot = None
-                
-            if not canonical_slot:
-                continue
-
-            is_reg_slot = bool(registered_slot_id and canonical_slot.id == registered_slot_id)
-            slot_last_allocation = dummy_registered_allocation if is_reg_slot else dummy_general_allocation
-
-            task, success, reason = attempt_allocate_slot(
-                allocation,
-                booking,
-                target_date,
-                canonical_slot,
-                therapy_req,
-                needs_room_flag,
-                needs_bath_flag,
-                used_slots=[],
-                create_bookings=False,
-                patient_id=patient_id,
-                last_allocation=slot_last_allocation,
-                AllocationAttempt=None,
-                allow_helping_fallback=False
-            )
-
-            # Tier 2 fallback: If continuity allocation failed, try without continuity constraints
-            if not success and (dummy_last_allocation.get('therapists') or dummy_last_allocation.get('continuity_assigned')):
-                empty_last_alloc = {'therapists': [], 'continuity_assigned': {}, 'history_checked': True}
-                task, success, reason = attempt_allocate_slot(
-                    allocation,
-                    booking,
-                    target_date,
-                    canonical_slot,
-                    therapy_req,
-                    needs_room_flag,
-                    needs_bath_flag,
-                    used_slots=[],
-                    create_bookings=False,
-                    patient_id=patient_id,
-                    last_allocation=empty_last_alloc,
-                    AllocationAttempt=None,
-                    allow_helping_fallback=False
-                )
-            
-            if success:
-                room_no = task.get("room_no")
-                assigned_th = task.get("therapists") or []
-                req_total = int(therapy_req.get("total", 1) or 1)
-                if needs_room_flag and (not room_no or room_no == "—"):
-                    continue
-                if len(assigned_th) < req_total:
-                    continue
-
-                st = canonical_slot.slot_time
-                st_12h = st.strftime("%I:%M %p").lstrip('0') if hasattr(st, 'strftime') else str(st)
-                reg_suffix = " (Registered Slot)" if is_reg_slot else ""
-                display_str = f"{st_12h}{reg_suffix} (Room: {room_no})" if needs_room_flag and room_no and room_no != "—" else f"{st_12h}{reg_suffix}"
-                
-                available_slots.append({
-                    "slot_id": canonical_slot.id,
-                    "slot_time": st_12h,
-                    "room_no": room_no or "—",
-                    "display": display_str,
-                    "is_registered_slot": is_reg_slot
-                })
 
         # Compute Available-Grade (1 Senior Mandatory) & Senior Swap options (strictly read-only)
         grade_swap_options = {
@@ -7349,11 +7417,12 @@ def reschedule_therapy_api(request):
                         # All tasks failed
                         allocation.status = 'failed'
                         allocation.save(update_fields=['status'])
+                        reason = failed_tasks[0].get('reason', 'Unknown error') if failed_tasks else 'No available slots'
                         if booking:
                             booking.status = 'failed'
                             booking.room = None
-                            booking.save(update_fields=['status', 'room'])
-                        reason = failed_tasks[0].get('reason', 'Unknown error') if failed_tasks else 'No available slots'
+                            booking.failure_reason = str(reason or 'No available slots')[:512]
+                            booking.save(update_fields=['status', 'room', 'failure_reason', 'updated_at'])
                         return JsonResponse({
                             'success': False,
                             'error': f'Rescheduling failed: {reason}',
