@@ -240,7 +240,12 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
 
     # HARD TREATMENT RESTRICTION: Two hard treatments should not be scheduled in the same session
     # Exception: Medium and Easy treatments (e.g. Lepam) can be assigned in the same session
-    if is_hard_treatment(allocation, therapy_name=therapy_name) or (therapy_req and str(therapy_req.get("therapy_category", "")).strip().lower() == 'hard'):
+    if is_hard_treatment(
+        allocation,
+        therapy_name=therapy_name,
+        therapy_code=getattr(allocation, "therapy_code", None),
+        category=(therapy_req.get("therapy_category") if therapy_req else None),
+    ):
         slot_session = get_slot_session(canonical_slot)
         if slot_session and patient_id and patient_has_hard_treatment_in_session(
             patient_id=patient_id,

@@ -5,7 +5,7 @@ from django.contrib.auth.decorators import login_required
 from django.shortcuts import render, get_object_or_404, redirect
 from django.contrib import messages
 from django.views.generic import ListView, CreateView, UpdateView, DeleteView
-from django.urls import reverse_lazy
+from django.urls import reverse, reverse_lazy
 from django.utils.decorators import method_decorator
 from django.db import models as db_models
 from django import forms
@@ -356,8 +356,10 @@ def update_master_item(request, item_id):
         if not _has_master_type_access(request.user, master_type):
             return JsonResponse({'error': 'Access denied: You do not have permission to manage this master.'}, status=403)
         
+        old_therapy_category = ''
         if master_type == 'therapy':
             item = TherapyMaster.objects.get(id=item_id)
+            old_therapy_category = (item.therapy_category or '').strip()
             item.therapy_name = data.get('therapy_name', item.therapy_name)
             # Handle therapy_group as ForeignKey - can be ID or name
             therapy_group_data = data.get('therapy_group')
@@ -459,6 +461,21 @@ def update_master_item(request, item_id):
             return JsonResponse({'error': 'Invalid master type'}, status=400)
         
         item.save()
+        if (
+            master_type == 'therapy'
+            and old_therapy_category.lower() == 'hard'
+            and (getattr(item, 'therapy_category', '') or '').strip().lower() != 'hard'
+        ):
+            try:
+                from allocation_engine.scheduling.hard_conflict_recovery import (
+                    retry_hard_conflict_bookings_for_therapy_downgrade,
+                )
+                retry_hard_conflict_bookings_for_therapy_downgrade(
+                    therapy_code=getattr(item, 'therapy_code', None),
+                    therapy_name=getattr(item, 'therapy_name', None),
+                )
+            except Exception as _retry_err:
+                print(f"[HARD CONFLICT RECOVERY] Error after update_master_item: {_retry_err}")
         obj_name = getattr(item, 'therapy_code', None) or getattr(item, 'therapy_name', None) or getattr(item, 'item_name', None) or getattr(item, 'slot_number', None) or getattr(item, 'ingredient_code', None) or str(item.id)
         _log_master_audit(request, 'update', master_type.title(), str(item_id), f'Updated {master_type}: {obj_name}', {'master_type': master_type})
         return JsonResponse({'success': True})
@@ -2059,6 +2076,14 @@ class TherapyMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         return form
     
     def form_valid(self, form):
+        old_category = ''
+        if getattr(self, 'object', None) and getattr(self.object, 'pk', None):
+            old_category = (
+                TherapyMaster.objects.filter(pk=self.object.pk)
+                .values_list('therapy_category', flat=True)
+                .first()
+                or ''
+            ).strip()
         # Auto-calculate total number of therapists
         instance = form.save(commit=False)
         instance.total_no_of_therapist = (
@@ -2069,7 +2094,26 @@ class TherapyMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         )
         instance.save()
         _log_master_audit(self.request, 'update', 'TherapyMaster', str(self.object.pk), f'Updated TherapyMaster: {instance.therapy_name}')
-        messages.success(self.request, f'Therapy "{instance.therapy_name}" updated successfully.')
+
+        recovered_count = 0
+        new_category = (getattr(instance, 'therapy_category', '') or '').strip()
+        if old_category.lower() == 'hard' and new_category.lower() != 'hard':
+            try:
+                from allocation_engine.scheduling.hard_conflict_recovery import (
+                    retry_hard_conflict_bookings_for_therapy_downgrade,
+                )
+                recovery = retry_hard_conflict_bookings_for_therapy_downgrade(
+                    therapy_code=instance.therapy_code,
+                    therapy_name=instance.therapy_name,
+                )
+                recovered_count = recovery.get('scheduled', 0)
+            except Exception as _retry_err:
+                print(f"[HARD CONFLICT RECOVERY] Error after TherapyMasterUpdateView: {_retry_err}")
+
+        success_msg = f'Therapy "{instance.therapy_name}" updated successfully.'
+        if recovered_count > 0:
+            success_msg += f' {recovered_count} previously conflicted booking(s) were automatically scheduled.'
+        messages.success(self.request, success_msg)
         return redirect(self.get_success_url())
 
 @login_required
@@ -2990,6 +3034,25 @@ def vamanam_timing_delete(request, pk):
 # -----------------------
 # Shift Master CRUD Views
 # -----------------------
+def _shift_eligible_slots_qs():
+    """
+    Return active standard SlotMaster records eligible for Shift Master.
+    Excludes legacy/dedicated Vamanam slots (< 06:30 AM such as 05:00/05:30,
+    explicitly named Vamanam slots, and any non-06:30 slot flagged is_vamanam_slot=True),
+    while keeping standard treatment slots (06:30 AM onwards).
+    """
+    from datetime import time as dt_time
+    return (
+        SlotMaster.objects.filter(
+            is_active=True,
+            slot_time__gte=dt_time(6, 30),
+        )
+        .exclude(slot_name__icontains='vamanam')
+        .exclude(is_vamanam_slot=True, slot_time__gt=dt_time(6, 30))
+        .order_by('slot_time', 'slot_number')
+    )
+
+
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('shift_master_manage'), name='dispatch')
 class ShiftMasterManagementView(MasterListQueryMixin, ListView):
@@ -3029,8 +3092,13 @@ class ShiftMasterManagementView(MasterListQueryMixin, ListView):
         # Has slots filter
         has_slots = self.request.GET.get('has_slots', '').strip().lower()
         if has_slots in ('yes', 'no'):
+            eligible_slot_pks = _shift_eligible_slots_qs().values('pk')
             mapped = Exists(
-                ShiftSlotMapping.objects.filter(shift=OuterRef('pk'), is_active=True)
+                ShiftSlotMapping.objects.filter(
+                    shift=OuterRef('pk'),
+                    is_active=True,
+                    slot_id__in=eligible_slot_pks,
+                )
             )
             queryset = queryset.annotate(_has_slots=mapped).filter(_has_slots=(has_slots == 'yes'))
 
@@ -3053,14 +3121,19 @@ class ShiftMasterManagementView(MasterListQueryMixin, ListView):
         context['status_filter'] = self.request.GET.get('status', '')
         context['slot_filter'] = self.request.GET.get('slot', '')
         context['has_slots_filter'] = self.request.GET.get('has_slots', '')
-        context['all_slots'] = SlotMaster.objects.filter(is_active=True).order_by('slot_time', 'slot_number')
+        eligible_slots = list(_shift_eligible_slots_qs())
+        eligible_slot_ids = {sl.pk for sl in eligible_slots}
+        context['all_slots'] = eligible_slots
 
         # Template-safety: avoid calling queryset methods with args inside templates.
-        # Compute active slot counts once per row for display.
+        # Compute active slot counts once per row for display (excluding Vamanam slots).
         shift_objs = list(context.get('shift_list', []))
         for s in shift_objs:
             try:
-                s.active_slot_count = s.shift_slots.filter(is_active=True).count()
+                s.active_slot_count = s.shift_slots.filter(
+                    is_active=True,
+                    slot_id__in=eligible_slot_ids,
+                ).count()
             except Exception:
                 s.active_slot_count = 0
         context['shift_list'] = shift_objs
@@ -3152,9 +3225,9 @@ def shift_assign_slots(request, pk):
             except (TypeError, ValueError):
                 continue
 
-        active_slots_qs = SlotMaster.objects.filter(is_active=True).values_list("pk", flat=True)
+        active_slots_qs = _shift_eligible_slots_qs().values_list("pk", flat=True)
         active_slot_ids = set(active_slots_qs)
-        # Only allow selections from active slots (fail-safe)
+        # Only allow selections from active non-Vamanam slots (fail-safe)
         selected_ids = selected_ids.intersection(active_slot_ids)
 
         existing_qs = ShiftSlotMapping.objects.filter(shift=shift)
@@ -3188,10 +3261,14 @@ def shift_assign_slots(request, pk):
             return redirect(next_url)
         return redirect("shift_assign_slots", pk=shift.pk)
 
-    # GET: render assignment UI
-    slot_list = SlotMaster.objects.filter(is_active=True).order_by("slot_number")
+    # GET: render assignment UI (standard active slots only; exclude Vamanam slots)
+    slot_list = _shift_eligible_slots_qs()
     mapped_slot_ids = set(
-        ShiftSlotMapping.objects.filter(shift=shift, is_active=True).values_list("slot_id", flat=True)
+        ShiftSlotMapping.objects.filter(
+            shift=shift,
+            is_active=True,
+            slot_id__in=slot_list.values("pk"),
+        ).values_list("slot_id", flat=True)
     )
 
     return render(
@@ -5522,6 +5599,7 @@ def bulk_upload_master(request):
                         )
                         
                         if not created:
+                            old_cat = (therapy.therapy_category or '').strip()
                             # Update existing
                             therapy.therapy_name = therapy_name
                             therapy.therapy_group = therapy_group_obj
@@ -5539,6 +5617,17 @@ def bulk_upload_master(request):
                             therapy.is_active = is_active
                             therapy.save()
                             updated_count += 1
+                            if old_cat.lower() == 'hard' and (therapy_category or '').strip().lower() != 'hard':
+                                try:
+                                    from allocation_engine.scheduling.hard_conflict_recovery import (
+                                        retry_hard_conflict_bookings_for_therapy_downgrade,
+                                    )
+                                    retry_hard_conflict_bookings_for_therapy_downgrade(
+                                        therapy_code=therapy.therapy_code,
+                                        therapy_name=therapy.therapy_name,
+                                    )
+                                except Exception as _retry_err:
+                                    print(f"[HARD CONFLICT RECOVERY] Error after Excel therapy update: {_retry_err}")
                         else:
                             created_count += 1
                     except Exception as e:

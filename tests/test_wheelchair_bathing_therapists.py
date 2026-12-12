@@ -749,4 +749,186 @@ class TestMultipleBathingTherapistsQAScenarios(TestCase):
             for t in api_bathing:
                 self.assertIn(f"*{t['name']}", page_html)
 
+    def test_update_therapy_bathing_count_3_to_2_reallocates_scheduled_booking(self):
+        """
+        Regression: When a wheelchair patient's treatment is already scheduled with 3 bathing
+        therapists on a FinalScheduleRun date and the user updates bathing_therapists_count
+        from 3 to 2 (without changing therapy name/slot/items), update_therapy must re-allocate
+        the scheduled booking so the Therapy Schedule reflects 2 bathing therapists.
+        """
+        from Sheduling.models import FinalScheduleRun
+
+        client = Client()
+        client.force_login(self.admin_user)
+
+        target_d = date.today() + timedelta(days=7)
+        target_str = target_d.isoformat()
+        FinalScheduleRun.objects.get_or_create(run_date=target_d, defaults={"status": "success"})
+
+        # 1. Allocate with 3 bathing therapists on a FinalScheduleRun date -> auto-schedules with 3
+        alloc_payload = {
+            "patient_reg_no": self.disabled_patient.pat_reg_no,
+            "patient_name": self.disabled_patient.pat_name,
+            "therapy_code": self.therapy_1t.therapy_code,
+            "therapy_name": self.therapy_1t.therapy_name,
+            "slot": "08:30",
+            "is_wheelchair": True,
+            "bathing_therapists_count": 3,
+            "from_date": target_str,
+            "to_date": target_str,
+            "items_groups": [],
+        }
+        resp_alloc = client.post(
+            "/sheduling/therapy-entry/?action=allocate",
+            data=json.dumps(alloc_payload),
+            content_type="application/json",
+        )
+        self.assertIn(resp_alloc.status_code, [200, 201], resp_alloc.content.decode("utf-8"))
+        alloc_id = resp_alloc.json()["allocation_id"]
+        alloc = TherapyAllocation.objects.get(pk=alloc_id)
+
+        bk_before = Booking.objects.get(allocation=alloc, date=target_d)
+        self.assertEqual(bk_before.status, "scheduled")
+        self.assertEqual(bk_before.bathing_therapists_count, 3)
+        self.assertEqual(bk_before.assignments.filter(status="assigned").count(), 3)
+        self.assertEqual(
+            TherapistBooking.objects.filter(
+                visit=alloc, date=target_d, status="BOOKED", is_bathing=True
+            ).count(),
+            3,
+        )
+
+        # 2. Update ONLY bathing_therapists_count from 3 -> 2
+        update_payload = {
+            "allocation_id": alloc_id,
+            "therapy_name": self.therapy_1t.therapy_name,
+            "slot": "08:30",
+            "is_wheelchair": True,
+            "bathing_therapists_count": 2,
+            "from_date": target_str,
+            "to_date": target_str,
+        }
+        resp_upd = client.post(
+            "/sheduling/therapy-entry/?action=update_therapy",
+            data=json.dumps(update_payload),
+            content_type="application/json",
+        )
+        self.assertEqual(resp_upd.status_code, 200, resp_upd.content.decode("utf-8"))
+
+        alloc.refresh_from_db()
+        self.assertEqual(alloc.bathing_therapists_count, 2)
+
+        bk_after = Booking.objects.get(allocation=alloc, date=target_d)
+        self.assertEqual(bk_after.status, "scheduled")
+        self.assertEqual(bk_after.bathing_therapists_count, 2)
+        self.assertEqual(bk_after.assignments.filter(status="assigned").count(), 2)
+        self.assertEqual(
+            TherapistBooking.objects.filter(
+                visit=alloc, date=target_d, status="BOOKED", is_bathing=True
+            ).count(),
+            2,
+        )
+
+        # 3. Verify Therapy Schedule API reflects the updated count (2 bathing therapists)
+        api_resp = client.get(f"/sheduling/scheduling/api/therapy-data/?status=scheduled&date={target_str}")
+        self.assertEqual(api_resp.status_code, 200)
+        rows = api_resp.json().get("data", [])
+        row = next(
+            (r for r in rows if r.get("allocation_id") == alloc_id or r.get("booking_id") == bk_after.id),
+            None,
+        )
+        self.assertIsNotNone(row, f"Updated booking missing from scheduled API: {rows}")
+        self.assertEqual(row["bathing_therapists_count"], 2)
+        self.assertEqual(len(row["therapists"]), 2)
+        self.assertEqual(sum(1 for t in row["therapists"] if t.get("is_bathing")), 2)
+
+    def test_update_therapy_bathing_count_3_to_2_on_multi_therapist_treatment_reduces_bathing_flags(self):
+        """
+        Regression: On a 3-therapist treatment scheduled with 3 bathing therapists, changing
+        bathing_therapists_count from 3 to 2 keeps 3 total therapists but reduces bathing
+        therapists (is_bathing=True) from 3 to 2.
+        """
+        from Sheduling.models import FinalScheduleRun
+
+        client = Client()
+        client.force_login(self.admin_user)
+
+        target_d = date.today() + timedelta(days=8)
+        target_str = target_d.isoformat()
+        FinalScheduleRun.objects.get_or_create(run_date=target_d, defaults={"status": "success"})
+
+        alloc_payload = {
+            "patient_reg_no": self.disabled_patient.pat_reg_no,
+            "patient_name": self.disabled_patient.pat_name,
+            "therapy_code": self.therapy_3t.therapy_code,
+            "therapy_name": self.therapy_3t.therapy_name,
+            "slot": "08:30",
+            "is_wheelchair": True,
+            "bathing_therapists_count": 3,
+            "from_date": target_str,
+            "to_date": target_str,
+            "items_groups": [],
+        }
+        resp_alloc = client.post(
+            "/sheduling/therapy-entry/?action=allocate",
+            data=json.dumps(alloc_payload),
+            content_type="application/json",
+        )
+        self.assertIn(resp_alloc.status_code, [200, 201], resp_alloc.content.decode("utf-8"))
+        alloc_id = resp_alloc.json()["allocation_id"]
+        alloc = TherapyAllocation.objects.get(pk=alloc_id)
+
+        self.assertEqual(
+            TherapistBooking.objects.filter(
+                visit=alloc, date=target_d, status="BOOKED", is_bathing=True
+            ).count(),
+            3,
+        )
+
+        # Reduce bathing count from 3 -> 2
+        update_payload = {
+            "allocation_id": alloc_id,
+            "therapy_name": self.therapy_3t.therapy_name,
+            "slot": "08:30",
+            "is_wheelchair": True,
+            "bathing_therapists_count": 2,
+            "from_date": target_str,
+            "to_date": target_str,
+        }
+        resp_upd = client.post(
+            "/sheduling/therapy-entry/?action=update_therapy",
+            data=json.dumps(update_payload),
+            content_type="application/json",
+        )
+        self.assertEqual(resp_upd.status_code, 200, resp_upd.content.decode("utf-8"))
+
+        bk_after = Booking.objects.get(allocation=alloc, date=target_d)
+        self.assertEqual(bk_after.status, "scheduled")
+        self.assertEqual(bk_after.bathing_therapists_count, 2)
+        self.assertEqual(bk_after.assignments.filter(status="assigned").count(), 3)
+        self.assertEqual(
+            TherapistBooking.objects.filter(
+                visit=alloc, date=target_d, status="BOOKED", is_bathing=True
+            ).count(),
+            2,
+        )
+        self.assertEqual(
+            TherapistBooking.objects.filter(
+                visit=alloc, date=target_d, status="BOOKED", is_bathing=False
+            ).count(),
+            1,
+        )
+
+        api_resp = client.get(f"/sheduling/scheduling/api/therapy-data/?status=scheduled&date={target_str}")
+        self.assertEqual(api_resp.status_code, 200)
+        rows = api_resp.json().get("data", [])
+        row = next(
+            (r for r in rows if r.get("allocation_id") == alloc_id or r.get("booking_id") == bk_after.id),
+            None,
+        )
+        self.assertIsNotNone(row, f"Updated booking missing from scheduled API: {rows}")
+        self.assertEqual(row["bathing_therapists_count"], 2)
+        self.assertEqual(len(row["therapists"]), 3)
+        self.assertEqual(sum(1 for t in row["therapists"] if t.get("is_bathing")), 2)
+
 

@@ -53,7 +53,7 @@
                                        id="slot_{{ slot.pk }}"
                                        {% if slot.pk in mapped_slot_ids %}checked{% endif %}>
                                 <label class="form-check-label" for="slot_{{ slot.pk }}">
-                                    {{ slot.slot_time|time:'H:i' }} <span class="text-muted">({{ slot.slot_name|default:"-" }})</span>
+                                    {{ slot.slot_time|time:'h:i A' }} <span class="text-muted">({{ slot.slot_name|default:"-" }})</span>
                                 </label>
                             </div>
                         </div>
