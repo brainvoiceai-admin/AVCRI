@@ -162,19 +162,37 @@ def allocate_treatment_room(
             pass
         return None
 
-    effective_therapy_code = therapy_code or (getattr(patient, 'therapy_code', None) if patient else None)
+    effective_therapy_code = therapy_code
+    effective_therapy_name = therapy_name
+    if booking_id and (not effective_therapy_code or not effective_therapy_name):
+        try:
+            from Sheduling.models import Booking
+            b_meta = Booking.objects.select_related('allocation').filter(pk=booking_id).first()
+            if b_meta and b_meta.allocation:
+                if not effective_therapy_code:
+                    effective_therapy_code = getattr(b_meta.allocation, 'therapy_code', None)
+                if not effective_therapy_name:
+                    effective_therapy_name = (
+                        getattr(b_meta.allocation, 'therapy_name', None)
+                        or getattr(b_meta, 'snapshot_therapy_name', None)
+                    )
+        except Exception:
+            pass
+    if not effective_therapy_code and patient:
+        effective_therapy_code = getattr(patient, 'therapy_code', None)
 
     # STEAM THERAPY RESTRICTION: Always allocate strictly to designated steam therapy rooms (dynamic from Room Master)
     try:
-        if is_steam_therapy_treatment(therapy_name, therapy_code=effective_therapy_code):
+        if is_steam_therapy_treatment(effective_therapy_name, therapy_code=effective_therapy_code):
             steam_rooms = get_steam_therapy_rooms()
             for candidate_room_no in steam_rooms:
                 steam_room = check_room_availability(candidate_room_no)
-                if steam_room:
+                if steam_room and getattr(steam_room, 'is_steam_room', False):
                     print(f"[ROOM RESTRICTION] Steam therapy detected - assigned {candidate_room_no} room.")
                     return steam_room
+            rooms_label = ', '.join(steam_rooms) if steam_rooms else 'none configured'
             print(
-                f"[ROOM RESTRICTION] Steam therapy detected - all steam rooms ({', '.join(steam_rooms)}) are unavailable on {date} at {time_slot}."
+                f"[ROOM RESTRICTION] Steam therapy detected - all steam rooms ({rooms_label}) are unavailable on {date} at {time_slot}."
             )
             return None
     except Exception as _st_err:
@@ -182,7 +200,7 @@ def allocate_treatment_room(
 
     # VAMANAM THERAPY RESTRICTION: Dedicated Vamanam room allocation (Primary first: TR-11/TR-12, then Secondary: TR-9)
     try:
-        if is_vamanam_treatment(therapy_name, therapy_code=effective_therapy_code):
+        if is_vamanam_treatment(effective_therapy_name, therapy_code=effective_therapy_code):
             v_room = allocate_vamanam_treatment_room(
                 date, time_slot, check_room_availability, booking_id=booking_id
             )
@@ -194,12 +212,12 @@ def allocate_treatment_room(
 
     # VASTHI THERAPY RESTRICTION: Dedicated room allocation function for Vasthi treatments
     try:
-        if is_vasthi_treatment(therapy_name, effective_therapy_code):
+        if is_vasthi_treatment(effective_therapy_name, effective_therapy_code):
             return allocate_vasthi_treatment_room(
                 date,
                 time_slot,
                 last_room=last_room,
-                therapy_name=therapy_name,
+                therapy_name=effective_therapy_name,
                 patient_id=patient_id,
                 patient_staying_room=patient_staying_room,
                 patient=patient,
@@ -212,7 +230,7 @@ def allocate_treatment_room(
     # If this therapy is marked as Dhara & Pizhichil in Therapy Master:
     # Maintain the same room until patient discharge, even across cancellations or rescheduling.
     try:
-        if is_dhara_pizhichil_treatment(therapy_name=therapy_name, therapy_code=effective_therapy_code):
+        if is_dhara_pizhichil_treatment(therapy_name=effective_therapy_name, therapy_code=effective_therapy_code):
             assigned_room = get_dhara_pizhichil_assigned_room(patient_id=patient_id, patient=patient)
             if assigned_room:
                 room_obj = check_room_availability(assigned_room.room_no)

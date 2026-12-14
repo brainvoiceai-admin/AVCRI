@@ -1341,6 +1341,7 @@ def therapy_entry(request):
 
                 # capture old state
                 old_name = allocation.therapy_name
+                old_code = allocation.therapy_code
                 old_slot = allocation.timeslot  # keep full object so we can cancel old-slot bookings
                 old_slot_id = getattr(allocation.timeslot, 'id', None)
                 old_from_date = allocation.from_date
@@ -1474,9 +1475,26 @@ def therapy_entry(request):
                     allocation.timeslot = new_timeslot
                 
                 # Check if therapy code changed (might indicate nurse treatment change)
-                if 'therapy_code' in payload:
-                    allocation.therapy_code = payload['therapy_code']
-                    therapy_name_changed = True  # Assume change if code changed
+                if 'therapy_code' in payload and payload.get('therapy_code'):
+                    new_code_val = str(payload['therapy_code']).strip()
+                    if allocation.therapy_code != new_code_val:
+                        allocation.therapy_code = new_code_val
+                        therapy_name_changed = True
+                elif therapy_name_changed and allocation.therapy_name:
+                    # Sync therapy_code from TherapyMaster when therapy_name changed without therapy_code
+                    try:
+                        from masters.models import TherapyMaster as _TMUpd
+                        _matched_tm = (
+                            _TMUpd.objects.filter(therapy_name__iexact=str(allocation.therapy_name).strip(), is_active=True).order_by('id').first()
+                            or _TMUpd.objects.filter(therapy_name__iexact=str(allocation.therapy_name).strip()).order_by('id').first()
+                        )
+                        if _matched_tm and _matched_tm.therapy_code:
+                            allocation.therapy_code = _matched_tm.therapy_code
+                    except Exception:
+                        pass
+                if therapy_name_changed or (allocation.therapy_code != old_code):
+                    # Clear stale allocation-level room (e.g. TRC-* when changing to a Steam/Vamanam therapy)
+                    allocation.room = None
 
                 # Handle date range changes (not just extensions)
                 new_from_date = parse_date(payload.get('from_date') or '') if payload.get('from_date') else None
@@ -1557,6 +1575,7 @@ def therapy_entry(request):
                     expand_therapies_for_visit = None
 
                 name_changed = ('therapy_name' in payload) and (allocation.therapy_name != old_name)
+                code_changed = (allocation.therapy_code != old_code)
                 slot_changed = (new_timeslot is not None) and (getattr(new_timeslot, 'id', None) != old_slot_id)
                 wheelchair_or_bathing_changed = (
                     (bool(getattr(allocation, 'is_wheelchair', False)) != old_is_wheelchair)
@@ -1569,7 +1588,7 @@ def therapy_entry(request):
                 date_change_failed_reasons = []
 
                 # Process re-allocation for dates where name/slot/items/wheelchair/bathing count changed
-                if (name_changed or slot_changed or items_changed or wheelchair_or_bathing_changed) and FinalScheduleRun and expand_therapies_for_visit:
+                if (name_changed or code_changed or slot_changed or items_changed or wheelchair_or_bathing_changed) and FinalScheduleRun and expand_therapies_for_visit:
                     # Only process dates >= first_editable_date (today and future; past dates are locked).
                     start_date_for_realloc = allocation.from_date if allocation.from_date >= first_editable_date else first_editable_date
 
@@ -1753,7 +1772,7 @@ def therapy_entry(request):
 
                 # Create draft bookings for any dates in the new range that don't have bookings.
                 # Do not create for locked past dates (< today).
-                if dates_changed or (name_changed or slot_changed):
+                if dates_changed or (name_changed or code_changed or slot_changed):
                     for d in daterange(allocation.from_date, allocation.to_date):
                         if d <= lock_upto_date:
                             continue

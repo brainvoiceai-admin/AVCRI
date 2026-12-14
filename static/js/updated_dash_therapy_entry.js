@@ -2395,6 +2395,7 @@ $(function () {
     if (t.allocation_id) {
       const updatePayload = {
         allocation_id: t.allocation_id,
+        therapy_code: t.therapy_code || '',
         therapy_name: t.therapy_name,
         slot: t.slot,
         vamanam_timing: t.vamanam_timing || '',
