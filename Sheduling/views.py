@@ -2172,6 +2172,12 @@ def therapy_entry(request):
                                         }, status=400)
                             except Exception as st_alloc_err:
                                 print(f"[STEAM ALLOCATE VALIDATION] Error: {st_alloc_err}")
+                            if bool(payload.get('is_wheelchair', False)):
+                                if not getattr(room_obj, 'is_active', False) or not getattr(room_obj, 'is_wheelchair_accessible', False):
+                                    return JsonResponse({
+                                        'error': 'wheelchair_room_required',
+                                        'message': f'Wheelchair patient can only be allocated to an active wheelchair-accessible treatment room. Room {room_obj.room_no} is not wheelchair accessible.',
+                                    }, status=400)
 
                 # therapists optional
                 therapist_codes = payload.get('therapists') or []
@@ -4671,6 +4677,15 @@ def allocate_therapy(request):
                         )
             except Exception as st_err:
                 print(f"[STEAM ALLOCATE VALIDATION] Error: {st_err}")
+            if bool(payload.get("is_wheelchair", False)):
+                if not getattr(room, "is_active", False) or not getattr(room, "is_wheelchair_accessible", False):
+                    return JsonResponse(
+                        {
+                            "error": "wheelchair_room_required",
+                            "message": f"Wheelchair patient can only be allocated to an active wheelchair-accessible treatment room. Room {room.room_no} is not wheelchair accessible.",
+                        },
+                        status=400,
+                    )
 
     # therapists: optional list of therapist_codes that should be assigned for every date
     # Skip therapist allocation for nurse treatments (already checked above)

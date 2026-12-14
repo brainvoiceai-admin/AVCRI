@@ -105,6 +105,7 @@ def allocate_vasthi_treatment_room(
     patient_staying_room=None,
     patient=None,
     booking_id=None,
+    is_wheelchair=False,
 ):
     """
     Dedicated room allocation function for Vasthi treatments:
@@ -112,13 +113,19 @@ def allocate_vasthi_treatment_room(
     2. If multiple patients share a Cottage Room, only one gets TRC-*; others receive
        suitable standard treatment rooms (TR-1..TR-16, excluding Vamanam/Steam rooms).
     3. Non-Cottage patients follow standard staying-room mapping, then OP fallback.
+    4. Wheelchair patients (is_wheelchair=True) are strictly restricted to active
+       wheelchair-accessible rooms only, falling back to any available wheelchair-accessible
+       room when their mapped/cottage rooms are not accessible.
     """
+    from django.db.models import Q
     from Patient.models import RoomBooking, TreatmentRoom
 
     def check_room_availability(room_no, exclude_trc=False):
         try:
             room = TreatmentRoom.objects.get(room_no=room_no)
             if not room.is_active:
+                return None
+            if is_wheelchair and not getattr(room, "is_wheelchair_accessible", False):
                 return None
             if exclude_trc and room_no.upper().startswith("TRC"):
                 return None
@@ -127,6 +134,10 @@ def allocate_vasthi_treatment_room(
                 date=date,
                 time_slot=time_slot,
                 status="BOOKED",
+            ).exclude(
+                Q(visit__status__in=["cancelled", "failed"])
+                | Q(therapy__status="cancelled")
+                | Q(visit__allocation__status="cancelled")
             )
             if booking_id:
                 rb_qs = rb_qs.exclude(visit_id=booking_id)
@@ -134,6 +145,18 @@ def allocate_vasthi_treatment_room(
                 return room
         except TreatmentRoom.DoesNotExist:
             pass
+        return None
+
+    def _fallback_wheelchair_room(exclude_trc=False):
+        wc_qs = TreatmentRoom.objects.filter(
+            is_active=True, is_wheelchair_accessible=True
+        ).order_by("room_no")
+        for wc_room in wc_qs:
+            if exclude_trc and wc_room.room_no.upper().startswith("TRC"):
+                continue
+            cand = check_room_availability(wc_room.room_no, exclude_trc=exclude_trc)
+            if cand:
+                return cand
         return None
 
     staying_room_str = str(patient_staying_room or "").strip().upper()
@@ -170,6 +193,11 @@ def allocate_vasthi_treatment_room(
                 print(f"[VASTHI ROOM ALLOCATION] Cottage patient {staying_room_str} assigned fallback room {room.room_no}.")
                 return room
 
+        if is_wheelchair:
+            wc_room = _fallback_wheelchair_room(exclude_trc=False)
+            if wc_room:
+                return wc_room
+
         print(f"[VASTHI ROOM ALLOCATION] No suitable room available for Cottage patient {staying_room_str} on {date} at {time_slot}.")
         return None
 
@@ -179,6 +207,8 @@ def allocate_vasthi_treatment_room(
             room = check_room_availability(room_no)
             if room:
                 return room
+        if is_wheelchair:
+            return _fallback_wheelchair_room(exclude_trc=False)
         return None
 
     op_rooms = ["TR-9", "TR-10", "TR-11", "TR-12", "TR-13", "TR-14", "TR-5", "TR-6", "TR-7"]
@@ -186,4 +216,6 @@ def allocate_vasthi_treatment_room(
         room = check_room_availability(room_no, exclude_trc=True)
         if room:
             return room
+    if is_wheelchair:
+        return _fallback_wheelchair_room(exclude_trc=True)
     return None

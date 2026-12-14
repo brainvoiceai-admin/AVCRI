@@ -1797,7 +1797,6 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
 
         alloc_therapy_code = getattr(allocation, 'therapy_code', None)
         if needs_room_flag and room_candidate:
-            from allocation_engine.rules import is_steam_therapy_treatment, is_vamanam_treatment
             if getattr(booking, 'status', None) == 'failed':
                 room_candidate = None
             elif not getattr(room_candidate, 'is_active', True):
@@ -1828,7 +1827,6 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         if needs_room_flag and not room_candidate:
             # Build detailed error message based on patient staying room or OP status
             reason = "no_room_available"
-            from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms, is_vamanam_treatment, get_vamanam_treatment_rooms
             if is_wc:
                 reason = "no_room_available: No wheelchair accessible treatment room available"
             elif is_steam_therapy_treatment(therapy_name, alloc_therapy_code):
@@ -2047,7 +2045,6 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                         )
 
                         if has_room_conflict:
-                            from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms, is_vamanam_treatment, get_vamanam_treatment_rooms
                             from Patient.models import TreatmentRoom
                             if is_steam_therapy_treatment(therapy_name, alloc_therapy_code):
                                 current_room_no = getattr(room_candidate, 'room_no', None)
@@ -2215,6 +2212,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                 therapy_code=alloc_therapy_code,
                             )
                             if alternative_room and is_steam_therapy_treatment(therapy_name, alloc_therapy_code) and not getattr(alternative_room, 'is_steam_room', False):
+                                alternative_room = None
+                            if alternative_room and is_wc and not getattr(alternative_room, 'is_wheelchair_accessible', False):
                                 alternative_room = None
                             if alternative_room and alternative_room != room_candidate:
                                 _clear_stale_inactive_room_refs(alternative_room)

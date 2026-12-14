@@ -746,3 +746,373 @@ class TestWheelchairRoomAllocationQAScenarios(TestCase):
             1,
         )
 
+    # ------------------------------------------------------------------
+    # Scenario 7: Two wheelchair patients at 06:30 AM -> TR-3 and TR-4
+    # (including unmapped staying room e.g. SC-3, blank room, OP Cottage CT-6)
+    # ------------------------------------------------------------------
+    def test_wc_7_two_wheelchair_patients_0630_get_tr3_and_tr4_even_with_unmapped_or_blank_staying_room(self):
+        """
+        Regression: With TR-3 and TR-4 as the two wheelchair-accessible rooms at 06:30 AM:
+        - Patient 1 (mapped room DS-1) gets TR-3.
+        - Patient 2 (unmapped room SC-3) gets TR-4 (previously failed with no_room_available).
+        - Patient 3 fails cleanly and NEVER gets non-wheelchair TR-1/TR-2.
+        - Also verifies OP patient with CT-6 and IP patient with blank room get TR-4 when TR-3 is occupied.
+        """
+        from unittest.mock import patch
+        from final_allocation import bulk_allocate_for_date, expand_therapies_for_visit
+
+        # Configure ONLY TR-3 and TR-4 as wheelchair-accessible
+        TreatmentRoom.objects.filter(is_wheelchair_accessible=True).update(is_wheelchair_accessible=False)
+        self.tr3.is_wheelchair_accessible = True
+        self.tr3.is_active = True
+        self.tr3.save(update_fields=["is_wheelchair_accessible", "is_active"])
+        self.tr4.is_wheelchair_accessible = True
+        self.tr4.is_active = True
+        self.tr4.save(update_fields=["is_wheelchair_accessible", "is_active"])
+
+        self.patients[0].pat_room_no = "DS-1"
+        self.patients[0].save(update_fields=["pat_room_no"])
+        self.patients[1].pat_room_no = "SC-3"  # Unmapped SP-Ward room
+        self.patients[1].save(update_fields=["pat_room_no"])
+        self.patients[2].pat_room_no = "DS-1"
+        self.patients[2].save(update_fields=["pat_room_no"])
+
+        _, bk1 = self._create_draft_wc(0, self.slot_0630)
+        _, bk2 = self._create_draft_wc(1, self.slot_0630)
+        _, bk3 = self._create_draft_wc(2, self.slot_0630)
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            res = bulk_allocate_for_date(self.target_date.isoformat())
+
+        self.assertTrue(res.get("success"))
+        bk1.refresh_from_db()
+        bk2.refresh_from_db()
+        bk3.refresh_from_db()
+
+        self.assertEqual(bk1.status, "scheduled", f"P1 failed: {bk1.failure_reason}")
+        self.assertEqual(bk2.status, "scheduled", f"P2 (unmapped SC-3) failed: {bk2.failure_reason}")
+        self.assertEqual({bk1.room.room_no, bk2.room.room_no}, {"TR-3", "TR-4"})
+        self.assertTrue(bk1.room.is_wheelchair_accessible)
+        self.assertTrue(bk2.room.is_wheelchair_accessible)
+
+        # 3rd wheelchair patient MUST fail (never gets non-wheelchair TR-1/TR-2)
+        self.assertEqual(bk3.status, "failed")
+        self.assertIsNone(bk3.room)
+
+        # Also check OP Cottage (CT-6) and blank-room IP wheelchair patients at 08:30 AM (TR-3 taken, TR-4 free)
+        rn_trc6, _ = RoomName.objects.get_or_create(name="Room TRC-6", defaults={"is_active": True})
+        TreatmentRoom.objects.update_or_create(
+            room_no="TRC-6",
+            defaults={"room_name": rn_trc6, "floor": "1", "is_active": True, "is_wheelchair_accessible": False},
+        )
+        RoomBooking.objects.create(room=self.tr3, date=self.target_date, time_slot=self.slot_0830, status="BOOKED")
+
+        op_cottage_wc = PatientSnapshot.objects.create(
+            pat_reg_no="76099",  # 5-digit OP reg no
+            pat_name="OP Cottage WC",
+            pat_sex="Male",
+            pat_age="50",
+            pat_room_no="CT-6",
+            is_wheelchair=True,
+        )
+        alloc_op = TherapyAllocation.objects.create(
+            patient=op_cottage_wc,
+            therapy_code=self.therapy.therapy_code,
+            therapy_name=self.therapy.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_0830,
+            is_wheelchair=True,
+            status="draft",
+        )
+        bk_op = Booking.objects.create(
+            allocation=alloc_op,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            is_wheelchair=True,
+            status="draft",
+            snapshot_therapy_name=self.therapy.therapy_name,
+        )
+        with patch("final_allocation.is_patient_active", return_value=True):
+            t_op = expand_therapies_for_visit(alloc_op.id, self.target_date.isoformat(), create_bookings=True)
+        self.assertEqual(t_op[0]["status"], "BOOKED", f"OP Cottage WC failed: {t_op[0]}")
+        bk_op.refresh_from_db()
+        self.assertEqual(bk_op.room.room_no, "TR-4")
+        self.assertTrue(bk_op.room.is_wheelchair_accessible)
+
+        # Blank staying room IP wheelchair patient at 10:00 AM with TR-3 occupied -> gets TR-4
+        RoomBooking.objects.create(room=self.tr3, date=self.target_date, time_slot=self.slot_1000, status="BOOKED")
+        self.patients[3].pat_room_no = ""
+        self.patients[3].save(update_fields=["pat_room_no"])
+        alloc_blank, bk_blank = self._create_draft_wc(3, self.slot_1000)
+        with patch("final_allocation.is_patient_active", return_value=True):
+            t_bl = expand_therapies_for_visit(alloc_blank.id, self.target_date.isoformat(), create_bookings=True)
+        self.assertEqual(t_bl[0]["status"], "BOOKED", f"Blank-room WC failed: {t_bl[0]}")
+        bk_blank.refresh_from_db()
+        self.assertEqual(bk_blank.room.room_no, "TR-4")
+        self.assertTrue(bk_blank.room.is_wheelchair_accessible)
+
+    # ------------------------------------------------------------------
+    # Scenario 8: Stale failed RoomBooking on TR-4 must NOT block 2nd WC patient
+    # ------------------------------------------------------------------
+    def test_wc_8_stale_failed_room_booking_on_tr4_does_not_block_second_wheelchair_patient_at_0630(self):
+        """Stale RoomBooking(status='BOOKED') pointing to a failed Booking on TR-4 must not block TR-4."""
+        from unittest.mock import patch
+        from final_allocation import bulk_allocate_for_date
+
+        TreatmentRoom.objects.filter(is_wheelchair_accessible=True).update(is_wheelchair_accessible=False)
+        self.tr3.is_wheelchair_accessible = True
+        self.tr3.save(update_fields=["is_wheelchair_accessible"])
+        self.tr4.is_wheelchair_accessible = True
+        self.tr4.save(update_fields=["is_wheelchair_accessible"])
+
+        # Seed a stale failed Booking + RoomBooking(BOOKED) on TR-4 at 06:30 AM
+        failed_alloc = TherapyAllocation.objects.create(
+            patient=self.patients[4],
+            therapy_code=self.therapy.therapy_code,
+            therapy_name=self.therapy.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_0630,
+            is_wheelchair=True,
+            status="failed",
+        )
+        failed_bk = Booking.objects.create(
+            allocation=failed_alloc,
+            date=self.target_date,
+            timeslot=self.slot_0630,
+            room=self.tr4,
+            is_wheelchair=True,
+            status="failed",
+            snapshot_therapy_name=self.therapy.therapy_name,
+        )
+        RoomBooking.objects.create(
+            room=self.tr4,
+            date=self.target_date,
+            time_slot=self.slot_0630,
+            therapy_name=self.therapy.therapy_name,
+            patient_id=self.patients[4].id,
+            visit=failed_bk,
+            therapy=failed_alloc,
+            status="BOOKED",
+        )
+
+        _, bk1 = self._create_draft_wc(0, self.slot_0630)
+        _, bk2 = self._create_draft_wc(1, self.slot_0630)
+        with patch("final_allocation.is_patient_active", return_value=True):
+            bulk_allocate_for_date(self.target_date.isoformat())
+
+        bk1.refresh_from_db()
+        bk2.refresh_from_db()
+        self.assertEqual(bk1.status, "scheduled", f"P1 failed: {bk1.failure_reason}")
+        self.assertEqual(bk2.status, "scheduled", f"P2 failed due to stale RoomBooking on TR-4: {bk2.failure_reason}")
+        self.assertEqual({bk1.room.room_no, bk2.room.room_no}, {"TR-3", "TR-4"})
+
+    # ------------------------------------------------------------------
+    # Scenario 9: Wheelchair Vasthi strictly allocates ONLY wheelchair rooms
+    # ------------------------------------------------------------------
+    def test_wc_9_wheelchair_vasthi_strictly_allocates_only_wheelchair_rooms(self):
+        """Wheelchair Vasthi patients must get ONLY wheelchair-accessible rooms (TR-3/TR-4), never TRC-6 or TR-1."""
+        from unittest.mock import patch
+        from masters.models import TherapyMaster
+        from final_allocation import bulk_allocate_for_date
+
+        TreatmentRoom.objects.filter(is_wheelchair_accessible=True).update(is_wheelchair_accessible=False)
+        self.tr3.is_wheelchair_accessible = True
+        self.tr3.save(update_fields=["is_wheelchair_accessible"])
+        self.tr4.is_wheelchair_accessible = True
+        self.tr4.save(update_fields=["is_wheelchair_accessible"])
+        rn_trc6, _ = RoomName.objects.get_or_create(name="Room TRC-6", defaults={"is_active": True})
+        TreatmentRoom.objects.update_or_create(
+            room_no="TRC-6",
+            defaults={"room_name": rn_trc6, "floor": "1", "is_active": True, "is_wheelchair_accessible": False},
+        )
+
+        self.slot_0830.is_vasthi_slot = True
+        self.slot_0830.save(update_fields=["is_vasthi_slot"])
+
+        vasthi_tm = TherapyMaster.objects.create(
+            therapy_code="THEB_WC_VST",
+            therapy_name="WC QA Vasthi",
+            therapy_category="Medium",
+            therapy_duration="45 mins",
+            bathing_required="No",
+            treatment_room_required="Yes",
+            cost_of_therapy=1000,
+            patient_type="IP",
+            is_vasthi=True,
+            no_of_senior_therapist=1,
+            total_no_of_therapist=1,
+            is_active=True,
+        )
+
+        self.patients[0].pat_room_no = "CT-6"
+        self.patients[0].save(update_fields=["pat_room_no"])
+        self.patients[1].pat_room_no = "DS-1"
+        self.patients[1].save(update_fields=["pat_room_no"])
+        self.patients[2].pat_room_no = "DS-1"
+        self.patients[2].save(update_fields=["pat_room_no"])
+
+        bks = []
+        for idx in range(3):
+            alloc = TherapyAllocation.objects.create(
+                patient=self.patients[idx],
+                therapy_code=vasthi_tm.therapy_code,
+                therapy_name=vasthi_tm.therapy_name,
+                from_date=self.target_date,
+                to_date=self.target_date,
+                days=1,
+                timeslot=self.slot_0830,
+                is_wheelchair=True,
+                status="draft",
+            )
+            bk = Booking.objects.create(
+                allocation=alloc,
+                date=self.target_date,
+                timeslot=self.slot_0830,
+                is_wheelchair=True,
+                status="draft",
+                snapshot_therapy_name=vasthi_tm.therapy_name,
+            )
+            bks.append(bk)
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            bulk_allocate_for_date(self.target_date.isoformat())
+
+        for bk in bks:
+            bk.refresh_from_db()
+
+        self.assertEqual(bks[0].status, "scheduled", f"Vasthi WC P1 failed: {bks[0].failure_reason}")
+        self.assertEqual(bks[1].status, "scheduled", f"Vasthi WC P2 failed: {bks[1].failure_reason}")
+        self.assertEqual({bks[0].room.room_no, bks[1].room.room_no}, {"TR-3", "TR-4"})
+        self.assertTrue(bks[0].room.is_wheelchair_accessible)
+        self.assertTrue(bks[1].room.is_wheelchair_accessible)
+        # 3rd wheelchair Vasthi patient MUST fail (never gets TRC-6 or TR-1)
+        self.assertEqual(bks[2].status, "failed")
+        self.assertIsNone(bks[2].room)
+
+    # ------------------------------------------------------------------
+    # Scenario 10: Wheelchair Dhara does not lock to previous non-wheelchair room
+    # ------------------------------------------------------------------
+    def test_wc_10_wheelchair_dhara_does_not_lock_to_previous_non_wheelchair_room(self):
+        """A Dhara & Pizhichil patient newly marked wheelchair must not be locked to an inaccessible prior room."""
+        from unittest.mock import patch
+        from masters.models import TherapyMaster
+        from final_allocation import expand_therapies_for_visit
+
+        TreatmentRoom.objects.filter(is_wheelchair_accessible=True).update(is_wheelchair_accessible=False)
+        self.tr3.is_wheelchair_accessible = True
+        self.tr3.save(update_fields=["is_wheelchair_accessible"])
+
+        dhara_tm = TherapyMaster.objects.create(
+            therapy_code="THEB_WC_DP",
+            therapy_name="WC QA Dhara Pizhichil",
+            therapy_category="Medium",
+            therapy_duration="45 mins",
+            bathing_required="No",
+            treatment_room_required="Yes",
+            cost_of_therapy=1500,
+            patient_type="IP",
+            is_dhara_pizhichil=True,
+            no_of_senior_therapist=1,
+            total_no_of_therapist=1,
+            is_active=True,
+        )
+
+        # Previous non-wheelchair Dhara booking in non-accessible TR-1
+        prev_date = self.target_date - datetime.timedelta(days=1)
+        prev_alloc = TherapyAllocation.objects.create(
+            patient=self.patients[0],
+            therapy_code=dhara_tm.therapy_code,
+            therapy_name=dhara_tm.therapy_name,
+            from_date=prev_date,
+            to_date=prev_date,
+            days=1,
+            timeslot=self.slot_0830,
+            room=self.tr1,
+            is_wheelchair=False,
+            status="allocated",
+        )
+        prev_bk = Booking.objects.create(
+            allocation=prev_alloc,
+            date=prev_date,
+            timeslot=self.slot_0830,
+            room=self.tr1,
+            is_wheelchair=False,
+            status="scheduled",
+            snapshot_therapy_name=dhara_tm.therapy_name,
+        )
+        RoomBooking.objects.create(
+            room=self.tr1,
+            date=prev_date,
+            time_slot=self.slot_0830,
+            therapy_name=dhara_tm.therapy_name,
+            patient_id=self.patients[0].id,
+            visit=prev_bk,
+            therapy=prev_alloc,
+            status="BOOKED",
+        )
+
+        # New Dhara booking with is_wheelchair=True -> must get TR-3, not fail or get TR-1
+        new_alloc = TherapyAllocation.objects.create(
+            patient=self.patients[0],
+            therapy_code=dhara_tm.therapy_code,
+            therapy_name=dhara_tm.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_0830,
+            is_wheelchair=True,
+            status="draft",
+        )
+        new_bk = Booking.objects.create(
+            allocation=new_alloc,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            is_wheelchair=True,
+            status="draft",
+            snapshot_therapy_name=dhara_tm.therapy_name,
+        )
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks = expand_therapies_for_visit(new_alloc.id, self.target_date.isoformat(), create_bookings=True)
+
+        self.assertEqual(tasks[0]["status"], "BOOKED", f"Wheelchair Dhara failed: {tasks[0]}")
+        new_bk.refresh_from_db()
+        self.assertEqual(new_bk.room.room_no, "TR-3")
+        self.assertTrue(new_bk.room.is_wheelchair_accessible)
+
+    # ------------------------------------------------------------------
+    # Scenario 11: Explicit non-wheelchair room rejected by allocate API
+    # ------------------------------------------------------------------
+    def test_wc_11_allocate_api_rejects_explicit_non_wheelchair_room(self):
+        """Passing a non-wheelchair room explicitly for a wheelchair patient must be rejected with 400."""
+        import json
+        from Sheduling.views import therapy_entry
+
+        req = self.rf.post(
+            "/sheduling/therapy-entry/",
+            data=json.dumps({
+                "action": "allocate",
+                "patient_reg_no": self.patients[0].pat_reg_no,
+                "patient_name": self.patients[0].pat_name,
+                "patient_sex": self.patients[0].pat_sex,
+                "patient_age": self.patients[0].pat_age,
+                "patient_room_no": self.patients[0].pat_room_no,
+                "therapy_code": self.therapy.therapy_code,
+                "therapy_name": self.therapy.therapy_name,
+                "from_date": self.target_date.isoformat(),
+                "to_date": self.target_date.isoformat(),
+                "timeslot": "06:30",
+                "room_no": "TR-1",
+                "is_wheelchair": True,
+            }),
+            content_type="application/json",
+        )
+        req.user = self.user
+        resp = therapy_entry(req)
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(json.loads(resp.content).get("error"), "wheelchair_room_required")
+
+

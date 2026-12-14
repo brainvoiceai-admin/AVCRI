@@ -114,11 +114,11 @@ def allocate_treatment_room(
         if config.exclude_cancelled_therapy_and_alloc:
             rb_qs = rb_qs.exclude(
                 Q(therapy__status='cancelled')
-                | Q(visit__status='cancelled')
+                | Q(visit__status__in=['cancelled', 'failed'])
                 | Q(visit__allocation__status='cancelled')
-            ).exclude(visit__status='cancelled')
+            )
         else:
-            rb_qs = rb_qs.exclude(visit__status='cancelled')
+            rb_qs = rb_qs.exclude(visit__status__in=['cancelled', 'failed'])
 
         if booking_id:
             rb_qs = rb_qs.exclude(visit_id=booking_id)
@@ -210,6 +210,17 @@ def allocate_treatment_room(
     except Exception as _vm_err:
         print(f"[ROOM RESTRICTION] Error checking Vamanam room: {_vm_err}")
 
+    # Normalize raw StayingRoom numeric IDs (e.g. '1' -> 'DS-1', '15' -> 'NR-15', '95' -> 'CT-21')
+    effective_staying_room = patient_staying_room
+    if effective_staying_room:
+        try:
+            from masters.models import get_staying_room_display_number
+            resolved_staying = get_staying_room_display_number(effective_staying_room)
+            if resolved_staying:
+                effective_staying_room = resolved_staying
+        except Exception:
+            pass
+
     # VASTHI THERAPY RESTRICTION: Dedicated room allocation function for Vasthi treatments
     try:
         if is_vasthi_treatment(effective_therapy_name, effective_therapy_code):
@@ -219,9 +230,10 @@ def allocate_treatment_room(
                 last_room=last_room,
                 therapy_name=effective_therapy_name,
                 patient_id=patient_id,
-                patient_staying_room=patient_staying_room,
+                patient_staying_room=effective_staying_room,
                 patient=patient,
                 booking_id=booking_id,
+                is_wheelchair=is_wheelchair,
             )
     except Exception as _vsth_err:
         print(f"[ROOM RESTRICTION] Error in Vasthi room allocation: {_vsth_err}")
@@ -233,11 +245,15 @@ def allocate_treatment_room(
         if is_dhara_pizhichil_treatment(therapy_name=effective_therapy_name, therapy_code=effective_therapy_code):
             assigned_room = get_dhara_pizhichil_assigned_room(patient_id=patient_id, patient=patient)
             if assigned_room:
-                room_obj = check_room_availability(assigned_room.room_no)
-                if room_obj:
-                    return room_obj
-                # STRICT: If the assigned room is unavailable at this timeslot, do NOT switch rooms!
-                return None
+                if is_wheelchair and not getattr(assigned_room, 'is_wheelchair_accessible', False):
+                    # Wheelchair patient cannot be locked to a non-accessible previous room; allocate an accessible room.
+                    pass
+                else:
+                    room_obj = check_room_availability(assigned_room.room_no)
+                    if room_obj:
+                        return room_obj
+                    # STRICT: If the assigned room is unavailable at this timeslot, do NOT switch rooms!
+                    return None
     except Exception as _dp_err:
         print(f"[ROOM RESTRICTION] Error checking Dhara Pizhichil room: {_dp_err}")
 
@@ -245,12 +261,12 @@ def allocate_treatment_room(
     # Special handling: If patient_staying_room starts with "OP-", treat it as if there's no staying room
     staying_room_upper = None
     is_op_prefix = False
-    if patient_staying_room:
-        staying_room_upper = str(patient_staying_room).strip().upper()
+    if effective_staying_room:
+        staying_room_upper = str(effective_staying_room).strip().upper()
         is_op_prefix = staying_room_upper.startswith('OP-')
 
-    if patient_staying_room and not is_op_prefix:
-        treatment_rooms = get_treatment_rooms_for_staying_room(patient_staying_room)
+    if effective_staying_room and not is_op_prefix:
+        treatment_rooms = get_treatment_rooms_for_staying_room(effective_staying_room)
 
         if treatment_rooms:
             for room_no in treatment_rooms:
@@ -270,9 +286,18 @@ def allocate_treatment_room(
             # None of the assigned rooms are available
             return None
 
+        # Unmapped staying room (e.g. DS-7, NR-34, SC-1..4, AK-1..6, AL-1..3):
+        # if wheelchair patient, still allocate strictly from available wheelchair-accessible rooms
+        if is_wheelchair:
+            for wc_room_no in get_wheelchair_accessible_rooms():
+                room = check_room_availability(wc_room_no)
+                if room:
+                    return room
+            return None
+
     # OP patient fallback logic
     is_op_patient = False
-    if (not patient_staying_room or is_op_prefix) and patient:
+    if (not effective_staying_room or is_op_prefix) and patient:
         try:
             if hasattr(patient, 'is_op'):
                 is_op_patient = patient.is_op()
@@ -290,6 +315,11 @@ def allocate_treatment_room(
         try:
             op_staying_room = getattr(patient, 'pat_room_no', None)
             if op_staying_room:
+                try:
+                    from masters.models import get_staying_room_display_number
+                    op_staying_room = get_staying_room_display_number(op_staying_room) or op_staying_room
+                except Exception:
+                    pass
                 op_room_upper = str(op_staying_room).strip().upper()
                 if op_room_upper.startswith('CT'):
                     match = re.match(r'CT-?(\d+)', op_room_upper)
@@ -300,6 +330,13 @@ def allocate_treatment_room(
                             room = check_room_availability(trc_room_no)
                             if room:
                                 return room
+                            if is_wheelchair:
+                                for wc_room_no in get_wheelchair_accessible_rooms():
+                                    if wc_room_no.upper().startswith('TRC'):
+                                        continue
+                                    wc_room = check_room_availability(wc_room_no, exclude_trc=True)
+                                    if wc_room:
+                                        return wc_room
                             return None
                         except (ValueError, AttributeError):
                             pass
@@ -330,8 +367,14 @@ def allocate_treatment_room(
         # No room available for OP patient - DO NOT fall through to legacy logic
         return None
 
-    # Rescheduling path: if wheelchair patient has no staying room, try any accessible room
-    if config.wheelchair_no_staying_room_fallback and is_wheelchair:
+    # Wheelchair patient with no/unmapped staying room: strictly allocate ONLY active wheelchair-accessible rooms
+    if is_wheelchair:
+        for wc_room_no in get_wheelchair_accessible_rooms():
+            if wc_room_no.upper().startswith('TRC'):
+                continue
+            room = check_room_availability(wc_room_no, exclude_trc=True)
+            if room:
+                return room
         for wc_room_no in get_wheelchair_accessible_rooms():
             room = check_room_availability(wc_room_no)
             if room:
@@ -367,12 +410,11 @@ def allocate_treatment_room(
         if is_dhara_pizichil and previous_room_no:
             try:
                 previous_room = TreatmentRoom.objects.get(room_no=previous_room_no)
-                if not RoomBooking.objects.filter(
-                    room=previous_room,
-                    date=date,
-                    time_slot=time_slot,
-                    status='BOOKED',
-                ).exists():
+                if not getattr(previous_room, 'is_active', True):
+                    pass
+                elif is_wheelchair and not getattr(previous_room, 'is_wheelchair_accessible', False):
+                    pass
+                elif not _is_room_occupied(previous_room):
                     print(f"[DEBUG allocate_treatment_room] Using previous Dhara & Pizhichil room: {previous_room_no}")
                     return previous_room
             except TreatmentRoom.DoesNotExist:
@@ -444,7 +486,7 @@ def allocate_treatment_room(
                 last_room_obj = TreatmentRoom.objects.get(room_no=last_room)
             else:
                 last_room_obj = last_room
-            same_floor = TreatmentRoom.objects.filter(floor=last_room_obj.floor)
+            same_floor = TreatmentRoom.objects.filter(floor=last_room_obj.floor, is_active=True)
             for r in same_floor:
                 if r.room_no and r.room_no.upper().startswith('TRC'):
                     continue
@@ -455,8 +497,8 @@ def allocate_treatment_room(
         except TreatmentRoom.DoesNotExist:
             pass
 
-    if not patient_staying_room and not is_op_patient:
-        for r in TreatmentRoom.objects.all():
+    if not effective_staying_room and not is_op_patient:
+        for r in TreatmentRoom.objects.filter(is_active=True):
             if r.room_no and r.room_no.upper().startswith('TRC'):
                 continue
             if is_wheelchair and not getattr(r, 'is_wheelchair_accessible', False):
