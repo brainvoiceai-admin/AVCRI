@@ -6335,6 +6335,8 @@ def get_therapy_data_api(request):
                     booking_query['status'] = 'scheduled'
                 elif status_filter == 'failed':
                     booking_query['status'] = 'failed'
+                elif status_filter == 'completed':
+                    booking_query['status__in'] = ['completed', 'in_progress']
                 # If status_filter is 'all', we'll get all statuses
                 
                 if patient_name_filter:
@@ -6372,6 +6374,9 @@ def get_therapy_data_api(request):
                     else:
                         base_bookings_qs = base_bookings_qs.none()
                 
+                if status_filter in ('draft', 'scheduled', 'allocated', 'failed', 'completed'):
+                    base_bookings_qs = base_bookings_qs.exclude(allocation__status='cancelled')
+
                 if status_filter in ('failed', 'all'):
                     base_bookings_qs = base_bookings_qs.exclude(failure_reason='Patient Inactive')
                 
@@ -6384,7 +6389,7 @@ def get_therapy_data_api(request):
                 
                 # Hide inactive patient treatments in active views (draft, scheduled, allocated).
                 # Use bulk active check (`get_active_patient_status_map`) unless `is_patient_active` is mocked.
-                if status_filter in ('draft', 'scheduled', 'allocated') and bookings:
+                if status_filter in ('draft', 'scheduled', 'allocated', 'completed') and bookings:
                     try:
                         from final_allocation import is_patient_active
                         from allocation_engine.core.primitives.patient_utils import get_active_patient_status_map
@@ -6422,6 +6427,7 @@ def get_therapy_data_api(request):
                 
                 from .nurse_allocation import is_nurse_treatment
                 from reshedule import therapist_requirements
+                from allocation_engine.core.primitives.patient_utils import resolve_desired_gender, parse_patient_age
                 from Patient.models import TherapistBooking, RoomBooking
                 from masters.models import TherapistMaster
 
@@ -6482,7 +6488,7 @@ def get_therapy_data_api(request):
                     # therapy scheduling *lists* (scheduled/failed), but we still need
                     # them for the prescription PDF which uses status=allocated.
                     is_nurse = is_nurse_treatment(booking.allocation.therapy_code, booking.allocation.therapy_name)
-                    therapy_req = therapist_requirements(booking.allocation)
+                    therapy_req = therapist_requirements(booking)
                     
                     # Exclude zero-therapist therapies (not nurse treatments) from scheduled/failed views
                     # Keep them for 'allocated' status (used by prescription PDF) and 'draft'/'all'
@@ -6646,6 +6652,15 @@ def get_therapy_data_api(request):
                     # Determine if rescheduled from precomputed map
                     is_rescheduled = resched_map.get(booking.id, False)
 
+                    pat_sex_str = (booking.allocation.patient.pat_sex or '').strip()
+                    pat_age_str = (getattr(booking.allocation.patient, 'pat_age', None) or '').strip()
+                    pat_age_num = parse_patient_age(pat_age_str)
+                    if pat_sex_str or (pat_age_num is not None and pat_age_num < 5.0):
+                        req_gender_raw = resolve_desired_gender(pat_sex_str, pat_age_str)
+                        req_therapist_gender = 'Female' if req_gender_raw == 'female' else 'Male'
+                    else:
+                        req_therapist_gender = ''
+
                     item = {
                         'id': booking.allocation.id,
                         'is_rescheduled': is_rescheduled,
@@ -6653,7 +6668,9 @@ def get_therapy_data_api(request):
                         'booking_id': booking.id,
                         'patient_name': booking.allocation.patient.pat_name,
                         'patient_reg_no': booking.allocation.patient.pat_reg_no,
-                        'patient_sex': (booking.allocation.patient.pat_sex or '').strip(),
+                        'patient_sex': pat_sex_str,
+                        'patient_age': pat_age_str,
+                        'required_therapist_gender': req_therapist_gender,
                         'therapy_name': booking.allocation.therapy_name,
                         'therapy_code': booking.allocation.therapy_code,
                         'date': booking.date.isoformat(),

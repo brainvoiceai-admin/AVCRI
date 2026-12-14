@@ -398,13 +398,90 @@ def therapist_difficulty_dashboard(request):
     return render(request, 'dashboards/superadmin/therapist_difficulty_dashboard.html', context)
 
 
+def _build_therapy_master_lookup_maps():
+    """
+    Build in-memory lookup maps for TherapyMaster (preferring is_active=True)
+    and legacy TherapyDetails so code and name resolution are fast and consistent.
+    """
+    tm_by_code = {}
+    tm_by_name = {}
+    for tm in TherapyMaster.objects.select_related('therapy_group').order_by('-is_active', 'id'):
+        code_key = (tm.therapy_code or '').strip().lower()
+        name_key = ' '.join((tm.therapy_name or '').lower().split())
+        if code_key and code_key not in tm_by_code:
+            tm_by_code[code_key] = tm
+        if name_key and name_key not in tm_by_name:
+            tm_by_name[name_key] = tm
+
+    legacy_by_code = {}
+    for legacy in TherapyDetails.objects.all():
+        code_key = (legacy.therapy_code or '').strip().lower()
+        if code_key and code_key not in legacy_by_code:
+            legacy_by_code[code_key] = legacy
+
+    return tm_by_code, tm_by_name, legacy_by_code
+
+
+def _resolve_therapy_master_for_allocation(allocation, tm_by_code, tm_by_name, legacy_by_code):
+    """
+    Resolve the TherapyMaster (or fallback legacy TherapyDetails) for a TherapyAllocation.
+    If allocation.therapy_code points to a stale TherapyMaster whose name differs from
+    allocation.therapy_name, prefer the exact active TherapyMaster matching therapy_name.
+    """
+    if not allocation:
+        return None
+    code_key = (getattr(allocation, 'therapy_code', None) or '').strip().lower()
+    name_key = ' '.join((getattr(allocation, 'therapy_name', None) or '').lower().split())
+
+    tm_code = tm_by_code.get(code_key) if code_key else None
+    tm_name = tm_by_name.get(name_key) if name_key else None
+
+    if tm_code is not None:
+        tm_code_name_key = ' '.join((tm_code.therapy_name or '').lower().split())
+        if name_key and tm_name is not None and tm_code_name_key != name_key:
+            return tm_name
+        return tm_code
+    if tm_name is not None:
+        return tm_name
+    if code_key:
+        return legacy_by_code.get(code_key)
+    return None
+
+
+def _extract_therapy_category(tm_or_legacy) -> str:
+    """Extract normalized title-cased difficulty category ('Easy', 'Medium', 'Hard', 'Uncategorized', ...)."""
+    if not tm_or_legacy:
+        return 'Uncategorized'
+    cat_val = getattr(tm_or_legacy, 'therapy_category', None)
+    if not cat_val:
+        grp = getattr(tm_or_legacy, 'therapy_group', None)
+        cat_val = grp.name if hasattr(grp, 'name') else grp
+    category = (cat_val if isinstance(cat_val, str) else str(cat_val or '')).strip()
+    if not category:
+        return 'Uncategorized'
+    return category.title()
+
+
+def _normalize_therapist_gender_label(raw_gender) -> str:
+    """Normalize TherapistMaster.therapist_gender without defaulting unknown values to 'Male'."""
+    val = (raw_gender or '').strip()
+    if not val:
+        return ''
+    low = val.lower()
+    if low in ('male', 'm') or low.startswith('male'):
+        return 'Male'
+    if low in ('female', 'f') or low.startswith('female'):
+        return 'Female'
+    return val
+
+
 @login_required
 @module_access_required('therapist_difficulty_dashboard')
 @require_http_methods(["GET"])
 def get_therapist_difficulty_data(request):
     """
     Return therapist vs difficulty counts for a selected date.
-    Supports optional gender filter.
+    Supports optional therapist gender, grade, and bottom-section patient gender filters.
     """
     date_str = request.GET.get('date')
     if date_str:
@@ -420,51 +497,35 @@ def get_therapist_difficulty_data(request):
     patient_gender_filter = request.GET.get('patient_gender', '').strip().lower()
     grade_filter = request.GET.get('grade', '').strip()
     grade_filter_lower = grade_filter.lower()
-    
+
+    active_booking_statuses = ['scheduled', 'in_progress', 'completed']
+    tm_by_code, tm_by_name, legacy_by_code = _build_therapy_master_lookup_maps()
+
     assignments = (
         BookingAssignment.objects
         .filter(
             booking__date=target_date,
             status='assigned',
-            booking__status__in=['draft', 'scheduled', 'in_progress']
+            booking__status__in=active_booking_statuses,
         )
+        .exclude(booking__allocation__status='cancelled')
         .select_related('therapist', 'booking__allocation')
     )
     
-    therapy_codes = {
-        assignment.booking.allocation.therapy_code
-        for assignment in assignments
-        if assignment.booking and assignment.booking.allocation
-    }
-    
-    therapy_categories = {}
-    if therapy_codes:
-        for tm in TherapyMaster.objects.filter(therapy_code__in=therapy_codes):
-            # therapy_group is FK (TherapyGroup obj); use .name for string
-            grp = tm.therapy_group
-            cat_str = tm.therapy_category or (grp.name if grp else None) or 'Uncategorized'
-            category = (cat_str if isinstance(cat_str, str) else str(cat_str)).strip() or 'Uncategorized'
-            therapy_categories[tm.therapy_code] = category
-        missing_codes = therapy_codes - set(therapy_categories.keys())
-        if missing_codes:
-            for legacy in TherapyDetails.objects.filter(therapy_code__in=missing_codes):
-                category = (legacy.therapy_category or legacy.therapy_group or 'Uncategorized').strip() or 'Uncategorized'
-                therapy_categories[legacy.therapy_code] = category
-    
-    # Get therapist codes from assignments to fetch gender info
+    # Get therapist codes from assignments to fetch gender & grade info
     therapist_codes_from_assignments = {
         assignment.therapist.therapist_code
         for assignment in assignments
         if assignment.therapist
     }
     
-    # Fetch TherapistMaster records to get gender information
-    from masters.models import TherapistMaster
     therapist_masters = {}
     if therapist_codes_from_assignments:
-        for tm in TherapistMaster.objects.filter(therapist_code__in=therapist_codes_from_assignments):
+        for tm in TherapistMaster.objects.filter(
+            therapist_code__in=therapist_codes_from_assignments
+        ).select_related('therapist_grade'):
             therapist_masters[tm.therapist_code] = {
-                'gender': (tm.therapist_gender or 'Male').strip(),
+                'gender': _normalize_therapist_gender_label(tm.therapist_gender),
                 'grade': tm.therapist_grade.name if tm.therapist_grade else ''
             }
     
@@ -477,22 +538,32 @@ def get_therapist_difficulty_data(request):
     })
     difficulties = set()
     total_assignments = 0
+    seen_booking_therapist_pairs = set()
+    assigned_count_by_booking = defaultdict(int)
     
     for assignment in assignments:
         therapist = assignment.therapist
         booking = assignment.booking
         if not therapist or not booking or not booking.allocation:
             continue
-        
-        # Get gender from TherapistMaster
+
         therapist_code = therapist.therapist_code
+        pair_key = (booking.pk, therapist_code)
+        if pair_key in seen_booking_therapist_pairs:
+            continue
+        seen_booking_therapist_pairs.add(pair_key)
+        assigned_count_by_booking[booking.pk] += 1
+        
+        # Get gender and grade from TherapistMaster (do not falsely default missing gender to 'Male')
         therapist_info = therapist_masters.get(therapist_code, {})
-        therapist_gender = (therapist_info.get('gender', 'Male') or '').strip().lower()
+        therapist_gender_display = therapist_info.get('gender', '')
+        therapist_gender_low = therapist_gender_display.strip().lower()
         therapist_grade_name = (therapist_info.get('grade') or '').strip()
         
         # Apply gender filter if specified
-        if gender_filter and therapist_gender != gender_filter:
-            continue
+        if gender_filter:
+            if not therapist_gender_low or therapist_gender_low != gender_filter:
+                continue
         # Apply grade filter if specified (exact, case-insensitive match)
         if grade_filter:
             if not therapist_grade_name:
@@ -500,15 +571,16 @@ def get_therapist_difficulty_data(request):
             if therapist_grade_name.lower() != grade_filter_lower:
                 continue
         
-        difficulty = therapy_categories.get(booking.allocation.therapy_code, 'Uncategorized')
-        difficulty = difficulty.strip() or 'Uncategorized'
-        difficulty = difficulty.title()
+        tm_obj = _resolve_therapy_master_for_allocation(
+            booking.allocation, tm_by_code, tm_by_name, legacy_by_code
+        )
+        difficulty = _extract_therapy_category(tm_obj)
         
         data = therapist_map[therapist_code]
         if not data['name']:
             data['name'] = therapist.therapist_name
             data['grade'] = therapist_grade_name or getattr(therapist, 'therapist_grade', '')
-            data['gender'] = therapist_info.get('gender', 'Male')
+            data['gender'] = therapist_gender_display
         data['counts'][difficulty] += 1
         data['total'] += 1
         total_assignments += 1
@@ -547,23 +619,30 @@ def get_therapist_difficulty_data(request):
         for diff in difficulties_list:
             grade_summary[grade][diff] = grade_summary[grade].get(diff, 0) + row['counts'].get(diff, 0)
     
-    # NEW: Calculate scheduled treatments by difficulty and therapist requirements
+    # Calculate scheduled treatments by difficulty and therapist requirements
+    # Aligned 1:1 with top section: only scheduled/in_progress/completed, excluding cancelled
+    # allocations, nurse treatments, and 0-therapist treatments.
     treatment_scheduling_data = {
         'treatment_counts': {'Easy': 0, 'Medium': 0, 'Hard': 0, 'Uncategorized': 0},
         'therapist_requirements': {
-            'Easy': {'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0},
-            'Medium': {'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0},
-            'Hard': {'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0},
-            'Uncategorized': {'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0}
+            'Easy': {'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0, 'additional': 0},
+            'Medium': {'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0, 'additional': 0},
+            'Hard': {'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0, 'additional': 0},
+            'Uncategorized': {'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0, 'additional': 0},
         }
     }
     
     try:
-        # Get all scheduled bookings for the date
-        scheduled_bookings = Booking.objects.filter(
-            date=target_date,
-            status__in=['scheduled', 'draft']  # Include both scheduled and draft bookings
-        ).select_related('allocation')
+        from .nurse_allocation import is_nurse_treatment
+
+        scheduled_bookings = (
+            Booking.objects.filter(
+                date=target_date,
+                status__in=active_booking_statuses,
+            )
+            .exclude(allocation__status='cancelled')
+            .select_related('allocation', 'allocation__patient')
+        )
 
         # Optional: filter by patient gender at the Booking/TherapyAllocation level
         if patient_gender_filter in ('male', 'female'):
@@ -572,51 +651,74 @@ def get_therapist_difficulty_data(request):
                 allocation__patient__pat_sex__istartswith=gender_prefix
             )
         
-        # Get unique therapy allocations to avoid double counting
         seen_allocations = set()
         for booking in scheduled_bookings:
-            if not booking.allocation:
+            allocation = booking.allocation
+            if not allocation:
                 continue
             
-            # Use allocation + date as unique key (same therapy for same patient on same date = 1 treatment)
-            allocation_key = (booking.allocation.pk, booking.date)
+            # Unique per (allocation, date, timeslot) so same-day multi-slot sessions both count
+            # while accidental duplicate bookings for the same slot are deduplicated
+            allocation_key = (allocation.pk, booking.date, booking.timeslot_id)
             if allocation_key in seen_allocations:
                 continue
             seen_allocations.add(allocation_key)
-            
-            # Get therapy code from allocation
-            therapy_code = getattr(booking.allocation, 'therapy_code', None)
-            if not therapy_code:
-                continue
-            
-            # Get TherapyMaster to get category and requirements
+
+            # Exclude nurse treatments (not staffed by therapists)
             try:
-                therapy_master = TherapyMaster.objects.filter(therapy_code=therapy_code).first()
-                if not therapy_master:
+                if is_nurse_treatment(allocation.therapy_code, allocation.therapy_name) is not None:
                     continue
-                
-                # Get category (therapy_group is FK; use .name for string)
-                grp = therapy_master.therapy_group
-                cat_str = therapy_master.therapy_category or (grp.name if grp else None) or 'Uncategorized'
-                category = (cat_str if isinstance(cat_str, str) else str(cat_str)).strip() or 'Uncategorized'
-                category = category.title()
-                
-                # Normalize to Easy/Medium/Hard/Uncategorized
-                if category not in ['Easy', 'Medium', 'Hard']:
-                    category = 'Uncategorized'
+            except Exception:
+                pass
+            
+            try:
+                tm_obj = _resolve_therapy_master_for_allocation(
+                    allocation, tm_by_code, tm_by_name, legacy_by_code
+                )
+                bathing_count = int(
+                    getattr(booking, 'bathing_therapists_count', 0)
+                    or getattr(allocation, 'bathing_therapists_count', 0)
+                    or 0
+                )
+
+                if tm_obj is not None:
+                    ss = int(getattr(tm_obj, 'no_of_super_senior_therapist', 0) or 0)
+                    sr = int(getattr(tm_obj, 'no_of_senior_therapist', 0) or 0)
+                    jr = int(getattr(tm_obj, 'no_of_junior_therapist', 0) or 0)
+                    tr = int(getattr(tm_obj, 'no_of_trainee_therapist', 0) or 0)
+                    grade_sum = ss + sr + jr + tr
+                    base_total = int(getattr(tm_obj, 'total_no_of_therapist', 0) or 0)
+                    effective_total = max(base_total, grade_sum, bathing_count)
+                else:
+                    ss = sr = jr = tr = 0
+                    grade_sum = 0
+                    effective_total = max(bathing_count, assigned_count_by_booking.get(booking.pk, 0))
+
+                # Exclude 0-therapist treatments (self-applied / no therapist required)
+                if effective_total <= 0:
+                    continue
+
+                additional = max(0, effective_total - grade_sum)
+                category = _extract_therapy_category(tm_obj)
+                if category not in treatment_scheduling_data['treatment_counts']:
+                    treatment_scheduling_data['treatment_counts'][category] = 0
+                    treatment_scheduling_data['therapist_requirements'][category] = {
+                        'super_senior': 0, 'senior': 0, 'junior': 0, 'trainee': 0, 'additional': 0
+                    }
                 
                 # Count treatment
-                treatment_scheduling_data['treatment_counts'][category] = treatment_scheduling_data['treatment_counts'].get(category, 0) + 1
+                treatment_scheduling_data['treatment_counts'][category] += 1
                 
-                # Sum therapist requirements
+                # Sum therapist requirements (including wheelchair extra bathing/additional therapists)
                 req = treatment_scheduling_data['therapist_requirements'][category]
-                req['super_senior'] += int(getattr(therapy_master, 'no_of_super_senior_therapist', 0) or 0)
-                req['senior'] += int(getattr(therapy_master, 'no_of_senior_therapist', 0) or 0)
-                req['junior'] += int(getattr(therapy_master, 'no_of_junior_therapist', 0) or 0)
-                req['trainee'] += int(getattr(therapy_master, 'no_of_trainee_therapist', 0) or 0)
+                req['super_senior'] += ss
+                req['senior'] += sr
+                req['junior'] += jr
+                req['trainee'] += tr
+                req['additional'] += additional
                 
             except Exception as e:
-                logger.debug(f"Error processing therapy {therapy_code}: {e}")
+                logger.debug(f"Error processing therapy {getattr(allocation, 'therapy_code', None)}: {e}")
                 continue
     except Exception as e:
         logger.debug(f"Error calculating treatment scheduling data: {e}")

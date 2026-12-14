@@ -4,7 +4,7 @@ from django.contrib.auth.decorators import login_required
 from django.views.decorators.http import require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.db.models import Q
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, time as dt_time
 import json
 
 from .models import (
@@ -14,6 +14,123 @@ from .models import (
 from masters.models import SlotMaster, TherapistMaster, TherapistLeaveMaster, EmergencyLeave
 from Patient.models import TherapistBooking, RoomBooking
 from authentication.models import CustomUser
+
+MAX_DAILY_SESSIONS = 6
+
+
+def _normalize_gender_display(raw_gender):
+    """Normalize a raw therapist_gender string to 'Male', 'Female', or 'Unknown'."""
+    if not raw_gender:
+        return 'Unknown'
+    val = str(raw_gender).strip()
+    if not val:
+        return 'Unknown'
+    low = val.lower()
+    if low in ['male', 'm'] or low.startswith('male'):
+        return 'Male'
+    if low in ['female', 'f'] or low.startswith('female'):
+        return 'Female'
+    return val
+
+
+def _matches_gender_filter(raw_gender, gender_filter):
+    """Check whether a raw gender string matches the requested filter ('male'/'female'/'all')."""
+    if not gender_filter or gender_filter.lower() == 'all':
+        return True
+    if not raw_gender:
+        return False
+    t_gen = str(raw_gender).strip().lower()
+    g_low = gender_filter.strip().lower()
+    if g_low in ['male', 'm']:
+        return t_gen in ['male', 'm'] or t_gen.startswith('male')
+    if g_low in ['female', 'f']:
+        return t_gen in ['female', 'f'] or t_gen.startswith('female')
+    return True
+
+
+def _is_half_day_only_on_date(el, target_date) -> bool:
+    """Return True if an EmergencyLeave covers only half of target_date (not the entire day)."""
+    if not getattr(el, 'is_half_day', False):
+        return False
+    if el.half_day_date and target_date != el.half_day_date:
+        return False
+    if el.half_day_session == 'Both' or (getattr(el, 'custom_forenoon', False) and getattr(el, 'custom_afternoon', False)):
+        return False
+    return True
+
+
+def _get_half_day_session_label(el) -> str:
+    """Return human-readable half-day session label ('Forenoon', 'Afternoon', or 'Half Day')."""
+    if getattr(el, 'custom_forenoon', False) or el.half_day_session == 'Forenoon':
+        return 'Forenoon'
+    if getattr(el, 'custom_afternoon', False) or el.half_day_session == 'Afternoon':
+        return 'Afternoon'
+    return 'Half Day'
+
+
+def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
+    """
+    Inspect TherapistBooking rows on target_date (status='BOOKED') while ignoring
+    stale rows belonging to cancelled TherapyAllocations or failed/cancelled/moved Bookings.
+    Standalone bookings (visit=None) and visits with no Booking rows on target_date
+    are preserved as active.
+
+    Returns:
+        (booked_in_slot_ids: set[int], daily_counts: dict[int, int])
+    """
+    tb_rows = list(
+        TherapistBooking.objects.filter(
+            date=target_date,
+            status='BOOKED',
+        )
+        .exclude(visit__status='cancelled')
+        .values('id', 'therapist_id', 'time_slot_id', 'visit_id')
+    )
+    if not tb_rows:
+        return set(), {}
+
+    visit_ids = {row['visit_id'] for row in tb_rows if row['visit_id'] is not None}
+    allocs_with_bookings_on_date = set()
+    active_alloc_slots = set()
+    active_alloc_noslot = set()
+
+    if visit_ids:
+        booking_rows = Booking.objects.filter(
+            date=target_date,
+            allocation_id__in=visit_ids,
+        ).values('allocation_id', 'timeslot_id', 'status')
+        for b in booking_rows:
+            aid = b['allocation_id']
+            allocs_with_bookings_on_date.add(aid)
+            if b['status'] not in ('cancelled', 'failed'):
+                if b['timeslot_id'] is None:
+                    active_alloc_noslot.add(aid)
+                else:
+                    active_alloc_slots.add((aid, b['timeslot_id']))
+
+    booked_in_slot_ids = set()
+    slots_per_therapist = {}
+    target_slot_id = slot_master.pk if slot_master is not None else None
+
+    for row in tb_rows:
+        vid = row['visit_id']
+        ts_id = row['time_slot_id']
+        if vid is not None and vid in allocs_with_bookings_on_date:
+            if (vid, ts_id) not in active_alloc_slots and vid not in active_alloc_noslot:
+                # Stale TherapistBooking left behind by a failed/cancelled/rescheduled Booking
+                continue
+
+        tid = row['therapist_id']
+        if tid is None:
+            continue
+        if target_slot_id is not None and ts_id == target_slot_id:
+            booked_in_slot_ids.add(tid)
+
+        slot_key = ts_id if ts_id is not None else f"tb:{row['id']}"
+        slots_per_therapist.setdefault(tid, set()).add(slot_key)
+
+    daily_counts = {tid: len(slot_keys) for tid, slot_keys in slots_per_therapist.items()}
+    return booked_in_slot_ids, daily_counts
 
 
 @login_required
@@ -101,6 +218,7 @@ def get_available_therapists_api(request):
 
         # Check if caller requested to ignore leave (e.g. for therapist preference/exclusion dropdowns)
         ignore_leave = request.GET.get('ignore_leave') in ['1', 'true', 'True'] or request.GET.get('all') in ['1', 'true', 'True']
+        half_day_therapist_ids = set()
 
         if not ignore_leave:
             # Exclude therapists on recurring leave
@@ -108,15 +226,30 @@ def get_available_therapists_api(request):
                 pk__in=recurring_leave_therapist_ids
             )
             
-            # Emergency leave check: if slot is known, exclude only therapists on leave for that slot
-            emergency_leave_qs = EmergencyLeave.objects.filter(
-                from_date__lte=target_date,
-                to_date__gte=target_date
+            # Emergency leave check:
+            # - If slot is specified: exclude only therapists on leave for that specific slot.
+            # - If no slot (whole-day summary total): exclude only FULL-DAY emergency leaves;
+            #   half-day therapists remain available for the other half of the day.
+            emergency_leave_qs = list(
+                EmergencyLeave.objects.filter(
+                    from_date__lte=target_date,
+                    to_date__gte=target_date
+                )
             )
             if slot_master:
                 active_leaves = [el for el in emergency_leave_qs if el.is_slot_on_leave(target_date, slot_master)]
             else:
-                active_leaves = list(emergency_leave_qs)
+                active_leaves = [el for el in emergency_leave_qs if not _is_half_day_only_on_date(el, target_date)]
+                half_day_leaves = [el for el in emergency_leave_qs if _is_half_day_only_on_date(el, target_date)]
+                half_day_therapist_ids = {el.therapist_id for el in half_day_leaves if el.therapist_id}
+                hd_emp_codes = {el.employee_code for el in half_day_leaves if el.employee_code}
+                if hd_emp_codes:
+                    half_day_therapist_ids |= set(
+                        TherapistMaster.objects.filter(
+                            employee_code__in=hd_emp_codes,
+                            is_active=True,
+                        ).values_list('id', flat=True)
+                    )
 
             em_therapist_ids = set(el.therapist_id for el in active_leaves if el.therapist_id)
             em_emp_codes = set(el.employee_code for el in active_leaves if el.employee_code)
@@ -159,7 +292,8 @@ def get_available_therapists_api(request):
             if omitted_ids:
                 available_therapists = available_therapists.exclude(pk__in=omitted_ids)
         
-        # If time slot is specified, check availability using SlotMaster and TherapistBooking
+        daily_counts = {}
+        # If time slot is specified, check availability using SlotMaster and active TherapistBooking
         if time_slot:
             try:
                 if slot_master:
@@ -194,17 +328,24 @@ def get_available_therapists_api(request):
                         # fail-open: do not block scheduling if shift configuration is incomplete
                         pass
 
-                    # Get therapists who have bookings at this time slot using TherapistBooking
-                    booked_therapist_ids = TherapistBooking.objects.filter(
-                        date=target_date,
-                        time_slot=slot_master,
-                        status='BOOKED'
-                    ).values_list('therapist_id', flat=True)
-                    
-                    # Exclude therapists who are already booked
-                    available_therapists = available_therapists.exclude(
-                        pk__in=booked_therapist_ids
+                    # Exclude therapists actively booked at this slot (ignoring stale failed/cancelled bookings)
+                    booked_therapist_ids, daily_counts = _get_active_therapist_bookings_for_date(
+                        target_date, slot_master
                     )
+                    if booked_therapist_ids:
+                        available_therapists = available_therapists.exclude(
+                            pk__in=booked_therapist_ids
+                        )
+
+                    # Exclude therapists who have already reached the daily session limit (6 sessions)
+                    if not ignore_leave and daily_counts:
+                        capped_therapist_ids = {
+                            tid for tid, cnt in daily_counts.items() if cnt >= MAX_DAILY_SESSIONS
+                        }
+                        if capped_therapist_ids:
+                            available_therapists = available_therapists.exclude(
+                                pk__in=capped_therapist_ids
+                            )
                 else:
                     # If slot master not found, return error
                     return JsonResponse({
@@ -218,32 +359,18 @@ def get_available_therapists_api(request):
         # Ensure we get fresh data by evaluating the queryset
         therapists_list = list(available_therapists)
         therapists_data = []
+        available_half_day_count = 0
         for therapist in therapists_list:
-            # Get gender - use therapist_gender field directly from TherapistMaster
-            # Access the field directly without any fallbacks
-            therapist_gender_val = getattr(therapist, 'therapist_gender', None)
-            if therapist_gender_val:
-                # Strip whitespace and get the value
-                therapist_gender_val = str(therapist_gender_val).strip()
-            
-            # Format gender for display based on therapist_gender field
-            gender_display = 'Unknown'
-            if therapist_gender_val:
-                therapist_gender_lower = therapist_gender_val.lower()
-                # Check for male variations
-                if therapist_gender_lower in ['male', 'm'] or therapist_gender_lower.startswith('male'):
-                    gender_display = 'Male'
-                # Check for female variations
-                elif therapist_gender_lower in ['female', 'f'] or therapist_gender_lower.startswith('female'):
-                    gender_display = 'Female'
-                else:
-                    # If it's not clearly male or female, use the original value
-                    gender_display = therapist_gender_val
+            gender_display = _normalize_gender_display(getattr(therapist, 'therapist_gender', None))
             
             # Get grade name directly
             grade_name = None
             if therapist.therapist_grade:
                 grade_name = therapist.therapist_grade.name
+
+            is_half_day_leave = therapist.pk in half_day_therapist_ids
+            if is_half_day_leave:
+                available_half_day_count += 1
             
             therapist_data = {
                 'id': therapist.pk,
@@ -256,6 +383,8 @@ def get_available_therapists_api(request):
                 'is_helping_therapist': getattr(therapist, 'is_helping_therapist', False),
                 'is_on_call': getattr(therapist, 'is_on_call', False),
                 'is_active': therapist.is_active,
+                'is_half_day_leave': is_half_day_leave,
+                'daily_sessions': daily_counts.get(therapist.pk, 0),
                 'specialization': 'General Therapy'  # Default specialization
             }
             therapists_data.append(therapist_data)
@@ -263,7 +392,8 @@ def get_available_therapists_api(request):
         return JsonResponse({
             'success': True,
             'therapists': therapists_data,
-            'total_count': len(therapists_data)
+            'total_count': len(therapists_data),
+            'half_day_leave_count': available_half_day_count,
         })
         
     except Exception as e:
@@ -276,12 +406,17 @@ def get_available_therapists_api(request):
 @login_required
 @require_http_methods(["GET"])
 def get_therapists_on_leave_api(request):
-    """API to get therapists on leave for a specific date (both recurring and emergency leaves)"""
+    """API to get active therapists on leave for a specific date (week off, emergency leave, deputation)"""
     try:
         selected_date = request.GET.get('date')
         gender = request.GET.get('gender')
         leave_type = (request.GET.get('leave_type') or 'all').strip().lower()
         leave_type = leave_type.replace('-', '_').replace(' ', '_')
+        therapist_type = (request.GET.get('therapist_type') or 'primary').strip().lower()
+        include_helping = (
+            request.GET.get('include_helping') in ['1', 'true', 'True']
+            or request.GET.get('include_all') in ['1', 'true', 'True']
+        )
         
         if not selected_date:
             return JsonResponse({'error': 'Date parameter is required'}, status=400)
@@ -292,202 +427,177 @@ def get_therapists_on_leave_api(request):
         except ValueError:
             return JsonResponse({'error': 'Invalid date format'}, status=400)
         
-        leave_data = []
         include_week_off = leave_type in ['all', 'week_off', 'weekoff']
         include_leave = leave_type in ['all', 'leave', 'emergency_leave', 'emergency']
-        
-        # Get therapists on recurring leave for this date
-        # TherapistLeaveMaster model uses leave_day (day of week: 0=Monday, 1=Tuesday, etc.)
-        if include_week_off:
-            day_of_week = target_date.weekday()  # 0=Monday, 1=Tuesday, ..., 6=Sunday
-            recurring_leave_query = TherapistLeaveMaster.objects.filter(
-                leave_day=day_of_week,
-                is_active=True
-            )
-            
-            # Filter by gender if specified - use therapist_gender column from TherapistMaster
-            if gender and gender != 'all':
-                gender_lower = gender.lower()
-                if gender_lower in ['male', 'm']:
-                    recurring_leave_query = recurring_leave_query.filter(
-                        Q(therapist__therapist_gender__iexact='male') | 
-                        Q(therapist__therapist_gender__iexact='m') |
-                        Q(therapist__therapist_gender__istartswith='male')
-                    )
-                elif gender_lower in ['female', 'f']:
-                    recurring_leave_query = recurring_leave_query.filter(
-                        Q(therapist__therapist_gender__iexact='female') | 
-                        Q(therapist__therapist_gender__iexact='f') |
-                        Q(therapist__therapist_gender__istartswith='female')
-                    )
-            
-            # Get recurring leave records with therapist details
-            recurring_leave_records = recurring_leave_query.select_related('therapist')
-            
-            # Process recurring leaves
-            for leave_record in recurring_leave_records:
-                therapist = leave_record.therapist
-                # Get gender - use therapist_gender field directly from TherapistMaster
-                therapist_gender_val = None
-                if therapist.therapist_gender:
-                    therapist_gender_val = str(therapist.therapist_gender).strip()
-                
-                # Format gender for display
-                gender_display = 'Unknown'
-                if therapist_gender_val:
-                    therapist_gender_lower = therapist_gender_val.lower()
-                    if therapist_gender_lower in ['male', 'm'] or therapist_gender_lower.startswith('male'):
-                        gender_display = 'Male'
-                    elif therapist_gender_lower in ['female', 'f'] or therapist_gender_lower.startswith('female'):
-                        gender_display = 'Female'
-                    else:
-                        gender_display = therapist_gender_val
-                
-                # Get grade name directly
-                grade_name = None
-                if therapist.therapist_grade:
-                    grade_name = therapist.therapist_grade.name
-                
-                leave_info = {
-                    'id': therapist.pk,
+        include_deputed = leave_type in ['all', 'deputed', 'deputation']
+
+        def _therapist_matches_scope(therapist):
+            if not therapist or not getattr(therapist, 'is_active', False):
+                return False
+            if not include_helping:
+                if therapist_type == 'primary' and getattr(therapist, 'is_helping_therapist', False):
+                    return False
+                if therapist_type == 'helping' and not getattr(therapist, 'is_helping_therapist', False):
+                    return False
+            return _matches_gender_filter(getattr(therapist, 'therapist_gender', None), gender)
+
+        leaves_by_therapist = {}
+
+        def _register_leave(
+            therapist,
+            leave_label,
+            from_date_str,
+            to_date_str,
+            reason='',
+            leave_day=None,
+            leave_day_name=None,
+            is_half_day=False,
+            half_day_session=None,
+        ):
+            tid = therapist.pk
+            reason_clean = (reason or '').strip()
+            if tid not in leaves_by_therapist:
+                grade_name = therapist.therapist_grade.name if therapist.therapist_grade else None
+                leaves_by_therapist[tid] = {
+                    'id': tid,
                     'name': therapist.therapist_name,
                     'code': therapist.therapist_code,
                     'employee_code': therapist.employee_code,
-                    'gender': gender_display,  # This should be 'Male', 'Female', or 'Unknown'
-                    'grade': grade_name,  # Grade name from TherapistGrade model
+                    'gender': _normalize_gender_display(getattr(therapist, 'therapist_gender', None)),
+                    'grade': grade_name,
                     'leave_date': target_date.strftime('%Y-%m-%d'),
-                    'leave_day': leave_record.leave_day,
-                    'leave_day_name': leave_record.leave_day_name,
-                    'leave_type': 'Week Off',
-                    'from_date': target_date.strftime('%Y-%m-%d'),
-                    'to_date': target_date.strftime('%Y-%m-%d'),
-                    'reason': '',  # No reason field in current model
+                    'leave_day': leave_day,
+                    'leave_day_name': leave_day_name,
+                    'leave_type': leave_label,
+                    'leave_types': [leave_label],
+                    'from_date': from_date_str,
+                    'to_date': to_date_str,
+                    'reason': reason_clean,
+                    'is_half_day': bool(is_half_day),
+                    'half_day_session': half_day_session if is_half_day else None,
                     'is_bathing': therapist.is_bathing_therapist,
-                    'is_active': leave_record.is_active
+                    'is_helping_therapist': getattr(therapist, 'is_helping_therapist', False),
+                    'is_active': True,
+                    '_reasons': [reason_clean] if reason_clean else [],
                 }
-                leave_data.append(leave_info)
-        
-        # Get therapists on emergency leave for this date
+            else:
+                entry = leaves_by_therapist[tid]
+                if leave_label not in entry['leave_types']:
+                    entry['leave_types'].append(leave_label)
+                    entry['leave_type'] = ' + '.join(entry['leave_types'])
+                if reason_clean and reason_clean not in entry['_reasons']:
+                    entry['_reasons'].append(reason_clean)
+                    entry['reason'] = '; '.join(entry['_reasons'])
+                if entry['leave_day'] is None and leave_day is not None:
+                    entry['leave_day'] = leave_day
+                    entry['leave_day_name'] = leave_day_name
+                if from_date_str and (not entry['from_date'] or from_date_str < entry['from_date']):
+                    entry['from_date'] = from_date_str
+                if to_date_str and (not entry['to_date'] or to_date_str > entry['to_date']):
+                    entry['to_date'] = to_date_str
+                # Any full-day leave/week-off/deputation supersedes half-day status
+                if not is_half_day:
+                    entry['is_half_day'] = False
+                    entry['half_day_session'] = None
+
+        # 1. Recurring weekly off (active therapists only)
+        if include_week_off:
+            day_of_week = target_date.weekday()  # 0=Monday, 1=Tuesday, ..., 6=Sunday
+            recurring_leave_records = TherapistLeaveMaster.objects.filter(
+                leave_day=day_of_week,
+                is_active=True,
+                therapist__is_active=True,
+            ).select_related('therapist', 'therapist__therapist_grade')
+
+            for leave_record in recurring_leave_records:
+                therapist = leave_record.therapist
+                if not _therapist_matches_scope(therapist):
+                    continue
+                _register_leave(
+                    therapist=therapist,
+                    leave_label='Week Off',
+                    from_date_str=target_date.strftime('%Y-%m-%d'),
+                    to_date_str=target_date.strftime('%Y-%m-%d'),
+                    reason='',
+                    leave_day=leave_record.leave_day,
+                    leave_day_name=leave_record.leave_day_name,
+                    is_half_day=False,
+                )
+
+        # 2. Emergency leaves (active therapists only; flag half-day leaves explicitly)
         if include_leave:
             emergency_leave_query = EmergencyLeave.objects.filter(
                 from_date__lte=target_date,
-                to_date__gte=target_date
-            ).select_related('therapist')
-            
-            # Process emergency leaves
-            emergency_therapist_ids = set()
+                to_date__gte=target_date,
+            ).select_related('therapist', 'therapist__therapist_grade')
+
             for em_leave in emergency_leave_query:
-                # Get therapist either from FK or by employee_code
-                therapist = None
-                if em_leave.therapist:
-                    therapist = em_leave.therapist
-                elif em_leave.employee_code:
+                therapist = em_leave.therapist
+                if not therapist and em_leave.employee_code:
                     therapist = TherapistMaster.objects.filter(
                         employee_code=em_leave.employee_code,
-                        is_active=True
-                    ).first()
-                
-                if therapist and therapist.pk not in emergency_therapist_ids:
-                    emergency_therapist_ids.add(therapist.pk)
-                    
-                    # Filter by gender if specified - use therapist_gender column
-                    if gender and gender != 'all':
-                        therapist_gender_val = None
-                        if therapist.therapist_gender:
-                            therapist_gender_val = therapist.therapist_gender.lower()
-                        
-                        if not therapist_gender_val:
-                            continue  # Skip if therapist_gender is not set
-                        
-                        gender_lower = gender.lower()
-                        # Check if therapist_gender matches the filter
-                        if gender_lower in ['male', 'm']:
-                            if therapist_gender_val not in ['male', 'm'] and not therapist_gender_val.startswith('male'):
-                                continue
-                        elif gender_lower in ['female', 'f']:
-                            if therapist_gender_val not in ['female', 'f'] and not therapist_gender_val.startswith('female'):
-                                continue
-                    
-                    # Get gender for display - use therapist_gender field directly
-                    therapist_gender_val = None
-                    if therapist.therapist_gender:
-                        therapist_gender_val = str(therapist.therapist_gender).strip()
-                    
-                    # Format gender for display
-                    gender_display = 'Unknown'
-                    if therapist_gender_val:
-                        therapist_gender_lower = therapist_gender_val.lower()
-                        if therapist_gender_lower in ['male', 'm'] or therapist_gender_lower.startswith('male'):
-                            gender_display = 'Male'
-                        elif therapist_gender_lower in ['female', 'f'] or therapist_gender_lower.startswith('female'):
-                            gender_display = 'Female'
-                        else:
-                            gender_display = therapist_gender_val
-                    
-                    # Get grade name directly
-                    grade_name = None
-                    if therapist.therapist_grade:
-                        grade_name = therapist.therapist_grade.name
-                    
-                    leave_info = {
-                        'id': therapist.pk,
-                        'name': therapist.therapist_name,
-                        'code': therapist.therapist_code,
-                        'employee_code': therapist.employee_code,
-                        'gender': gender_display,  # This should be 'Male', 'Female', or 'Unknown'
-                        'grade': grade_name,  # Grade name from TherapistGrade model
-                        'leave_date': target_date.strftime('%Y-%m-%d'),
-                        'leave_day': None,
-                        'leave_day_name': None,
-                        'leave_type': 'Emergency Leave',
-                        'from_date': em_leave.from_date.strftime('%Y-%m-%d'),
-                        'to_date': em_leave.to_date.strftime('%Y-%m-%d'),
-                        'reason': em_leave.leave_type or '',  # Show leave_type as reason if available
-                        'is_bathing': therapist.is_bathing_therapist,
-                        'is_active': True
-                    }
-                    leave_data.append(leave_info)
+                        is_active=True,
+                    ).select_related('therapist_grade').first()
 
-        # Get therapists on approved deputation for this date
-        from masters.models import TherapistDeputation
-        deputed_query = TherapistDeputation.objects.filter(
-            status='approved',
-            start_date__lte=target_date,
-            end_date__gte=target_date
-        ).select_related('therapist', 'therapist__therapist_grade', 'assigned_doctor')
-        
-        for dep in deputed_query:
-            therapist = dep.therapist
-            if therapist:
-                if gender and gender != 'all':
-                    t_gen = (therapist.therapist_gender or '').lower()
-                    if gender.lower().startswith('m') and not t_gen.startswith('m'):
-                        continue
-                    if gender.lower().startswith('f') and not t_gen.startswith('f'):
-                        continue
-                leave_info = {
-                    'id': therapist.pk,
-                    'name': therapist.therapist_name,
-                    'code': therapist.therapist_code,
-                    'employee_code': therapist.employee_code,
-                    'gender': therapist.therapist_gender or 'Unknown',
-                    'grade': therapist.therapist_grade.name if therapist.therapist_grade else 'N/A',
-                    'leave_date': target_date.strftime('%Y-%m-%d'),
-                    'leave_day': target_date.weekday(),
-                    'leave_day_name': target_date.strftime('%A'),
-                    'leave_type': 'Deputed',
-                    'from_date': dep.start_date.strftime('%Y-%m-%d'),
-                    'to_date': dep.end_date.strftime('%Y-%m-%d') if dep.end_date else '',
-                    'reason': f"Deputed to {dep.destination} ({dep.duration_days} days). Assigned Doctor: {dep.assigned_doctor_name or 'N/A'}",
-                    'is_bathing': therapist.is_bathing_therapist,
-                    'is_active': True
-                }
-                leave_data.append(leave_info)
+                if not _therapist_matches_scope(therapist):
+                    continue
+
+                half_day_only = _is_half_day_only_on_date(em_leave, target_date)
+                hd_session = _get_half_day_session_label(em_leave) if half_day_only else None
+                reason_text = (em_leave.leave_type or '').strip()
+                if half_day_only:
+                    hd_tag = f"Half Day ({hd_session})" if hd_session and hd_session != 'Half Day' else "Half Day"
+                    reason_text = f"{reason_text} - {hd_tag}" if reason_text else hd_tag
+
+                _register_leave(
+                    therapist=therapist,
+                    leave_label='Emergency Leave',
+                    from_date_str=em_leave.from_date.strftime('%Y-%m-%d'),
+                    to_date_str=em_leave.to_date.strftime('%Y-%m-%d'),
+                    reason=reason_text,
+                    is_half_day=half_day_only,
+                    half_day_session=hd_session,
+                )
+
+        # 3. Approved deputations (active therapists only; respect leave_type filter)
+        if include_deputed:
+            from masters.models import TherapistDeputation
+            deputed_query = TherapistDeputation.objects.filter(
+                status='approved',
+                start_date__lte=target_date,
+                end_date__gte=target_date,
+                therapist__is_active=True,
+            ).select_related('therapist', 'therapist__therapist_grade', 'assigned_doctor')
+
+            for dep in deputed_query:
+                therapist = dep.therapist
+                if not _therapist_matches_scope(therapist):
+                    continue
+                _register_leave(
+                    therapist=therapist,
+                    leave_label='Deputed',
+                    from_date_str=dep.start_date.strftime('%Y-%m-%d'),
+                    to_date_str=dep.end_date.strftime('%Y-%m-%d') if dep.end_date else '',
+                    reason=f"Deputed to {dep.destination} ({dep.duration_days} days). Assigned Doctor: {dep.assigned_doctor_name or 'N/A'}",
+                    leave_day=target_date.weekday(),
+                    leave_day_name=target_date.strftime('%A'),
+                    is_half_day=False,
+                )
+
+        leave_data = []
+        for entry in leaves_by_therapist.values():
+            entry.pop('_reasons', None)
+            leave_data.append(entry)
+
+        full_day_count = sum(1 for item in leave_data if not item['is_half_day'])
+        half_day_count = sum(1 for item in leave_data if item['is_half_day'])
         
         return JsonResponse({
             'success': True,
             'leaves': leave_data,
-            'total_count': len(leave_data)
+            'total_count': len(leave_data),
+            'full_day_count': full_day_count,
+            'half_day_count': half_day_count,
         })
         
     except Exception as e:
@@ -500,10 +610,17 @@ def get_therapists_on_leave_api(request):
 @login_required
 @require_http_methods(["GET"])
 def get_time_slots_api(request):
-    """API to get available time slots"""
+    """API to get active standard treatment time slots (excluding dedicated Vamanam slots by default)"""
     try:
-        # Get time slots from SlotMaster (using slot_time field)
-        time_slots = SlotMaster.objects.filter(is_active=True).order_by('slot_time')
+        include_vamanam = request.GET.get('include_vamanam') in ['1', 'true', 'True']
+        time_slots = SlotMaster.objects.filter(is_active=True)
+        if not include_vamanam:
+            time_slots = (
+                time_slots.filter(slot_time__gte=dt_time(6, 30))
+                .exclude(slot_name__icontains='vamanam')
+                .exclude(is_vamanam_slot=True, slot_time__gt=dt_time(6, 30))
+            )
+        time_slots = time_slots.order_by('slot_time', 'slot_number')
         
         slots_data = []
         for slot in time_slots:
