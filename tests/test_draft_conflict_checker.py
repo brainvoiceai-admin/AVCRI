@@ -575,3 +575,24 @@ class DraftConflictCheckerAndApiTests(TestCase):
             bk_hard.refresh_from_db()
             self.assertEqual(bk_hard.timeslot_id, self.slot_1430.id)
 
+    def test_check_conflicts_button_is_separate_from_final_schedule(self):
+        from pathlib import Path
+
+        page_resp = self.client.get("/sheduling/scheduling/")
+        self.assertEqual(page_resp.status_code, 200)
+        html = page_resp.content.decode("utf-8")
+        self.assertIn('id="check-conflicts-btn"', html)
+        self.assertIn("Check Conflicts", html)
+        self.assertIn('id="final-schedule-btn"', html)
+
+        js_path = Path(__file__).resolve().parent.parent / "static" / "js" / "scheduling.js"
+        js_src = js_path.read_text(encoding="utf-8")
+        self.assertIn("_bindClick('check-conflicts-btn', triggerCheckDraftConflicts)", js_src)
+
+        fn_start = js_src.index("function triggerFinalSchedule()")
+        fn_end = js_src.index("function confirmAndRunFinalSchedule(")
+        trigger_fn_body = js_src[fn_start:fn_end]
+        self.assertNotIn("draft-conflicts", trigger_fn_body)
+        self.assertNotIn("openDraftConflictReviewModal", trigger_fn_body)
+        self.assertIn("confirmAndRunFinalSchedule(selectedDate)", trigger_fn_body)
+

@@ -67,7 +67,9 @@ def test_e2e_r1_room_allocation_occupancy_protection_and_failure_display(e2e_pag
     scheduling_page.open()
     scheduling_page.select_draft_date(target_date_iso)
 
-    final_payload = scheduling_page.run_final_schedule(proceed_on_conflict=True)
+    conflict_payload = scheduling_page.check_conflicts()
+    assert conflict_payload.get("has_conflicts") is True
+    final_payload = scheduling_page.run_final_schedule()
     assert final_payload["stats"]["total_processed"] == 3
     assert final_payload["stats"]["successful"] == 2
     assert final_payload["stats"]["failed"] == 1
@@ -162,7 +164,9 @@ def test_e2e_r2_room_reusable_after_valid_cancellation_and_reschedule(e2e_page, 
     scheduling_page.open()
     scheduling_page.select_draft_date(target_date_iso)
 
-    final_payload = scheduling_page.run_final_schedule(proceed_on_conflict=True)
+    conflict_payload = scheduling_page.check_conflicts()
+    assert conflict_payload.get("has_conflicts") is True
+    final_payload = scheduling_page.run_final_schedule()
     assert final_payload["stats"]["total_processed"] == 2
     assert final_payload["stats"]["successful"] == 1
     assert final_payload["stats"]["failed"] == 1
@@ -275,7 +279,9 @@ def test_e2e_r3_wheelchair_room_restriction_and_exhaustion_failure(e2e_page, liv
     scheduling_page.open()
     scheduling_page.select_draft_date(target_date_iso)
 
-    final_payload = scheduling_page.run_final_schedule(proceed_on_conflict=True)
+    conflict_payload = scheduling_page.check_conflicts()
+    assert conflict_payload.get("has_conflicts") is True
+    final_payload = scheduling_page.run_final_schedule()
     assert final_payload["stats"]["total_processed"] == 2
     assert final_payload["stats"]["successful"] == 1
     assert final_payload["stats"]["failed"] == 1
