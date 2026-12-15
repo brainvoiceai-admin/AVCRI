@@ -115,6 +115,7 @@
                                 <option value="vamanam" {% if special_type_filter == 'vamanam' %}selected{% endif %}>Vamanam</option>
                                 <option value="vasthi" {% if special_type_filter == 'vasthi' %}selected{% endif %}>Vasthi</option>
                                 <option value="dhara_pizhichil" {% if special_type_filter == 'dhara_pizhichil' %}selected{% endif %}>Dhara &amp; Pizhichil</option>
+                                <option value="lepam" {% if special_type_filter == 'lepam' %}selected{% endif %}>Lepam</option>
                                 <option value="regular" {% if special_type_filter == 'regular' %}selected{% endif %}>Regular (Non-Special)</option>
                             </select>
                         </div>
@@ -199,6 +200,9 @@
                                     {% if therapy.is_dhara_pizhichil %}
                                     <span class="badge bg-primary text-white ms-1" title="Dhara & Pizhichil - Strict Room Continuity until discharge"><i class="fas fa-spa me-1"></i>Dhara & Pizhichil</span>
                                     {% endif %}
+                                    {% if therapy.is_lepam %}
+                                    <span class="badge bg-info text-dark ms-1" title="Lepam Therapy - Restricted from slots: {% if lepam_restricted_slots_display %}{{ lepam_restricted_slots_display }}{% else %}Configured in Slot Master{% endif %}"><i class="fas fa-leaf me-1"></i>Lepam</span>
+                                    {% endif %}
                                 </td>
                                 <td>{{ therapy.therapy_group|default:"-" }}</td>
                                 <td>{{ therapy.therapy_category|default:"-" }}</td>
@@ -272,6 +276,12 @@
                                             title="Toggle Dhara & Pizhichil (Strict Room Continuity)"
                                             onclick="return confirm('Toggle Dhara & Pizhichil strict room continuity for {{ therapy.therapy_name }}?');">
                                             <i class="fas fa-spa"></i>
+                                        </a>
+                                        <a href="{% url 'therapy_master_toggle_lepam' therapy.pk %}"
+                                            class="btn btn-sm {% if therapy.is_lepam %}btn-info text-dark{% else %}btn-outline-info{% endif %}"
+                                            title="Toggle Lepam Therapy Status"
+                                            onclick="return confirm('Toggle Lepam therapy designation for {{ therapy.therapy_name }}?');">
+                                            <i class="fas fa-leaf"></i>
                                         </a>
                                         {% if therapy.is_active %}
                                         <a href="{% url 'therapy_master_disable' therapy.pk %}?next={{ current_list_url|urlencode }}"

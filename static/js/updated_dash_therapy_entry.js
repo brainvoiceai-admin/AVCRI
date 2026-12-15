@@ -940,7 +940,8 @@ $(function () {
           therapy_category: t.therapy_category || '',
           total_no_of_therapist: t.total_no_of_therapist !== undefined ? t.total_no_of_therapist : 1,
           is_vamanam: !!t.is_vamanam,
-          is_vasthi: !!t.is_vasthi
+          is_vasthi: !!t.is_vasthi,
+          is_lepam: !!t.is_lepam
         }))
       }),
       cache: true
@@ -977,6 +978,9 @@ $(function () {
       /vasthi|basti/i.test(therapyName) ||
       /vasthi|basti/i.test(therapyCode)
     );
+
+    // Check if Lepam treatment (toggled in Therapy Master)
+    const isLepam = !!therapy.is_lepam;
 
     if (isVamanam) {
       $('#vamanam-slot-badge').show();
@@ -1015,12 +1019,9 @@ $(function () {
       $('#vasthi-slot-badge').hide();
       $vamanamTimingGroup.hide();
       clearVamanamTimingUnavailable();
-      // Normal treatment: show slots (06:30 AM is available for regular therapies too)
-      if (therapyCategory === 'hard') {
-        return populateSlots(['17:30', '11:30'], 'regular');
-      } else {
-        return populateSlots([], 'regular');
-      }
+      // Normal treatment: show slots (exclude Lepam-restricted slots dynamically if therapy is marked as Lepam)
+      const excludeList = therapyCategory === 'hard' ? ['17:30', '11:30'] : [];
+      return populateSlots(excludeList, isLepam ? 'regular_exclude_lepam' : 'regular');
     }
   }
 
@@ -1099,6 +1100,9 @@ $(function () {
       params.filter_type = 'vasthi_only';
     } else {
       params.filter_type = 'regular_only';
+      if (slotMode === 'regular_exclude_lepam') {
+        params.is_lepam = '1';
+      }
     }
 
     return ajax(params).then(resp => {
@@ -1120,6 +1124,9 @@ $(function () {
         const isVasthiSlot = (s.is_vasthi_slot === true || s.is_vasthi_slot === 'true' || s.is_vasthi_slot === 1 ||
           normalizedSlotTime === '08:30' || normalizedSlotTime === '8:30');
 
+        // Check if slot is restricted for Lepam treatments (configured in Slot Master)
+        const isLepamRestrictedSlot = (s.is_lepam_restricted === true || s.is_lepam_restricted === 'true' || s.is_lepam_restricted === 1);
+
         if (slotMode === 'vamanam_only') {
           // Show ONLY Vamanam slots (6:30 AM)
           if (!isVamSlot) return;
@@ -1129,6 +1136,7 @@ $(function () {
         } else {
           // Normal treatment: do not exclude 06:30; exclude 05:00 / 05:30 if present
           if (normalizedSlotTime === '05:00' || normalizedSlotTime === '05:30' || normalizedSlotTime === '5:00' || normalizedSlotTime === '5:30') return;
+          if (slotMode === 'regular_exclude_lepam' && isLepamRestrictedSlot) return;
         }
 
         // Check if this slot should be excluded
@@ -2192,7 +2200,8 @@ $(function () {
         therapy_code: t.therapy_code,
         therapy_category: t.therapy_category || '',
         is_vamanam: !!t.is_vamanam || /vamanam|vamana/i.test(t.therapy_name || ''),
-        is_vasthi: !!t.is_vasthi || (/vasthi/i.test(t.therapy_name || '') && !/mathra/i.test(t.therapy_name || ''))
+        is_vasthi: !!t.is_vasthi || (/vasthi/i.test(t.therapy_name || '') && !/mathra/i.test(t.therapy_name || '')),
+        is_lepam: !!t.is_lepam
       });
       $therapySelect.append(opt);
       $existingOpt = $therapySelect.find(`option[value="${t.therapy_code}"]`);

@@ -221,6 +221,11 @@ class TherapyMaster(models.Model):
         verbose_name="Dhara & Pizhichil Therapy",
         help_text="If enabled, this therapy strictly enforces room continuity from treatment start until patient discharge, even across temporary cancellations or rescheduling."
     )
+    is_lepam = models.BooleanField(
+        default=False,
+        verbose_name="Lepam Therapy",
+        help_text="If enabled, this therapy is restricted from slots marked as Lepam Restricted in Slot Master."
+    )
     is_active = models.BooleanField(default=True, verbose_name="Active")
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="Created At")
     updated_at = models.DateTimeField(auto_now=True, verbose_name="Updated At")
@@ -321,6 +326,11 @@ class SlotMaster(models.Model):
         default=False,
         verbose_name="Vasthi Slot",
         help_text="Designate this slot for Vasthi treatments (default 08:30 AM)."
+    )
+    is_lepam_restricted = models.BooleanField(
+        default=False,
+        verbose_name="Lepam Restricted Slot",
+        help_text="If enabled, therapies marked as Lepam cannot be scheduled in this slot."
     )
     is_active = models.BooleanField(default=True, verbose_name="Active")
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="Created At")

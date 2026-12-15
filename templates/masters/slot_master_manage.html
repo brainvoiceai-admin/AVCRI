@@ -72,6 +72,7 @@
                                 <option value="">All Types</option>
                                 <option value="vamanam" {% if slot_type_filter == 'vamanam' %}selected{% endif %}>Vamanam Slot</option>
                                 <option value="vasthi" {% if slot_type_filter == 'vasthi' %}selected{% endif %}>Vasthi Slot</option>
+                                <option value="lepam_restricted" {% if slot_type_filter == 'lepam_restricted' %}selected{% endif %}>Lepam Restricted</option>
                                 <option value="regular" {% if slot_type_filter == 'regular' %}selected{% endif %}>Regular Slot</option>
                             </select>
                         </div>
@@ -153,6 +154,9 @@
                                     {% if slot.is_vasthi_slot %}
                                     <span class="badge bg-success ms-1"><i class="fas fa-prescription-bottle-alt me-1"></i>Vasthi</span>
                                     {% endif %}
+                                    {% if slot.is_lepam_restricted %}
+                                    <span class="badge bg-warning text-dark ms-1" title="Lepam treatments cannot be allocated to this slot"><i class="fas fa-leaf me-1"></i>No Lepam</span>
+                                    {% endif %}
                                 </td>
                                 <td>
                                     {% if slot.is_active %}
@@ -179,6 +183,11 @@
                                             class="btn btn-sm {% if slot.is_vasthi_slot %}btn-success text-white{% else %}btn-outline-success{% endif %}" title="Toggle Vasthi Treatment Slot"
                                             onclick="return confirm('Toggle Vasthi designation for Slot {{ slot.slot_number }} ({{ slot.slot_time|time:"g:i A" }})?');">
                                             <i class="fas fa-prescription-bottle-alt"></i>
+                                        </a>
+                                        <a href="{% url 'slot_master_toggle_lepam_restricted' slot.pk %}"
+                                            class="btn btn-sm {% if slot.is_lepam_restricted %}btn-info text-dark{% else %}btn-outline-info{% endif %}" title="Toggle Lepam Treatment Restriction"
+                                            onclick="return confirm('Toggle Lepam restriction for Slot {{ slot.slot_number }} ({{ slot.slot_time|time:"g:i A" }})?');">
+                                            <i class="fas fa-leaf"></i>
                                         </a>
                                         {% if slot.is_active %}
                                         <a href="{% url 'slot_master_disable' slot.pk %}?next={{ current_list_url|urlencode }}"

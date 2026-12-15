@@ -13,6 +13,7 @@ from allocation_engine.rules.hard_treatment import (
 )
 from allocation_engine.rules.vamanam import get_vamanam_slots, is_vamanam_treatment
 from allocation_engine.rules.vasthi import is_group_vasthi_0830_only
+from allocation_engine.rules.lepam import get_lepam_restricted_slots, is_lepam_treatment
 
 
 def get_allowed_slot_values(
@@ -92,13 +93,15 @@ def get_allowed_slot_values(
         # fail-safe: ignore errors in category check
         pass
 
-    # RESTRICTION: Lepam treatment should not be assigned to 6.30 slot
-    if therapy_name:
-        therapy_name_lower = str(therapy_name).strip().lower()
-        if 'lepam' in therapy_name_lower:
-            # Remove 06:30 from allowed slots for Lepam
-            allowed_slots = [s for s in allowed_slots if s != "06:30"]
-            print(f"[SLOT RESTRICTION] Lepam treatment detected - excluding 06:30 slot. Allowed slots: {allowed_slots}")
+    # RESTRICTION: Therapies marked as Lepam cannot use slots marked as Lepam Restricted in SlotMaster
+    if is_lepam_treatment(therapy_name, therapy_code):
+        restricted_lepam_slots = set(get_lepam_restricted_slots())
+        if restricted_lepam_slots:
+            allowed_slots = [s for s in allowed_slots if s not in restricted_lepam_slots]
+            print(
+                f"[SLOT RESTRICTION] Lepam treatment detected - excluding restricted slots "
+                f"{sorted(restricted_lepam_slots)}. Allowed slots: {allowed_slots}"
+            )
 
     # Vasthi therapy group (masters.TherapyGroup name 'Vasthi'), except THEB037: only 08:30
     if is_group_vasthi_0830_only(therapy_name, therapy_code):

@@ -396,20 +396,19 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         canonical_pref = map_to_canonical_slot(pref_slot) or pref_slot
         preferred_rejected_reason = None
 
-        # RESTRICTION: Check if preferred slot is 06:30 for Lepam treatment - reject it
-        if therapy_name and canonical_pref:
-            therapy_name_lower = str(therapy_name).strip().lower()
-            if 'lepam' in therapy_name_lower:
-                try:
-                    pref_slot_time = getattr(canonical_pref, 'slot_time', None) or getattr(canonical_pref, 'start_time', None)
-                    if pref_slot_time:
-                        pref_slot_str = pref_slot_time.strftime("%H:%M") if hasattr(pref_slot_time, 'strftime') else str(pref_slot_time)
-                        if pref_slot_str == "06:30":
-                            print(f"[SLOT RESTRICTION] Lepam treatment cannot use 06:30 slot. Rejecting preferred slot and trying alternatives.")
-                            canonical_pref = None  # Force fallback to automatic slot allocation
-                            preferred_rejected_reason = "lepam_cannot_use_0630_slot"
-                except Exception as e:
-                    print(f"[SLOT RESTRICTION] Error checking preferred slot for Lepam: {e}")
+        # RESTRICTION: Check if preferred slot is Lepam-restricted for a Lepam-marked treatment - reject it
+        if canonical_pref:
+            try:
+                from allocation_engine.rules.lepam import is_lepam_treatment, is_slot_restricted_for_lepam
+                if (
+                    is_lepam_treatment(therapy_name, getattr(allocation, "therapy_code", None))
+                    and is_slot_restricted_for_lepam(canonical_pref)
+                ):
+                    print(f"[SLOT RESTRICTION] Lepam treatment cannot use restricted slot {canonical_pref}. Rejecting preferred slot and trying alternatives.")
+                    canonical_pref = None  # Force fallback to automatic slot allocation
+                    preferred_rejected_reason = "lepam_restricted_slot"
+            except Exception as e:
+                print(f"[SLOT RESTRICTION] Error checking preferred slot for Lepam: {e}")
 
         # Vasthi therapy group (except Mathra THEB037): force allocation attempts to 08:30 only
         if is_group_vasthi_0830_only(therapy_name, getattr(allocation, "therapy_code", None)):
@@ -521,6 +520,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 "slot_already_used_in_run",
                 "bathing_therapist_unavailable",  # Also try alternate slots if bathing therapist unavailable
                 "hard_treatment_same_session_conflict",
+                "lepam_restricted_slot",
+                "lepam_cannot_use_0630_slot",
             }
             # Always try alternate slots if preferred slot failed (unless it's a critical error that won't be fixed by slot change)
             # This ensures we try other slots when room/therapist/patient conflicts occur

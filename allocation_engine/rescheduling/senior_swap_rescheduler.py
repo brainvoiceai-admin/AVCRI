@@ -291,8 +291,13 @@ def _check_slot_and_room_for_target(allocation, booking, target_date, canonical_
     slot_time = getattr(canonical_slot, "slot_time", None) or getattr(canonical_slot, "start_time", None)
     slot_hm = slot_time.strftime("%H:%M") if hasattr(slot_time, "strftime") else None
 
-    if "lepam" in therapy_name.lower() and slot_hm == "06:30":
-        return False, None, "Lepam treatments cannot be scheduled in the 6:30 AM slot."
+    from allocation_engine.rules.lepam import (
+        is_lepam_treatment,
+        is_slot_restricted_for_lepam,
+        get_lepam_slot_restriction_message,
+    )
+    if is_lepam_treatment(therapy_name, therapy_code) and is_slot_restricted_for_lepam(canonical_slot):
+        return False, None, get_lepam_slot_restriction_message(canonical_slot)
 
     if is_group_vasthi_0830_only(therapy_name, therapy_code) and slot_hm != "08:30":
         return False, None, "Vasthi treatments must be scheduled in the 8:30 AM slot."

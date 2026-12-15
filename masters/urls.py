@@ -60,6 +60,7 @@ urlpatterns = [
     path('therapy/<int:pk>/disable/', views.therapy_master_disable, name='therapy_master_disable'),
     path('therapy/<int:pk>/toggle-vasthi/', views.therapy_master_toggle_vasthi, name='therapy_master_toggle_vasthi'),
     path('therapy/<int:pk>/toggle-dhara-pizhichil/', views.therapy_master_toggle_dhara_pizhichil, name='therapy_master_toggle_dhara_pizhichil'),
+    path('therapy/<int:pk>/toggle-lepam/', views.therapy_master_toggle_lepam, name='therapy_master_toggle_lepam'),
     # Therapy Group Master CRUD
     path('therapy-groups/', views.TherapyGroupManagementView.as_view(), name='therapy_group_manage'),
     path('therapy-groups/add/', views.TherapyGroupCreateView.as_view(), name='therapy_group_add'),
@@ -90,6 +91,7 @@ urlpatterns = [
     path('slots/<int:pk>/disable/', views.slot_master_disable, name='slot_master_disable'),
     path('slots/<int:pk>/toggle-vamanam/', views.slot_master_toggle_vamanam, name='slot_master_toggle_vamanam'),
     path('slots/<int:pk>/toggle-vasthi/', views.slot_master_toggle_vasthi, name='slot_master_toggle_vasthi'),
+    path('slots/<int:pk>/toggle-lepam-restricted/', views.slot_master_toggle_lepam_restricted, name='slot_master_toggle_lepam_restricted'),
 
     # Vamanam Timing Configuration CRUD
     path('vamanam-timings/add/', views.vamanam_timing_create, name='vamanam_timing_add'),

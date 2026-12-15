@@ -38,6 +38,11 @@ from allocation_engine.rules.hard_treatment import (
     patient_has_hard_treatment_in_session,
 )
 from allocation_engine.rules.steam import get_steam_therapy_rooms, is_steam_therapy_treatment
+from allocation_engine.rules.lepam import (
+    get_lepam_slot_restriction_message,
+    is_lepam_treatment,
+    is_slot_restricted_for_lepam,
+)
 from allocation_engine.rules.vamanam import (
     get_vamanam_rooms_by_tier,
     get_vamanam_slots,
@@ -942,12 +947,12 @@ def check_draft_schedule_conflicts(target_date):
             )
             continue
 
-        # Lepam treatment restriction: 6:30 AM (06:30) is excluded
-        if "lepam" in (ctx["therapy_name"] or "").lower() and sk == "06:30":
+        # Lepam treatment restriction: dynamic SlotMaster.is_lepam_restricted check
+        if is_lepam_treatment(ctx.get("therapy_name"), ctx.get("therapy_code")) and is_slot_restricted_for_lepam(sk):
             slot_blocked_booking_ids.add(ctx["booking_id"])
             msg = (
-                f"Lepam slot restriction: '{ctx['therapy_name']}' for {ctx['patient_name']} "
-                f"cannot be scheduled in the 6:30 AM slot."
+                f"Lepam slot restriction: {get_lepam_slot_restriction_message(sk, ctx['therapy_name'])} "
+                f"(Patient: {ctx['patient_name']})"
             )
             _emit_conflict(
                 conflict_id=f"slot_lepam_restrict_{ctx['booking_id']}",
@@ -1529,8 +1534,8 @@ def get_slot_options_for_draft_booking(booking_id):
                 disallow_reason = "Vasthi requires 8:30 AM Vasthi slot"
             elif (is_hard or is_special) and sk in ("11:30", "17:30"):
                 disallow_reason = "Restricted: Hard/Special treatments cannot use 11:30 AM / 5:30 PM"
-            elif "lepam" in therapy_name.lower() and sk == "06:30":
-                disallow_reason = "Restricted: Lepam cannot use 6:30 AM"
+            elif is_lepam_treatment(therapy_name, therapy_code) and is_slot_restricted_for_lepam(sm):
+                disallow_reason = f"Restricted: Lepam cannot use {sm.slot_time.strftime('%I:%M %p').lstrip('0')}"
             elif is_op:
                 disallow_reason = "Restricted: OP patients use 11:30 AM / 5:30 PM"
             else:
