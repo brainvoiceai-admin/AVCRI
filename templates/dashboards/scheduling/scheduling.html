@@ -8,7 +8,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Therapy Scheduling Dashboard</title>
 
-    <link rel="stylesheet" href="{% static 'css/scheduling.css' %}">
+    <link rel="stylesheet" href="{% static 'css/scheduling.css' %}?v=20261215b">
     <link rel="stylesheet" href="{% static 'css/dashboards_nav.css' %}">
     <style>
         /* Single Reschedule Modal - Centered, Responsive & High-Legibility */
@@ -937,41 +937,46 @@
                         </div>
 
                         <div class="filters">
-                            <div class="filter-group">
-                                <label class="filter-label">Filter by Date</label>
-                                <input type="date" id="draft-date" value="">
-                            </div>
-                            <div class="filter-group">
-                                <label class="filter-label">Search</label>
-                                <div style="display: flex; gap: 6px; align-items: center;">
-                                    <input type="text" id="draft-search" placeholder="Search patient, therapy..." style="padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; min-width: 220px;">
-                                    <button type="button" class="btn btn-outline" id="draft-search-btn" style="padding: 8px 16px; white-space: nowrap;" onclick="draftSearchClick()">
-                                        🔍 Search
-                                    </button>
-                                    <button type="button" class="btn btn-outline" id="draft-search-clear" style="padding: 8px 12px; white-space: nowrap;" onclick="draftSearchClear()">
-                                        ✕ Clear
-                                    </button>
+                            <div class="draft-toolbar-filters">
+                                <div class="filter-group">
+                                    <label class="filter-label" for="draft-date">Filter by Date</label>
+                                    <input type="date" id="draft-date" value="">
+                                </div>
+                                <div class="filter-group">
+                                    <label class="filter-label" for="draft-search">Search</label>
+                                    <div class="draft-search-row">
+                                        <div class="draft-search-input-wrap">
+                                            <span class="draft-search-icon" aria-hidden="true">🔍</span>
+                                            <input type="text" id="draft-search" placeholder="Search patient, therapy...">
+                                        </div>
+                                        <button type="button" class="btn btn-outline" id="draft-search-btn" onclick="draftSearchClick()">
+                                            Search
+                                        </button>
+                                        <button type="button" class="btn btn-outline" id="draft-search-clear" onclick="draftSearchClear()">
+                                            ✕ Clear
+                                        </button>
+                                    </div>
                                 </div>
                             </div>
-                            <button class="btn btn-secondary" id="export-draft-excel" title="Export draft therapies to Excel"
-                                style="padding: 8px 18px; white-space: nowrap; display: flex; align-items: center; gap: 6px;">
-                                <span style="font-size: 16px;">📊</span> Export Draft
-                            </button>
-                            <button class="btn btn-secondary" id="export-draft-pdf" title="Download draft therapy PDF for the selected date"
-                                style="padding: 8px 18px; white-space: nowrap; display: flex; align-items: center; gap: 6px;">
-                                <span style="font-size: 16px;">🖨️</span> Export PDF
-                            </button>
-                            <button type="button" class="btn btn-outline" id="check-conflicts-btn"
-                                title="Check slot conflicts, room conflicts, and duplicate entries for the selected date"
-                                style="padding: 8px 18px; white-space: nowrap; display: flex; align-items: center; gap: 6px; border-color: #f59e0b; color: #b45309; background: #fffbeb;">
-                                <span>⚠️</span> Check Conflicts
-                            </button>
-                            <button class="btn btn-primary" id="final-schedule-btn">
-                                <span>🎯</span> Final Schedule
-                            </button>
-                            <button class="btn btn-secondary" id="schedule-all" style="display: none;">
-                                <span>📅</span> Schedule All Drafts
-                            </button>
+                            <div class="draft-toolbar-actions">
+                                <button class="btn btn-secondary" id="export-draft-excel" title="Export draft therapies to Excel">
+                                    <span style="font-size: 15px;">📊</span> Export Draft
+                                </button>
+                                <button class="btn btn-secondary" id="export-draft-pdf" title="Download draft therapy PDF for the selected date">
+                                    <span style="font-size: 15px;">🖨️</span> Export PDF
+                                </button>
+                                <button type="button" class="btn btn-outline" id="check-conflicts-btn"
+                                    title="Check slot conflicts, room conflicts, and duplicate entries for the selected date"
+                                    style="border-color: #f59e0b; color: #b45309; background: #fffbeb;">
+                                    <span>⚠️</span> Check Conflicts
+                                </button>
+                                <button class="btn btn-primary" id="final-schedule-btn">
+                                    <span>🎯</span> Final Schedule
+                                </button>
+                                <button class="btn btn-secondary" id="schedule-all" style="display: none;">
+                                    <span>📅</span> Schedule All Drafts
+                                </button>
+                            </div>
                         </div>
 
                         <div class="loading" id="draft-loading">
@@ -2019,23 +2024,23 @@
                             <span style="font-size: 22px;">⚠️</span> Patient Emergency Reschedule
                         </h3>
                         <div style="font-size: 12px; color: #64748b; margin-top: 2px;">
-                            Reschedule a patient treatment from morning session to an afternoon slot with maximum original therapist continuity.
+                            Reschedule a patient treatment to another available time slot with maximum original therapist continuity.
                         </div>
                     </div>
                     <span class="close" onclick="closePatientEmergencyRescheduleModal()" title="Close">&times;</span>
                 </div>
 
                 <div class="modal-body">
-                    <!-- STEP 1: Search & Morning Treatment Selection -->
+                    <!-- STEP 1: Search & Treatment Selection -->
                     <div id="pemStep1Container">
                         <div style="background: #fff1f2; border: 1px solid #fecdd3; border-radius: 10px; padding: 16px; margin-bottom: 20px;">
                             <div style="font-size: 13px; font-weight: 700; color: #9f1239; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between;">
                                 <div style="display: flex; align-items: center; gap: 6px;">
-                                    <i class="fas fa-filter" style="color: #e11d48;"></i> Filter Morning Treatments for Emergency Reschedule
+                                    <i class="fas fa-filter" style="color: #e11d48;"></i> Filter Treatments for Emergency Reschedule
                                 </div>
                                 <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #881337; cursor: pointer;">
-                                    <input type="checkbox" id="pemOnlyMorningToggle" checked onchange="loadPatientEmergencyTreatments()" style="accent-color: #e11d48; cursor: pointer;">
-                                    <span>Show Morning Session Only (Recommended)</span>
+                                    <input type="checkbox" id="pemOnlyMorningToggle" onchange="loadPatientEmergencyTreatments()" style="accent-color: #e11d48; cursor: pointer;">
+                                    <span>Show Morning Session Only</span>
                                 </label>
                             </div>
                             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; align-items: flex-end;">
@@ -2064,7 +2069,7 @@
 
                         <!-- Treatments Table -->
                         <div style="font-size: 14px; font-weight: 600; color: #1e293b; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;">
-                            <span>Select Morning Treatment to Move to Afternoon:</span>
+                            <span>Select Treatment to Reschedule:</span>
                             <span id="pemTreatmentCountBadge" style="font-size: 12px; color: #64748b; font-weight: normal;">0 treatments found</span>
                         </div>
                         <div style="max-height: 380px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
@@ -2090,7 +2095,7 @@
                         </div>
                     </div>
 
-                    <!-- STEP 2: Afternoon Slot Selection with Maximum Therapist Match -->
+                    <!-- STEP 2: Remaining Slot Selection with Maximum Therapist Match -->
                     <div id="pemStep2Container" style="display: none;">
                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
                             <button type="button" class="btn btn-outline" onclick="backToPatientEmergencyTreatments()" style="padding: 6px 14px; font-size: 13px;">
@@ -2106,12 +2111,12 @@
                             <!-- Populated dynamically -->
                         </div>
 
-                        <!-- Afternoon Slots Evaluation Section -->
+                        <!-- Remaining Slots Evaluation Section -->
                         <div style="margin-bottom: 20px;">
                             <div style="font-size: 14px; font-weight: 700; color: #1e293b; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between;">
                                 <div style="display: flex; align-items: center; gap: 8px;">
                                     <i class="fas fa-clock" style="color: #e11d48;"></i>
-                                    <span>Available Afternoon Slots:</span>
+                                    <span>Available Remaining Time Slots:</span>
                                 </div>
                                 <span style="font-size: 12px; font-weight: normal; color: #64748b;">
                                     <i class="fas fa-star" style="color: #10b981;"></i> Highlighted slots preserve the maximum number of the patient's original therapists.
@@ -2120,7 +2125,7 @@
 
                             <div id="pemSlotsLoading" style="text-align: center; padding: 35px 20px; color: #64748b;">
                                 <i class="fas fa-spinner fa-spin fa-2x" style="color: #e11d48; margin-bottom: 10px;"></i>
-                                <div style="font-weight: 500;">Evaluating afternoon slots & therapist availability...</div>
+                                <div style="font-weight: 500;">Evaluating remaining slots & therapist availability...</div>
                             </div>
 
                             <div id="pemSlotsContainer" style="display: none; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px;">
@@ -2135,9 +2140,9 @@
                                     Reason for Emergency Reschedule <span style="color: #ef4444;">*</span>
                                 </label>
                                 <div style="display: flex; gap: 6px;">
-                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Doctor advised moving treatment to afternoon session')">🩺 Doctor Advised</button>
-                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Rescheduled to afternoon session due to patient medical condition')">🏥 Medical Reason</button>
-                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Rescheduled to afternoon session as per patient request')">👤 Patient Request</button>
+                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Doctor advised moving treatment to another time slot')">🩺 Doctor Advised</button>
+                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Rescheduled to another slot due to patient medical condition')">🏥 Medical Reason</button>
+                                    <button type="button" class="btn btn-outline" style="padding: 2px 8px; font-size: 11px; background: white;" onclick="setPatientQuickReason('Rescheduled to another slot as per patient request')">👤 Patient Request</button>
                                 </div>
                             </div>
                             <textarea id="pemReasonInput" class="form-control" rows="2" style="font-size: 13px; width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 12px;" placeholder="Enter reason for emergency reschedule..."></textarea>
@@ -3607,7 +3612,7 @@
             const roomInput = document.getElementById('pemFilterRoom');
             if (roomInput) roomInput.value = '';
             const morningToggle = document.getElementById('pemOnlyMorningToggle');
-            if (morningToggle) morningToggle.checked = true;
+            if (morningToggle) morningToggle.checked = false;
 
             loadPatientEmergencyTreatments();
         }
@@ -3616,7 +3621,7 @@
             const date = document.getElementById('pemFilterDate')?.value || '';
             const patient = document.getElementById('pemFilterPatient')?.value || '';
             const room = document.getElementById('pemFilterRoom')?.value || '';
-            const onlyMorning = document.getElementById('pemOnlyMorningToggle')?.checked !== false;
+            const onlyMorning = Boolean(document.getElementById('pemOnlyMorningToggle')?.checked);
 
             const tbody = document.getElementById('pemTreatmentsTableBody');
             if (tbody) {
@@ -3664,7 +3669,7 @@
                     <tr>
                         <td colspan="6" style="text-align: center; padding: 35px; color: #94a3b8;">
                             <div style="font-size: 28px; margin-bottom: 8px;">🔍</div>
-                            <div style="font-weight: 500;">No scheduled morning treatments found for the selected date and filters.</div>
+                            <div style="font-weight: 500;">No scheduled treatments found for the selected date and filters.</div>
                         </td>
                     </tr>
                 `;
@@ -3675,7 +3680,7 @@
             treatments.forEach(t => {
                 const sessionBadge = t.is_morning
                     ? `<span class="badge" style="background: #dbeafe; color: #1e40af; font-size: 11px; padding: 3px 8px; font-weight: 600; border-radius: 4px;">🌅 Morning (${t.slot_time})</span>`
-                    : `<span class="badge" style="background: #f1f5f9; color: #64748b; font-size: 11px; padding: 3px 8px; font-weight: 600; border-radius: 4px;">🌇 Afternoon (${t.slot_time})</span>`;
+                    : `<span class="badge" style="background: #fef3c7; color: #92400e; font-size: 11px; padding: 3px 8px; font-weight: 600; border-radius: 4px;">🌇 Afternoon (${t.slot_time})</span>`;
 
                 const therapistsBadges = (t.therapists || []).map(th => {
                     const bathMark = th.is_bathing ? '<span style="color: #f59e0b; font-weight: 700;">*</span>' : '';
@@ -3684,11 +3689,9 @@
                     </span>`;
                 }).join('');
 
-                const actionButton = t.is_morning
-                    ? `<button type="button" class="btn btn-sm" onclick="selectPatientForEmergencyReschedule(${t.booking_id})" style="background: #e11d48; color: white; font-weight: 600; padding: 6px 14px; border-radius: 6px; font-size: 12px; border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; box-shadow: 0 1px 3px rgba(225,29,72,0.2);">
+                const actionButton = `<button type="button" class="btn btn-sm" onclick="selectPatientForEmergencyReschedule(${t.booking_id})" style="background: #e11d48; color: white; font-weight: 600; padding: 6px 14px; border-radius: 6px; font-size: 12px; border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; box-shadow: 0 1px 3px rgba(225,29,72,0.2);">
                         <i class="fas fa-calendar-alt"></i> Reschedule
-                    </button>`
-                    : `<span style="color: #94a3b8; font-size: 11px; font-style: italic;">Already in afternoon</span>`;
+                    </button>`;
 
                 html += `
                     <tr style="border-bottom: 1px solid #f1f5f9;">
@@ -3768,7 +3771,7 @@
                         <div>
                             <div style="font-size: 11px; text-transform: uppercase; color: #64748b; font-weight: 600;">Original Session</div>
                             <div style="font-size: 14px; font-weight: 700; color: #1e40af; display: flex; align-items: center; gap: 5px;">
-                                <i class="fas fa-sun"></i> Morning: ${booking.slot_time}
+                                ${booking.is_morning ? '<i class="fas fa-sun"></i>' : '<i class="fas fa-clock"></i>'} ${booking.session_name || (booking.is_morning ? 'Morning' : 'Afternoon')}: ${booking.slot_time}
                             </div>
                         </div>
                     </div>
@@ -3830,7 +3833,7 @@
             if (!slots.length) {
                 container.innerHTML = `
                     <div style="grid-column: 1/-1; padding: 30px; text-align: center; color: #64748b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;">
-                        No afternoon slots found in system configuration.
+                        No eligible remaining slots found in system configuration.
                     </div>
                 `;
                 return;
@@ -3873,7 +3876,7 @@
 
                 let unavailMsg = '';
                 if (!s.is_feasible) {
-                    const reason = !s.room_available ? 'No treatment room available' : 'Therapists unavailable';
+                    const reason = s.unavailable_reason || (!s.room_available ? (s.room_reason || 'No treatment room available') : 'Therapists unavailable');
                     unavailMsg = `
                         <div style="font-size: 11px; color: #dc2626; font-weight: 600; display: flex; align-items: center; gap: 4px; margin-top: 4px;">
                             <i class="fas fa-ban"></i> Slot Unavailable: ${reason}
@@ -3882,6 +3885,10 @@
                 }
 
                 const clickAttr = s.is_feasible ? `onclick="selectAfternoonSlot(${s.slot_id})"` : '';
+                const slotSessionLabel = s.session_name || (s.is_morning ? 'Morning' : 'Afternoon');
+                const slotSessionPill = s.is_morning
+                    ? `<span style="background: #dbeafe; color: #1e40af; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;">${slotSessionLabel}</span>`
+                    : `<span style="background: #fef3c7; color: #92400e; padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;">${slotSessionLabel}</span>`;
 
                 html += `
                     <div class="${cardClass}" id="pem-slot-${s.slot_id}" ${clickAttr}>
@@ -3890,6 +3897,7 @@
                             <div style="font-size: 17px; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 6px;">
                                 <i class="far fa-clock" style="color: ${isMax ? '#10b981' : '#e11d48'}; font-size: 15px;"></i>
                                 ${s.slot_time}
+                                ${slotSessionPill}
                             </div>
                             <div style="font-size: 12px; font-weight: 600; color: #0284c7; display: flex; align-items: center; gap: 4px;">
                                 <i class="fas fa-door-open"></i> Rm: ${s.room_no}
@@ -3968,7 +3976,7 @@
                 return;
             }
             if (!selectedAfternoonSlot) {
-                alert('Please select an afternoon slot.');
+                alert('Please select a target time slot.');
                 return;
             }
 
@@ -3984,7 +3992,9 @@
                 if (reasonError) reasonError.style.display = 'none';
             }
 
-            const confirmMsg = `Confirm emergency reschedule for ${selectedPatientBooking.patient_name}?\n\n• From: Morning (${selectedPatientBooking.slot_time})\n• To: Afternoon (${selectedAfternoonSlot.slot_time})\n• Room: ${selectedAfternoonSlot.room_no}\n• Original Therapists Retained: ${selectedAfternoonSlot.match_count}\n• Reason: ${reason}`;
+            const fromSession = selectedPatientBooking.session_name || (selectedPatientBooking.is_morning ? 'Morning' : 'Afternoon');
+            const toSession = selectedAfternoonSlot.session_name || (selectedAfternoonSlot.is_morning ? 'Morning' : 'Afternoon');
+            const confirmMsg = `Confirm emergency reschedule for ${selectedPatientBooking.patient_name}?\n\n• From: ${fromSession} (${selectedPatientBooking.slot_time})\n• To: ${toSession} (${selectedAfternoonSlot.slot_time})\n• Room: ${selectedAfternoonSlot.room_no}\n• Original Therapists Retained: ${selectedAfternoonSlot.match_count}\n• Reason: ${reason}`;
             if (!confirm(confirmMsg)) {
                 return;
             }
