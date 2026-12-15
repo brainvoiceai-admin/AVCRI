@@ -99,6 +99,16 @@ function updateScheduleButtonsState() {
             finalScheduleBtn.classList.add('btn-primary');
         }
     }
+
+    const checkConflictsBtn = document.getElementById('check-conflicts-btn');
+    if (checkConflictsBtn) {
+        checkConflictsBtn.disabled = !!allocationInProgress;
+        if (allocationInProgress) {
+            checkConflictsBtn.setAttribute('disabled', 'disabled');
+        } else {
+            checkConflictsBtn.removeAttribute('disabled');
+        }
+    }
 }
 
 function syncScheduledDateOnLoad() {
@@ -185,6 +195,9 @@ function setupEventListeners() {
             updateScheduleButtonsState();
         });
     });
+
+    // Check Conflicts button (standalone in Draft Therapies)
+    _bindClick('check-conflicts-btn', triggerCheckDraftConflicts);
 
     // Final Schedule button
     _bindClick('final-schedule-btn', triggerFinalSchedule);
@@ -1004,15 +1017,38 @@ function clearDraftConflictPanel() {
     applyConflictFlagsToDraftTables(null);
 }
 
-function checkDraftConflicts(selectedDate) {
+function triggerCheckDraftConflicts() {
+    const selectedDate = document.getElementById('draft-date')?.value || '';
+    if (!selectedDate) {
+        alert('Please select a date first using the date filter');
+        return;
+    }
+    if (allocationInProgress) {
+        return;
+    }
+    checkDraftConflicts(selectedDate, { showEmptyMessage: true });
+}
+
+function checkDraftConflicts(selectedDate, options = {}) {
     if (!selectedDate) {
         clearDraftConflictPanel();
         return Promise.resolve(null);
     }
+
+    const checkBtn = document.getElementById('check-conflicts-btn');
+    const originalBtnHtml = '<span>⚠️</span> Check Conflicts';
+    if (checkBtn) {
+        checkBtn.disabled = true;
+        checkBtn.innerHTML = '<span>⏳</span> Checking...';
+    }
+
     return fetch(`/sheduling/scheduling/api/draft-conflicts/?date=${encodeURIComponent(selectedDate)}`)
         .then(response => response.json())
         .then(data => {
             if (!data || !data.success) {
+                if (options.showEmptyMessage) {
+                    showAlert('error', (data && data.error) || 'Failed to check draft conflicts');
+                }
                 return null;
             }
             const activeDate = document.getElementById('draft-date')?.value || '';
@@ -1020,7 +1056,7 @@ function checkDraftConflicts(selectedDate) {
                 return data;
             }
             currentDraftConflictReport = data;
-            renderDraftConflictPanel(data);
+            renderDraftConflictPanel(data, options);
             applyConflictFlagsToDraftTables(data);
             const reviewModal = document.getElementById('draftConflictReviewModal');
             if (reviewModal && reviewModal.style.display === 'flex') {
@@ -1030,7 +1066,16 @@ function checkDraftConflicts(selectedDate) {
         })
         .catch(err => {
             console.error('Error checking draft conflicts:', err);
+            if (options.showEmptyMessage) {
+                showAlert('error', 'Error checking draft conflicts: ' + (err && err.message ? err.message : 'Unknown error'));
+            }
             return null;
+        })
+        .finally(() => {
+            if (checkBtn) {
+                checkBtn.disabled = !!allocationInProgress;
+                checkBtn.innerHTML = originalBtnHtml;
+            }
         });
 }
 
@@ -1147,11 +1192,28 @@ function toggleDraftConflictDetails() {
     }
 }
 
-function renderDraftConflictPanel(report) {
+function renderDraftConflictPanel(report, options = {}) {
     const panel = document.getElementById('draft-conflict-panel');
     if (!panel) return;
 
     if (!report || !report.total_draft_count) {
+        if (options.showEmptyMessage && report && report.date) {
+            const formattedDate = formatDateDMYForDraftPdf(report.date);
+            panel.className = 'draft-conflict-panel status-clear';
+            panel.style.display = 'block';
+            panel.innerHTML = `
+                <div class="draft-conflict-clear-bar">
+                    <div class="draft-conflict-clear-left">
+                        <span class="draft-conflict-clear-icon">✓</span>
+                        <div>
+                            <strong>No Draft Therapies</strong> — There are no draft treatments for ${escapeHtml(formattedDate)} to check.
+                        </div>
+                    </div>
+                    <button type="button" class="btn btn-outline btn-small" onclick="clearDraftConflictPanel()">Dismiss</button>
+                </div>
+            `;
+            return;
+        }
         panel.style.display = 'none';
         panel.innerHTML = '';
         return;
@@ -1477,32 +1539,7 @@ function triggerFinalSchedule() {
         return;
     }
 
-    const finalScheduleBtn = document.getElementById('final-schedule-btn');
-    if (finalScheduleBtn) {
-        finalScheduleBtn.disabled = true;
-        finalScheduleBtn.innerHTML = '<span>⏳</span> Checking Conflicts...';
-    }
-
-    fetch(`/sheduling/scheduling/api/draft-conflicts/?date=${encodeURIComponent(selectedDate)}`)
-        .then(response => response.json())
-        .then(report => {
-            updateScheduleButtonsState();
-            if (report && report.success) {
-                currentDraftConflictReport = report;
-                renderDraftConflictPanel(report);
-                applyConflictFlagsToDraftTables(report);
-                if (report.has_conflicts) {
-                    openDraftConflictReviewModal(report);
-                    return;
-                }
-            }
-            confirmAndRunFinalSchedule(selectedDate);
-        })
-        .catch(err => {
-            console.error('Pre-schedule conflict check failed, falling back to confirm:', err);
-            updateScheduleButtonsState();
-            confirmAndRunFinalSchedule(selectedDate);
-        });
+    confirmAndRunFinalSchedule(selectedDate);
 }
 
 function confirmAndRunFinalSchedule(selectedDate) {

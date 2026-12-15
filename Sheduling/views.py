@@ -9524,6 +9524,19 @@ def update_patient_vip_status_api(request):
 # Patient Emergency Reschedule (Fever Patients) APIs
 # =============================================================================
 
+def _is_hard_or_special_therapy(alloc, req=None):
+    """Return True when the therapy belongs to the Hard or Special category."""
+    from allocation_engine.rules.hard_treatment import is_hard_treatment
+    category = req.get('therapy_category') if isinstance(req, dict) else None
+    if str(category or '').strip().lower() in ('hard', 'special'):
+        return True
+    return is_hard_treatment(
+        therapy_obj=alloc,
+        therapy_name=getattr(alloc, 'therapy_name', None) if alloc else None,
+        therapy_code=getattr(alloc, 'therapy_code', None) if alloc else None,
+        category=category,
+    )
+
 @csrf_exempt
 @api_access_required
 def patient_emergency_filter_treatments_api(request):
@@ -9763,11 +9776,16 @@ def patient_emergency_afternoon_slots_api(request):
             getattr(pat, 'pat_age', None)
         )
 
-        # Query all active afternoon slots (slot_time >= 13:00)
+        # Query all active afternoon slots (slot_time >= 13:00), excluding 11:30 / 17:30 for Hard/Special treatments
         afternoon_slots_qs = SlotMaster.objects.filter(
             is_active=True,
             slot_time__gte=time(13, 0)
-        ).order_by('slot_time')
+        )
+        if _is_hard_or_special_therapy(alloc, req):
+            afternoon_slots_qs = afternoon_slots_qs.exclude(
+                slot_time__in=[time(11, 30), time(17, 30)]
+            )
+        afternoon_slots_qs = afternoon_slots_qs.order_by('slot_time')
 
         omitted_ids, omitted_codes_lower = _get_booking_omitted_therapist_sets(booking, alloc)
 
@@ -10031,6 +10049,10 @@ def patient_emergency_confirm_reschedule_api(request):
             })
 
         req = therapist_requirements(alloc)
+        if _is_hard_or_special_therapy(alloc, req) and target_slot.slot_time in (time(11, 30), time(17, 30)):
+            return JsonResponse({
+                'error': 'Hard/Special treatments cannot be rescheduled to 11:30 AM or 5:30 PM.'
+            }, status=400)
         total_required = int(req.get('total', len(before_therapists)) or len(before_therapists) or 1)
         needs_room = therapy_needs_room(alloc)
         needs_bath = therapy_needs_bath(alloc)
