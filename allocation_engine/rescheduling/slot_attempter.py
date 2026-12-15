@@ -1335,10 +1335,23 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
             therapist_dict["is_senior"] = True  # Mark senior therapist for UI highlighting
         therapists_for_audit.append(therapist_dict)
 
-    # room allocation if needed (never blindly reuse a stale room from a failed booking)
+    # room allocation if needed (never blindly reuse a stale or ineligible room)
+    alloc_therapy_code = getattr(allocation, 'therapy_code', None)
+    is_wc = bool(
+        getattr(allocation, 'is_wheelchair', False)
+        or (booking and getattr(booking, 'is_wheelchair', False))
+    )
     room_candidate = None if getattr(booking, 'status', None) == 'failed' else getattr(booking, 'room', None)
     if room_candidate:
         if getattr(booking, 'timeslot', None) != canonical_slot:
+            room_candidate = None
+        elif not getattr(room_candidate, 'is_active', True):
+            room_candidate = None
+        elif is_wc and not getattr(room_candidate, 'is_wheelchair_accessible', False):
+            room_candidate = None
+        elif is_steam_therapy_treatment(therapy_name, alloc_therapy_code) and not getattr(room_candidate, 'is_steam_room', False):
+            room_candidate = None
+        elif is_vamanam_treatment(therapy_name, alloc_therapy_code) and not getattr(room_candidate, 'is_vamanam_room', False):
             room_candidate = None
         else:
             from Patient.models import RoomBooking
@@ -1366,15 +1379,12 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
             if rb_conflict.exists() or b_conflict.exists():
                 room_candidate = None
 
+    patient_obj = allocation.patient if allocation and hasattr(allocation, 'patient') else None
     if needs_room_flag and not room_candidate:
         try:
             # Get patient staying room from allocation
-            patient_staying_room = getattr(allocation.patient, 'pat_room_no', None) if allocation and hasattr(allocation, 'patient') else None
-            patient_obj = allocation.patient if allocation and hasattr(allocation, 'patient') else None
-            is_wc = getattr(allocation, 'is_wheelchair', False) if allocation else False
-            if not is_wc and booking:
-                is_wc = getattr(booking, 'is_wheelchair', False)
-            # Pass therapy_name and patient_id for Dhara & Pizichil special handling
+            patient_staying_room = getattr(patient_obj, 'pat_room_no', None) if patient_obj else None
+            # Pass therapy_name, therapy_code and patient_id for Steam/Vamanam/Vasthi/Dhara handling
             room_candidate = allocate_treatment_room(
                 date, 
                 canonical_slot, 
@@ -1384,33 +1394,37 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 patient_staying_room=patient_staying_room,
                 patient=patient_obj,
                 booking_id=booking_id,
-                is_wheelchair=is_wc
+                is_wheelchair=is_wc,
+                therapy_code=alloc_therapy_code,
             )
         except Exception:
             room_candidate = None
 
     if needs_room_flag and not room_candidate:
-        # Build detailed error message based on patient staying room or OP status
+        # Build detailed error message based on therapy restriction, patient staying room, or OP status
         reason = "no_room_available"
-        if getattr(allocation, 'is_wheelchair', False) or (booking and getattr(booking, 'is_wheelchair', False)):
+        if is_wc:
             reason = "no_room_available: No wheelchair accessible treatment room available"
-        elif is_steam_therapy_treatment(therapy_name):
+        elif is_steam_therapy_treatment(therapy_name, alloc_therapy_code):
             steam_rooms = get_steam_therapy_rooms()
-            reason = f"no_room_available: All steam therapy rooms ({', '.join(steam_rooms)}) are not available"
-        elif is_vamanam_treatment(therapy_name):
+            if steam_rooms:
+                reason = f"no_room_available: All steam therapy rooms ({', '.join(steam_rooms)}) are not available"
+            else:
+                reason = "no_room_available: No steam therapy rooms configured in Room Master"
+        elif is_vamanam_treatment(therapy_name, alloc_therapy_code):
             v_rooms = get_vamanam_treatment_rooms()
             if v_rooms:
                 reason = f"no_room_available: All Vamanam treatment rooms ({', '.join(v_rooms)}) are not available"
             else:
                 reason = "no_room_available: No Vamanam treatment rooms configured in Room Master"
         # Check if this is Dhara & Pizhichil and we had an assigned room that's unavailable
-        elif is_dhara_pizhichil_treatment(therapy_name=therapy_name):
+        elif is_dhara_pizhichil_treatment(therapy_name=therapy_name, therapy_code=alloc_therapy_code):
             prev_room = get_dhara_pizhichil_assigned_room(patient_id=patient_id, patient=patient_obj)
             if prev_room:
                 reason = f"previous_room_unavailable: Original Dhara & Pizhichil room {prev_room.room_no} is unavailable at this slot"
             else:
                 reason = "no_room_available: No suitable room available for Dhara & Pizhichil treatment"
-        if allocation and hasattr(allocation, 'patient'):
+        elif allocation and hasattr(allocation, 'patient'):
             patient_staying_room = getattr(allocation.patient, 'pat_room_no', None)
             if patient_staying_room:
                 staying_room_upper = str(patient_staying_room).strip().upper()
@@ -1616,7 +1630,7 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
             if create_bookings:
                 try:
                     booking.timeslot = canonical_slot
-                    booking.room = room_candidate or booking.room
+                    booking.room = room_candidate if needs_room_flag else (room_candidate or booking.room)
                     booking.save(update_fields=['timeslot', 'room', 'updated_at'])
                 except Exception as e:
                     print(f"[ERROR Reschedule] Failed to update booking {booking_id}: {e}")

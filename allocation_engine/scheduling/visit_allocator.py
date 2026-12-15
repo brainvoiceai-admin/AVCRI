@@ -1797,7 +1797,6 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
 
         alloc_therapy_code = getattr(allocation, 'therapy_code', None)
         if needs_room_flag and room_candidate:
-            from allocation_engine.rules import is_steam_therapy_treatment, is_vamanam_treatment
             if getattr(booking, 'status', None) == 'failed':
                 room_candidate = None
             elif not getattr(room_candidate, 'is_active', True):
@@ -1821,18 +1820,21 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     patient=allocation.patient if allocation and hasattr(allocation, 'patient') else None,
                     is_wheelchair=is_wc,
                     booking_id=booking_id,
+                    therapy_code=alloc_therapy_code,
                 )
             except Exception:
                 room_candidate = None
         if needs_room_flag and not room_candidate:
             # Build detailed error message based on patient staying room or OP status
             reason = "no_room_available"
-            from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms, is_vamanam_treatment, get_vamanam_treatment_rooms
             if is_wc:
                 reason = "no_room_available: No wheelchair accessible treatment room available"
             elif is_steam_therapy_treatment(therapy_name, alloc_therapy_code):
                 steam_rooms = get_steam_therapy_rooms()
-                reason = f"no_room_available: All steam therapy rooms ({', '.join(steam_rooms)}) are not available"
+                if steam_rooms:
+                    reason = f"no_room_available: All steam therapy rooms ({', '.join(steam_rooms)}) are not available"
+                else:
+                    reason = "no_room_available: No steam therapy rooms configured in Room Master"
             elif is_vamanam_treatment(therapy_name, alloc_therapy_code):
                 v_rooms = get_vamanam_treatment_rooms()
                 if v_rooms:
@@ -2043,7 +2045,6 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                         )
 
                         if has_room_conflict:
-                            from allocation_engine.rules import is_steam_therapy_treatment, get_steam_therapy_rooms, is_vamanam_treatment, get_vamanam_treatment_rooms
                             from Patient.models import TreatmentRoom
                             if is_steam_therapy_treatment(therapy_name, alloc_therapy_code):
                                 current_room_no = getattr(room_candidate, 'room_no', None)
@@ -2069,7 +2070,9 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                         alt_found = True
                                         break
                                 if not alt_found:
-                                    raise RuntimeError(f"no_room_available: All steam therapy rooms ({', '.join(steam_rooms)}) are booked on {target_date} at {slot_master}")
+                                    if steam_rooms:
+                                        raise RuntimeError(f"no_room_available: All steam therapy rooms ({', '.join(steam_rooms)}) are booked on {target_date} at {slot_master}")
+                                    raise RuntimeError("no_room_available: No steam therapy rooms configured in Room Master")
                             elif is_vamanam_treatment(therapy_name, alloc_therapy_code):
                                 current_room_no = getattr(room_candidate, 'room_no', None)
                                 v_rooms = get_vamanam_treatment_rooms()
@@ -2117,6 +2120,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                     patient=allocation.patient if allocation and hasattr(allocation, 'patient') else None,
                                     is_wheelchair=is_wc,
                                     booking_id=booking_id,
+                                    therapy_code=alloc_therapy_code,
                                 )
                                 if alternative_room and alternative_room != room_candidate:
                                     # Check if alternative room is also booked
@@ -2205,7 +2209,12 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                 patient=allocation.patient if allocation and hasattr(allocation, 'patient') else None,
                                 is_wheelchair=is_wc,
                                 booking_id=None,
+                                therapy_code=alloc_therapy_code,
                             )
+                            if alternative_room and is_steam_therapy_treatment(therapy_name, alloc_therapy_code) and not getattr(alternative_room, 'is_steam_room', False):
+                                alternative_room = None
+                            if alternative_room and is_wc and not getattr(alternative_room, 'is_wheelchair_accessible', False):
+                                alternative_room = None
                             if alternative_room and alternative_room != room_candidate:
                                 _clear_stale_inactive_room_refs(alternative_room)
                                 # Update booking room first

@@ -290,13 +290,20 @@ def _get_candidate_room_pool(ctx, room_map):
             for r_no in sorted(room_map.keys()):
                 if not r_no.upper().startswith("TRC") and r_no not in vamanam_set:
                     candidates.append(r_no)
+            if is_wc:
+                candidates.extend(get_wheelchair_accessible_rooms())
             return "vasthi_cottage", _filter_valid(candidates), f"Vasthi cottage & fallback rooms for {staying_upper}"
 
         mapped = get_treatment_rooms_for_staying_room(pat_room_no)
         if mapped:
-            return "vasthi_staying", _filter_valid(mapped), f"Vasthi staying room mapping for {pat_room_no} ({', '.join(mapped)})"
+            candidates = list(mapped)
+            if is_wc:
+                candidates.extend(get_wheelchair_accessible_rooms())
+            return "vasthi_staying", _filter_valid(candidates), f"Vasthi staying room mapping for {pat_room_no} ({', '.join(mapped)})"
 
         op_vasthi = ["TR-9", "TR-10", "TR-11", "TR-12", "TR-13", "TR-14", "TR-5", "TR-6", "TR-7"]
+        if is_wc:
+            op_vasthi.extend(get_wheelchair_accessible_rooms())
         return "vasthi_op", _filter_valid(op_vasthi, exclude_trc=True), "Vasthi treatment rooms"
 
     # 4. Dhara & Pizhichil strict room continuity
@@ -306,7 +313,7 @@ def _get_candidate_room_pool(ctx, room_map):
             patient=patient,
             allocation=alloc,
         )
-        if assigned:
+        if assigned and not (is_wc and not getattr(assigned, "is_wheelchair_accessible", False)):
             return (
                 "dhara_strict",
                 _filter_valid([assigned.room_no]),
@@ -334,7 +341,13 @@ def _get_candidate_room_pool(ctx, room_map):
             m = re.match(r"CT-?(\d+)", staying_upper)
             if m:
                 trc = f"TRC-{m.group(1)}"
-                return "op_cottage", _filter_valid([trc]), f"Cottage treatment room {trc} for {staying_upper}"
+                candidates = [trc]
+                if is_wc:
+                    candidates.extend(
+                        r for r in get_wheelchair_accessible_rooms()
+                        if not r.upper().startswith("TRC")
+                    )
+                return "op_cottage", _filter_valid(candidates), f"Cottage treatment room {trc} for {staying_upper}"
         op_rooms = [f"TR-{i}" for i in range(1, 17)]
         if is_wc:
             op_rooms.extend(get_wheelchair_accessible_rooms())

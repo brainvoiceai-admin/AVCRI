@@ -78,17 +78,6 @@ const dateInput = document.getElementById('date-filter');
 
             const therapists = filterTherapistsByGrade(rawTherapists);
 
-            statTherapists.textContent = summary.therapist_count || 0;
-            statAssignments.textContent = summary.total_assignments || 0;
-
-            const topDifficulty = Object.entries(summary.difficulty_totals || {})
-                .sort((a, b) => b[1] - a[1])[0];
-            statTopDifficulty.textContent = topDifficulty ? `${topDifficulty[0]} (${topDifficulty[1]})` : '—';
-
-            const topTherapist = therapists && therapists.length ? therapists[0] : null;
-            statTopTherapist.textContent = topTherapist ? topTherapist.therapist_name : '—';
-
-            renderTable(therapists, difficulties);
             // Rebuild difficulty totals from the (possibly filtered) therapists list
             const rebuiltTotals = {};
             (difficulties || []).forEach(diff => {
@@ -98,14 +87,26 @@ const dateInput = document.getElementById('date-filter');
                 }, 0);
             });
 
+            const totalAssignments = (therapists || []).reduce((acc, t) => acc + (t.total || 0), 0);
+            statTherapists.textContent = (therapists || []).length;
+            statAssignments.textContent = totalAssignments;
+
+            const topDifficulty = Object.entries(rebuiltTotals)
+                .filter(([, count]) => count > 0)
+                .sort((a, b) => b[1] - a[1])[0];
+            statTopDifficulty.textContent = topDifficulty ? `${topDifficulty[0]} (${topDifficulty[1]})` : '—';
+
+            const topTherapist = therapists && therapists.length ? therapists[0] : null;
+            statTopTherapist.textContent = topTherapist ? topTherapist.therapist_name : '—';
+
             renderTable(therapists, difficulties);
             renderDifficultySummary(rebuiltTotals);
             renderTherapistChart(therapists, difficulties);
             
-            // Render new treatment scheduling charts
-            if (summary.treatment_scheduling) {
-                renderTreatmentCountsChart(summary.treatment_scheduling.treatment_counts);
-                renderTherapistRequirementsChart(summary.treatment_scheduling.therapist_requirements);
+            // Render treatment scheduling charts
+            if (summary && summary.treatment_scheduling) {
+                renderTreatmentCountsChart(summary.treatment_scheduling.treatment_counts || {});
+                renderTherapistRequirementsChart(summary.treatment_scheduling.therapist_requirements || {});
             }
         }
 
@@ -173,17 +174,26 @@ const dateInput = document.getElementById('date-filter');
             });
 
             const lowerDiffs = difficulties.map(d => d.toLowerCase());
-            const wanted = ['easy', 'medium', 'hard'];
-            const usedDiffs = wanted.filter(w => lowerDiffs.includes(w));
+            const preferredOrder = ['easy', 'medium', 'hard'];
+            const usedDiffs = preferredOrder.filter(w => lowerDiffs.includes(w));
+            // Also include any additional difficulty categories (e.g., Uncategorized, Critical)
+            lowerDiffs.forEach(d => {
+                if (!usedDiffs.includes(d)) {
+                    usedDiffs.push(d);
+                }
+            });
 
-            const datasets = usedDiffs.map((key, idx) => {
-                const colorMap = {
-                    easy: 'rgba(16, 185, 129, 0.7)',
-                    medium: 'rgba(59, 130, 246, 0.7)',
-                    hard: 'rgba(239, 68, 68, 0.7)'
-                };
-                const label = key.charAt(0).toUpperCase() + key.slice(1);
+            const colorMap = {
+                easy: 'rgba(16, 185, 129, 0.7)',
+                medium: 'rgba(59, 130, 246, 0.7)',
+                hard: 'rgba(239, 68, 68, 0.7)',
+                critical: 'rgba(153, 27, 27, 0.75)',
+                uncategorized: 'rgba(107, 114, 128, 0.7)'
+            };
+
+            const datasets = usedDiffs.map((key) => {
                 const realKey = difficulties[lowerDiffs.indexOf(key)];
+                const label = realKey || (key.charAt(0).toUpperCase() + key.slice(1));
                 const data = therapists.map(t => (t.counts && t.counts[realKey]) || 0);
                 return {
                     label,
@@ -320,23 +330,34 @@ const dateInput = document.getElementById('date-filter');
             if (!canvas) return;
 
             const categories = ['Easy', 'Medium', 'Hard'];
+            Object.keys(treatmentCounts || {}).forEach(cat => {
+                if (!categories.includes(cat) && (treatmentCounts[cat] || 0) > 0) {
+                    categories.push(cat);
+                }
+            });
             const counts = categories.map(cat => treatmentCounts[cat] || 0);
+            const bgColorMap = {
+                Easy: 'rgba(16, 185, 129, 0.7)',
+                Medium: 'rgba(59, 130, 246, 0.7)',
+                Hard: 'rgba(239, 68, 68, 0.7)',
+                Critical: 'rgba(153, 27, 27, 0.75)',
+                Uncategorized: 'rgba(107, 114, 128, 0.7)'
+            };
+            const borderColorMap = {
+                Easy: 'rgba(16, 185, 129, 1)',
+                Medium: 'rgba(59, 130, 246, 1)',
+                Hard: 'rgba(239, 68, 68, 1)',
+                Critical: 'rgba(153, 27, 27, 1)',
+                Uncategorized: 'rgba(107, 114, 128, 1)'
+            };
 
             const data = {
                 labels: categories,
                 datasets: [{
                     label: 'Scheduled Treatments',
                     data: counts,
-                    backgroundColor: [
-                        'rgba(16, 185, 129, 0.7)',   // Green for Easy
-                        'rgba(59, 130, 246, 0.7)',   // Blue for Medium
-                        'rgba(239, 68, 68, 0.7)'     // Red for Hard
-                    ],
-                    borderColor: [
-                        'rgba(16, 185, 129, 1)',
-                        'rgba(59, 130, 246, 1)',
-                        'rgba(239, 68, 68, 1)'
-                    ],
+                    backgroundColor: categories.map(cat => bgColorMap[cat] || 'rgba(107, 114, 128, 0.7)'),
+                    borderColor: categories.map(cat => borderColorMap[cat] || 'rgba(107, 114, 128, 1)'),
                     borderWidth: 2
                 }]
             };
@@ -389,18 +410,34 @@ const dateInput = document.getElementById('date-filter');
             if (!canvas) return;
 
             const categories = ['Easy', 'Medium', 'Hard'];
+            Object.keys(therapistRequirements || {}).forEach(cat => {
+                if (!categories.includes(cat)) {
+                    const req = therapistRequirements[cat] || {};
+                    const catSum = (req.super_senior || 0) + (req.senior || 0) + (req.junior || 0) + (req.trainee || 0) + (req.additional || 0);
+                    if (catSum > 0) {
+                        categories.push(cat);
+                    }
+                }
+            });
+
+            const hasAdditional = categories.some(cat => ((therapistRequirements[cat] || {}).additional || 0) > 0);
             const grades = ['super_senior', 'senior', 'junior', 'trainee'];
+            if (hasAdditional) {
+                grades.push('additional');
+            }
             const gradeLabels = {
                 'super_senior': 'Super Senior',
                 'senior': 'Senior',
                 'junior': 'Junior',
-                'trainee': 'Trainee'
+                'trainee': 'Trainee',
+                'additional': 'Additional / Bathing'
             };
             const gradeColors = {
                 'super_senior': 'rgba(139, 92, 246, 0.7)',  // Purple
                 'senior': 'rgba(236, 72, 153, 0.7)',        // Pink
                 'junior': 'rgba(251, 191, 36, 0.7)',        // Yellow
-                'trainee': 'rgba(34, 197, 94, 0.7)'        // Green
+                'trainee': 'rgba(34, 197, 94, 0.7)',        // Green
+                'additional': 'rgba(20, 184, 166, 0.7)'     // Teal
             };
 
             const datasets = grades.map(grade => {

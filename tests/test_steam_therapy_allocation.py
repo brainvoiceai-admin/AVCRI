@@ -996,3 +996,320 @@ class TestSteamTherapySCHReq058Scenarios(TestCase):
         self.assertEqual(p1_bks[1].status, "scheduled")
         self.assertEqual(p1_bks[1].room.room_no, "TR-12")
 
+
+@pytest.mark.django_db(transaction=True)
+class TestCottageSteamTherapyStrictRoomEnforcement(TestCase):
+    """
+    Regression tests ensuring Steam Therapy (is_steam_therapy=True in TherapyMaster)
+    is strictly allocated ONLY to active designated Steam Rooms (never TRC-* cottage rooms
+    or non-steam rooms) across scheduling, therapy edits, and rescheduling.
+    """
+
+    def setUp(self):
+        from django.contrib.auth import get_user_model
+        from django.test import RequestFactory
+        from Patient.models import Therapist as PatientTherapist
+
+        self.rf = RequestFactory()
+        User = get_user_model()
+        self.user, _ = User.objects.get_or_create(
+            username="cottage_steam_admin",
+            defaults={"is_superuser": True, "is_staff": True, "role": "super_admin"},
+        )
+        self.user.role = "super_admin"
+        self.user.is_superuser = True
+        self.user.save()
+        self.user.has_module_access = lambda mod: True
+
+        TreatmentRoom.objects.filter(is_steam_room=True).update(is_steam_room=False)
+
+        self.target_date = date(2099, 12, 10)
+
+        self.slot_0830, _ = SlotMaster.objects.get_or_create(
+            slot_number=451,
+            defaults={"slot_time": time(8, 30), "slot_name": "08:30 AM", "is_active": True},
+        )
+        self.slot_0830.slot_time = time(8, 30)
+        self.slot_0830.is_active = True
+        self.slot_0830.save(update_fields=["slot_time", "is_active"])
+
+        self.slot_1000, _ = SlotMaster.objects.get_or_create(
+            slot_number=452,
+            defaults={"slot_time": time(10, 0), "slot_name": "10:00 AM", "is_active": True},
+        )
+        self.slot_1000.slot_time = time(10, 0)
+        self.slot_1000.is_active = True
+        self.slot_1000.save(update_fields=["slot_time", "is_active"])
+
+        def _mk_room(room_no, *, steam=False, active=True):
+            rn, _ = RoomName.objects.get_or_create(name=f"Room {room_no}", defaults={"is_active": True})
+            obj, _ = TreatmentRoom.objects.get_or_create(
+                room_no=room_no,
+                defaults={"room_name": rn, "floor": "1", "is_active": active, "is_steam_room": steam},
+            )
+            obj.is_steam_room = steam
+            obj.is_active = active
+            obj.save()
+            return obj
+
+        self.trc6 = _mk_room("TRC-6", steam=False, active=True)
+        self.tr12 = _mk_room("TR-12", steam=True, active=True)
+        self.tr9 = _mk_room("TR-9", steam=True, active=True)
+
+        self.grade_sr, _ = TherapistGrade.objects.get_or_create(
+            name="Senior Therapist",
+            defaults={"display_order": 2, "is_active": True},
+        )
+        self.therapist = TherapistMaster.objects.create(
+            therapist_code="TH_CT_ST_M1",
+            therapist_name="Cottage Steam Therapist",
+            therapist_gender="Male",
+            therapist_grade=self.grade_sr,
+            employee_code="EMP_CT_ST_M1",
+            is_bathing_therapist=True,
+            is_active=True,
+        )
+        PatientTherapist.objects.get_or_create(
+            therapist_code=self.therapist.therapist_code,
+            defaults={
+                "therapist_name": self.therapist.therapist_name,
+                "therapist_grade": "Senior Therapist",
+                "is_bathing_therapist": True,
+            },
+        )
+
+        self.regular_therapy = TherapyMaster.objects.create(
+            therapy_code="THEB_CT_REG",
+            therapy_name="Cottage Regular Abhyangam",
+            therapy_category="Medium",
+            therapy_duration="45 mins",
+            bathing_required="No",
+            treatment_room_required="Yes",
+            cost_of_therapy=1000,
+            patient_type="IP",
+            is_steam_therapy=False,
+            no_of_senior_therapist=1,
+            total_no_of_therapist=1,
+            is_active=True,
+        )
+        self.steam_therapy = TherapyMaster.objects.create(
+            therapy_code="THEB_CT_STM",
+            therapy_name="Cottage Abhyangam & Steam",
+            therapy_category="Medium",
+            therapy_duration="45 mins",
+            bathing_required="No",
+            treatment_room_required="Yes",
+            cost_of_therapy=1200,
+            patient_type="IP",
+            is_steam_therapy=True,
+            no_of_senior_therapist=1,
+            total_no_of_therapist=1,
+            is_active=True,
+        )
+
+        self.cottage_patient = PatientSnapshot.objects.create(
+            pat_reg_no="699006",
+            pat_name="Cottage Patient CT6",
+            pat_sex="Male",
+            pat_age="42",
+            pat_room_no="CT-6",
+        )
+
+    def test_cottage_patient_steam_gets_steam_room_not_trc6_even_with_name_drift(self):
+        """
+        Cottage patient (CT-6) with Steam Therapy whose allocation therapy_name drifted slightly
+        from TherapyMaster.therapy_name still gets TR-12 (via therapy_code), never TRC-6.
+        """
+        alloc = TherapyAllocation.objects.create(
+            patient=self.cottage_patient,
+            therapy_code=self.steam_therapy.therapy_code,
+            therapy_name="Cottage Abhyangam & Steam (Edited Label)",
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_0830,
+            status="draft",
+        )
+        bk = Booking.objects.create(
+            allocation=alloc,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            status="draft",
+            snapshot_therapy_name=alloc.therapy_name,
+        )
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks = expand_therapies_for_visit(alloc.id, self.target_date.isoformat(), create_bookings=True)
+
+        self.assertEqual(tasks[0]["status"], "BOOKED", f"Unexpected failure: {tasks[0]}")
+        bk.refresh_from_db()
+        self.assertEqual(bk.status, "scheduled")
+        self.assertIsNotNone(bk.room)
+        self.assertEqual(bk.room.room_no, "TR-12")
+        self.assertTrue(bk.room.is_steam_room)
+
+    def test_cottage_patient_editing_regular_to_steam_clears_trc6_and_assigns_steam_room(self):
+        """
+        When a Cottage patient's regular therapy (scheduled in TRC-6) is edited to a Steam Therapy
+        via update_therapy (even without therapy_code in payload), therapy_code is synced, TRC-6 is
+        cleared, and the booking is re-allocated to designated Steam Room TR-12.
+        """
+        import json
+        from Sheduling.models import FinalScheduleRun
+        from Sheduling.views import therapy_entry
+
+        FinalScheduleRun.objects.get_or_create(run_date=self.target_date, defaults={"status": "success"})
+
+        # Step 1: Allocate regular therapy -> scheduled in cottage room TRC-6
+        alloc = TherapyAllocation.objects.create(
+            patient=self.cottage_patient,
+            therapy_code=self.regular_therapy.therapy_code,
+            therapy_name=self.regular_therapy.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_0830,
+            status="draft",
+        )
+        bk_reg = Booking.objects.create(
+            allocation=alloc,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            status="draft",
+            snapshot_therapy_name=self.regular_therapy.therapy_name,
+        )
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks_reg = expand_therapies_for_visit(alloc.id, self.target_date.isoformat(), create_bookings=True)
+        self.assertEqual(tasks_reg[0]["status"], "BOOKED")
+        bk_reg.refresh_from_db()
+        self.assertEqual(bk_reg.room.room_no, "TRC-6")
+
+        # Also verify stale-code detection helper directly
+        self.assertTrue(
+            is_steam_therapy_treatment(
+                therapy_name=self.steam_therapy.therapy_name,
+                therapy_code=self.regular_therapy.therapy_code,
+            )
+        )
+
+        # Step 2: Edit therapy_name to Steam Therapy WITHOUT sending therapy_code
+        upd_req = self.rf.post(
+            "/sheduling/therapy-entry/?action=update_therapy",
+            data=json.dumps({
+                "allocation_id": alloc.id,
+                "therapy_name": self.steam_therapy.therapy_name,
+                "slot": "08:30",
+                "from_date": self.target_date.isoformat(),
+                "to_date": self.target_date.isoformat(),
+            }),
+            content_type="application/json",
+        )
+        upd_req.user = self.user
+        with patch("final_allocation.is_patient_active", return_value=True):
+            upd_resp = therapy_entry(upd_req)
+        self.assertEqual(upd_resp.status_code, 200, upd_resp.content.decode("utf-8"))
+
+        alloc.refresh_from_db()
+        self.assertEqual(alloc.therapy_code, self.steam_therapy.therapy_code)
+
+        bk_after = Booking.objects.get(allocation=alloc, date=self.target_date)
+        self.assertEqual(bk_after.status, "scheduled")
+        self.assertIsNotNone(bk_after.room)
+        self.assertEqual(bk_after.room.room_no, "TR-12")
+        self.assertTrue(bk_after.room.is_steam_room)
+
+    def test_reschedule_rejects_stale_trc6_and_preserves_steam_failure_reason(self):
+        """
+        In rescheduling (slot_attempter):
+        1. A Steam booking with a stale non-Steam room (TRC-6) must NOT reuse TRC-6; it moves to TR-12.
+        2. When all Steam rooms (TR-12, TR-9) are occupied (while TRC-6 is free), rescheduling fails
+           and reports the Steam room failure reason (NOT 'staying room CT-6 (TRC-6)').
+        """
+        from allocation_engine.rescheduling.slot_attempter import attempt_allocate_slot
+        from allocation_engine.core.primitives.therapy_catalog import therapist_requirements
+
+        alloc = TherapyAllocation.objects.create(
+            patient=self.cottage_patient,
+            therapy_code=self.steam_therapy.therapy_code,
+            therapy_name=self.steam_therapy.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_0830,
+            room=self.trc6,
+            status="draft",
+        )
+        bk = Booking.objects.create(
+            allocation=alloc,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            room=self.trc6,
+            status="draft",
+            snapshot_therapy_name=self.steam_therapy.therapy_name,
+        )
+        req = therapist_requirements(alloc)
+
+        # Case 1: TRC-6 pre-attached -> must reject TRC-6 and pick TR-12
+        task_ok, success_ok, _ = attempt_allocate_slot(
+            alloc, bk, self.target_date, self.slot_0830, req,
+            needs_room_flag=True, needs_bath_flag=False,
+            used_slots=[], create_bookings=False, patient_id=self.cottage_patient.id,
+            last_allocation={"therapists": [], "continuity_assigned": {}, "history_checked": True},
+            AllocationAttempt=None,
+        )
+        self.assertTrue(success_ok, f"Expected Steam room allocation, got: {task_ok}")
+        self.assertEqual(task_ok["room_no"], "TR-12")
+
+        # Case 2: Occupy both Steam rooms (TR-12, TR-9) while TRC-6 remains FREE
+        RoomBooking.objects.create(room=self.tr12, date=self.target_date, time_slot=self.slot_0830, status="BOOKED")
+        RoomBooking.objects.create(room=self.tr9, date=self.target_date, time_slot=self.slot_0830, status="BOOKED")
+
+        task_fail, success_fail, reason_fail = attempt_allocate_slot(
+            alloc, bk, self.target_date, self.slot_0830, req,
+            needs_room_flag=True, needs_bath_flag=False,
+            used_slots=[], create_bookings=False, patient_id=self.cottage_patient.id,
+            last_allocation={"therapists": [], "continuity_assigned": {}, "history_checked": True},
+            AllocationAttempt=None,
+        )
+        self.assertFalse(success_fail)
+        self.assertIsNone(task_fail["room_no"])
+        self.assertIn("steam", reason_fail.lower())
+        self.assertNotIn("TRC-6", reason_fail)
+
+    def test_no_active_steam_rooms_configured_never_falls_back_to_trc6_or_non_steam(self):
+        """
+        If all rooms have is_steam_room=False in Room Master, Steam Therapy for a Cottage patient
+        must fail cleanly and NEVER fall back to TRC-6 or non-Steam TR-12/TR-9.
+        """
+        TreatmentRoom.objects.filter(is_steam_room=True).update(is_steam_room=False)
+        self.assertEqual(get_steam_therapy_rooms(), [])
+
+        alloc = TherapyAllocation.objects.create(
+            patient=self.cottage_patient,
+            therapy_code=self.steam_therapy.therapy_code,
+            therapy_name=self.steam_therapy.therapy_name,
+            from_date=self.target_date,
+            to_date=self.target_date,
+            days=1,
+            timeslot=self.slot_0830,
+            status="draft",
+        )
+        bk = Booking.objects.create(
+            allocation=alloc,
+            date=self.target_date,
+            timeslot=self.slot_0830,
+            status="draft",
+            snapshot_therapy_name=self.steam_therapy.therapy_name,
+        )
+
+        with patch("final_allocation.is_patient_active", return_value=True):
+            tasks = expand_therapies_for_visit(alloc.id, self.target_date.isoformat(), create_bookings=True)
+
+        self.assertEqual(tasks[0]["status"], "FAILED")
+        self.assertIsNone(tasks[0]["room_no"])
+        self.assertIn("no steam therapy rooms configured", tasks[0]["reason"].lower())
+        bk.refresh_from_db()
+        self.assertEqual(bk.status, "failed")
+        self.assertIsNone(bk.room)
+
+

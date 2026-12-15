@@ -1341,6 +1341,7 @@ def therapy_entry(request):
 
                 # capture old state
                 old_name = allocation.therapy_name
+                old_code = allocation.therapy_code
                 old_slot = allocation.timeslot  # keep full object so we can cancel old-slot bookings
                 old_slot_id = getattr(allocation.timeslot, 'id', None)
                 old_from_date = allocation.from_date
@@ -1474,9 +1475,26 @@ def therapy_entry(request):
                     allocation.timeslot = new_timeslot
                 
                 # Check if therapy code changed (might indicate nurse treatment change)
-                if 'therapy_code' in payload:
-                    allocation.therapy_code = payload['therapy_code']
-                    therapy_name_changed = True  # Assume change if code changed
+                if 'therapy_code' in payload and payload.get('therapy_code'):
+                    new_code_val = str(payload['therapy_code']).strip()
+                    if allocation.therapy_code != new_code_val:
+                        allocation.therapy_code = new_code_val
+                        therapy_name_changed = True
+                elif therapy_name_changed and allocation.therapy_name:
+                    # Sync therapy_code from TherapyMaster when therapy_name changed without therapy_code
+                    try:
+                        from masters.models import TherapyMaster as _TMUpd
+                        _matched_tm = (
+                            _TMUpd.objects.filter(therapy_name__iexact=str(allocation.therapy_name).strip(), is_active=True).order_by('id').first()
+                            or _TMUpd.objects.filter(therapy_name__iexact=str(allocation.therapy_name).strip()).order_by('id').first()
+                        )
+                        if _matched_tm and _matched_tm.therapy_code:
+                            allocation.therapy_code = _matched_tm.therapy_code
+                    except Exception:
+                        pass
+                if therapy_name_changed or (allocation.therapy_code != old_code):
+                    # Clear stale allocation-level room (e.g. TRC-* when changing to a Steam/Vamanam therapy)
+                    allocation.room = None
 
                 # Handle date range changes (not just extensions)
                 new_from_date = parse_date(payload.get('from_date') or '') if payload.get('from_date') else None
@@ -1557,6 +1575,7 @@ def therapy_entry(request):
                     expand_therapies_for_visit = None
 
                 name_changed = ('therapy_name' in payload) and (allocation.therapy_name != old_name)
+                code_changed = (allocation.therapy_code != old_code)
                 slot_changed = (new_timeslot is not None) and (getattr(new_timeslot, 'id', None) != old_slot_id)
                 wheelchair_or_bathing_changed = (
                     (bool(getattr(allocation, 'is_wheelchair', False)) != old_is_wheelchair)
@@ -1569,7 +1588,7 @@ def therapy_entry(request):
                 date_change_failed_reasons = []
 
                 # Process re-allocation for dates where name/slot/items/wheelchair/bathing count changed
-                if (name_changed or slot_changed or items_changed or wheelchair_or_bathing_changed) and FinalScheduleRun and expand_therapies_for_visit:
+                if (name_changed or code_changed or slot_changed or items_changed or wheelchair_or_bathing_changed) and FinalScheduleRun and expand_therapies_for_visit:
                     # Only process dates >= first_editable_date (today and future; past dates are locked).
                     start_date_for_realloc = allocation.from_date if allocation.from_date >= first_editable_date else first_editable_date
 
@@ -1753,7 +1772,7 @@ def therapy_entry(request):
 
                 # Create draft bookings for any dates in the new range that don't have bookings.
                 # Do not create for locked past dates (< today).
-                if dates_changed or (name_changed or slot_changed):
+                if dates_changed or (name_changed or code_changed or slot_changed):
                     for d in daterange(allocation.from_date, allocation.to_date):
                         if d <= lock_upto_date:
                             continue
@@ -2153,6 +2172,12 @@ def therapy_entry(request):
                                         }, status=400)
                             except Exception as st_alloc_err:
                                 print(f"[STEAM ALLOCATE VALIDATION] Error: {st_alloc_err}")
+                            if bool(payload.get('is_wheelchair', False)):
+                                if not getattr(room_obj, 'is_active', False) or not getattr(room_obj, 'is_wheelchair_accessible', False):
+                                    return JsonResponse({
+                                        'error': 'wheelchair_room_required',
+                                        'message': f'Wheelchair patient can only be allocated to an active wheelchair-accessible treatment room. Room {room_obj.room_no} is not wheelchair accessible.',
+                                    }, status=400)
 
                 # therapists optional
                 therapist_codes = payload.get('therapists') or []
@@ -4652,6 +4677,15 @@ def allocate_therapy(request):
                         )
             except Exception as st_err:
                 print(f"[STEAM ALLOCATE VALIDATION] Error: {st_err}")
+            if bool(payload.get("is_wheelchair", False)):
+                if not getattr(room, "is_active", False) or not getattr(room, "is_wheelchair_accessible", False):
+                    return JsonResponse(
+                        {
+                            "error": "wheelchair_room_required",
+                            "message": f"Wheelchair patient can only be allocated to an active wheelchair-accessible treatment room. Room {room.room_no} is not wheelchair accessible.",
+                        },
+                        status=400,
+                    )
 
     # therapists: optional list of therapist_codes that should be assigned for every date
     # Skip therapist allocation for nurse treatments (already checked above)
@@ -6301,6 +6335,8 @@ def get_therapy_data_api(request):
                     booking_query['status'] = 'scheduled'
                 elif status_filter == 'failed':
                     booking_query['status'] = 'failed'
+                elif status_filter == 'completed':
+                    booking_query['status__in'] = ['completed', 'in_progress']
                 # If status_filter is 'all', we'll get all statuses
                 
                 if patient_name_filter:
@@ -6338,6 +6374,9 @@ def get_therapy_data_api(request):
                     else:
                         base_bookings_qs = base_bookings_qs.none()
                 
+                if status_filter in ('draft', 'scheduled', 'allocated', 'failed', 'completed'):
+                    base_bookings_qs = base_bookings_qs.exclude(allocation__status='cancelled')
+
                 if status_filter in ('failed', 'all'):
                     base_bookings_qs = base_bookings_qs.exclude(failure_reason='Patient Inactive')
                 
@@ -6350,7 +6389,7 @@ def get_therapy_data_api(request):
                 
                 # Hide inactive patient treatments in active views (draft, scheduled, allocated).
                 # Use bulk active check (`get_active_patient_status_map`) unless `is_patient_active` is mocked.
-                if status_filter in ('draft', 'scheduled', 'allocated') and bookings:
+                if status_filter in ('draft', 'scheduled', 'allocated', 'completed') and bookings:
                     try:
                         from final_allocation import is_patient_active
                         from allocation_engine.core.primitives.patient_utils import get_active_patient_status_map
@@ -6388,6 +6427,7 @@ def get_therapy_data_api(request):
                 
                 from .nurse_allocation import is_nurse_treatment
                 from reshedule import therapist_requirements
+                from allocation_engine.core.primitives.patient_utils import resolve_desired_gender, parse_patient_age
                 from Patient.models import TherapistBooking, RoomBooking
                 from masters.models import TherapistMaster
 
@@ -6448,7 +6488,7 @@ def get_therapy_data_api(request):
                     # therapy scheduling *lists* (scheduled/failed), but we still need
                     # them for the prescription PDF which uses status=allocated.
                     is_nurse = is_nurse_treatment(booking.allocation.therapy_code, booking.allocation.therapy_name)
-                    therapy_req = therapist_requirements(booking.allocation)
+                    therapy_req = therapist_requirements(booking)
                     
                     # Exclude zero-therapist therapies (not nurse treatments) from scheduled/failed views
                     # Keep them for 'allocated' status (used by prescription PDF) and 'draft'/'all'
@@ -6612,6 +6652,15 @@ def get_therapy_data_api(request):
                     # Determine if rescheduled from precomputed map
                     is_rescheduled = resched_map.get(booking.id, False)
 
+                    pat_sex_str = (booking.allocation.patient.pat_sex or '').strip()
+                    pat_age_str = (getattr(booking.allocation.patient, 'pat_age', None) or '').strip()
+                    pat_age_num = parse_patient_age(pat_age_str)
+                    if pat_sex_str or (pat_age_num is not None and pat_age_num < 5.0):
+                        req_gender_raw = resolve_desired_gender(pat_sex_str, pat_age_str)
+                        req_therapist_gender = 'Female' if req_gender_raw == 'female' else 'Male'
+                    else:
+                        req_therapist_gender = ''
+
                     item = {
                         'id': booking.allocation.id,
                         'is_rescheduled': is_rescheduled,
@@ -6619,7 +6668,9 @@ def get_therapy_data_api(request):
                         'booking_id': booking.id,
                         'patient_name': booking.allocation.patient.pat_name,
                         'patient_reg_no': booking.allocation.patient.pat_reg_no,
-                        'patient_sex': (booking.allocation.patient.pat_sex or '').strip(),
+                        'patient_sex': pat_sex_str,
+                        'patient_age': pat_age_str,
+                        'required_therapist_gender': req_therapist_gender,
                         'therapy_name': booking.allocation.therapy_name,
                         'therapy_code': booking.allocation.therapy_code,
                         'date': booking.date.isoformat(),

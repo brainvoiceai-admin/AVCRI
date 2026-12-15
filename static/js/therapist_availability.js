@@ -3,8 +3,8 @@
 
     // Initialize the dashboard
     document.addEventListener('DOMContentLoaded', function() {
-      // Set today's date as default
-      const today = new Date().toISOString().split('T')[0];
+      // Set today's local date as default (avoid UTC toISOString() date shift)
+      const today = getLocalISODate(0);
       document.getElementById('date').value = today;
       document.getElementById('leaveDate').value = today;
       
@@ -17,16 +17,7 @@
         });
       }
 
-      // Render summary immediately using fallback time slots so the UI doesn't stay
-      // stuck on "Generating..." while time-slots API call is slow/hanging.
-      try {
-        populateDefaultTimeSlots();
-      } catch (e) {
-        // Non-fatal if #time select is missing on some builds.
-      }
-      generateTherapistAvailabilitySummary();
-
-      // Then load real time slots and re-generate to reflect correct slot list.
+      // Load actual time slots first, then generate the summary once.
       loadTimeSlots().then(function () {
         generateTherapistAvailabilitySummary();
       });
@@ -80,13 +71,17 @@
       `;
     }
 
-    function getTomorrowISODate() {
+    function getLocalISODate(offsetDays = 0) {
       const t = new Date();
-      t.setDate(t.getDate() + 1);
+      t.setDate(t.getDate() + offsetDays);
       const y = t.getFullYear();
       const m = String(t.getMonth() + 1).padStart(2, '0');
       const d = String(t.getDate()).padStart(2, '0');
       return `${y}-${m}-${d}`;
+    }
+
+    function getTomorrowISODate() {
+      return getLocalISODate(1);
     }
 
     function normalizeRequiredSex(sexVal) {
@@ -95,6 +90,26 @@
       if (x.startsWith('F')) return 'Female';
       if (x.startsWith('M')) return 'Male';
       return 'Other';
+    }
+
+    function resolveRequiredTherapistGender(item) {
+      if (!item) return 'Other';
+      const backendGender = normalizeRequiredSex(item.required_therapist_gender);
+      if (backendGender === 'Female' || backendGender === 'Male') {
+        return backendGender;
+      }
+      // Fallback matching scheduler rule: children below age 5 -> Female therapist
+      const ageRaw = item.patient_age !== null && typeof item.patient_age !== 'undefined'
+        ? String(item.patient_age).trim()
+        : '';
+      const ageMatch = ageRaw.match(/(\d+(?:\.\d+)?)/);
+      if (ageMatch) {
+        const ageNum = parseFloat(ageMatch[1]);
+        if (Number.isFinite(ageNum) && ageNum < 5) {
+          return 'Female';
+        }
+      }
+      return normalizeRequiredSex(item.patient_sex);
     }
 
     function isNurseTreatmentFlag(item) {
@@ -126,11 +141,33 @@
     }
 
     async function fetchTherapistRequiredBySlot(dateIso) {
-      // "Required" should come from therapies that have been ENTERED (draft),
-      // not from already scheduled/allocated results.
-      const url = `/sheduling/scheduling/api/therapy-data/?status=draft&date=${encodeURIComponent(dateIso)}`;
-      const json = await fetchJsonWithTimeout(url, 60000);
-      const rows = (json && json.success && Array.isArray(json.data)) ? json.data : [];
+      // Include all active demand for the date: draft (entered), scheduled, failed (unscheduled demand),
+      // and completed/in_progress — deduplicated by booking_id.
+      const statuses = ['draft', 'scheduled', 'failed', 'completed'];
+      const responses = await Promise.all(
+        statuses.map(st =>
+          fetchJsonWithTimeout(
+            `/sheduling/scheduling/api/therapy-data/?status=${encodeURIComponent(st)}&date=${encodeURIComponent(dateIso)}`,
+            60000
+          ).catch(() => ({ success: false, data: [] }))
+        )
+      );
+
+      const seenBookingKeys = new Set();
+      const rows = [];
+      responses.forEach(json => {
+        if (json && json.success && Array.isArray(json.data)) {
+          json.data.forEach(item => {
+            if (!item) return;
+            const key = item.booking_id
+              ? `bk:${item.booking_id}`
+              : `alloc:${item.id || ''}:${item.timeslot || ''}:${item.therapy_code || ''}`;
+            if (seenBookingKeys.has(key)) return;
+            seenBookingKeys.add(key);
+            rows.push(item);
+          });
+        }
+      });
 
       const requiredTotals = { Female: 0, Male: 0 };
       const requiredBySlot = {}; // slotStartTime -> {Female: n, Male: n}
@@ -141,7 +178,7 @@
         const slot = item.timeslot;
         if (!slot) return;
 
-        const sex = normalizeRequiredSex(item.patient_sex);
+        const sex = resolveRequiredTherapistGender(item);
         if (sex !== 'Female' && sex !== 'Male') return;
 
         const req = parseIntSafe(item.therapists_required);
@@ -155,16 +192,24 @@
       return { requiredTotals, requiredBySlot };
     }
 
-    async function fetchAvailableTherapists(dateIso, gender, timeSlotStart) {
+    async function fetchAvailableTherapistStats(dateIso, gender, timeSlotStart) {
       let apiUrl = `/sheduling/therapist-availability/api/available-therapists/?date=${encodeURIComponent(dateIso)}&gender=${encodeURIComponent(gender)}`;
       if (timeSlotStart) {
         apiUrl += `&time=${encodeURIComponent(timeSlotStart)}`;
       }
       const json = await fetchJsonWithTimeout(apiUrl, 30000);
       if (json && json.success) {
-        return json.total_count || 0;
+        return {
+          total_count: json.total_count || 0,
+          half_day_leave_count: json.half_day_leave_count || 0,
+        };
       }
-      return 0;
+      return { total_count: 0, half_day_leave_count: 0 };
+    }
+
+    async function fetchAvailableTherapists(dateIso, gender, timeSlotStart) {
+      const stats = await fetchAvailableTherapistStats(dateIso, gender, timeSlotStart);
+      return stats.total_count || 0;
     }
 
     async function generateTherapistAvailabilitySummary() {
@@ -194,10 +239,18 @@
         `;
         const requiredBySlot = required.requiredBySlot || {};
 
-        const [femaleAvailTotal, maleAvailTotal] = await Promise.all([
-          fetchAvailableTherapists(dateIso, 'female', null),
-          fetchAvailableTherapists(dateIso, 'male', null),
+        const [femaleStats, maleStats] = await Promise.all([
+          fetchAvailableTherapistStats(dateIso, 'female', null),
+          fetchAvailableTherapistStats(dateIso, 'male', null),
         ]);
+        const femaleAvailTotal = femaleStats.total_count || 0;
+        const maleAvailTotal = maleStats.total_count || 0;
+        const femaleHalfDayNote = femaleStats.half_day_leave_count > 0
+          ? ` <span style="font-size:0.85em;color:#6b7280;">(${femaleStats.half_day_leave_count} half-day)</span>`
+          : '';
+        const maleHalfDayNote = maleStats.half_day_leave_count > 0
+          ? ` <span style="font-size:0.85em;color:#6b7280;">(${maleStats.half_day_leave_count} half-day)</span>`
+          : '';
 
         box.innerHTML = `
           <h3><i class="fas fa-chart-bar"></i> Therapist Availability Summary</h3>
@@ -269,10 +322,10 @@
               <h4 style="margin-bottom:8px;">Therapist Available</h4>
               <div style="display:flex; gap:10px; flex-wrap:wrap;">
                 <div style="padding:8px 12px; background:#fde2e9; border-radius:8px;">
-                  Female available: <b>${femaleAvailTotal || 0}</b>
+                  Female available: <b>${femaleAvailTotal || 0}</b>${femaleHalfDayNote}
                 </div>
                 <div style="padding:8px 12px; background:#e0e7ff; border-radius:8px;">
-                  Male available: <b>${maleAvailTotal || 0}</b>
+                  Male available: <b>${maleAvailTotal || 0}</b>${maleHalfDayNote}
                 </div>
               </div>
             </div>
@@ -389,7 +442,7 @@
         resultDiv.innerHTML = `
           <h3><i class="fas fa-list"></i> Available Therapists (${totalCount})</h3>
           <p style="font-size: 0.85rem; color: var(--gray); margin-bottom: 15px; font-style: italic;">
-            <i class="fas fa-info-circle"></i> Results exclude therapists on Week Off and Emergency Leave
+            <i class="fas fa-info-circle"></i> Results exclude therapists on Week Off, Emergency Leave, Deputation, or at the 6-session daily limit
           </p>
           <ul class="therapist-list">
             ${therapists.map(t => {
@@ -398,19 +451,26 @@
               const isMale = genderLower === 'male' || genderLower === 'm';
               const isFemale = genderLower === 'female' || genderLower === 'f';
               const genderDisplay = isMale ? 'Male' : (isFemale ? 'Female' : (t.gender || 'Unknown'));
-              const genderClass = isMale ? 'male' : (isFemale ? 'female' : 'male'); // Default to male for avatar
+              const genderClass = isMale ? 'male' : (isFemale ? 'female' : 'male');
+              const avatarLetter = isMale ? 'M' : (isFemale ? 'F' : '?');
               const gradeDisplay = t.grade || 'N/A';
+              const sessionsNote = (typeof t.daily_sessions === 'number' && t.daily_sessions > 0)
+                ? ` • ${t.daily_sessions}/6 sessions`
+                : '';
+              const halfDayBadge = t.is_half_day_leave
+                ? ' • <span class="therapist-badge">Half-Day Leave</span>'
+                : '';
               
               return `
               <li class="therapist-item">
                 <div class="therapist-avatar ${genderClass}">
-                  ${isMale ? 'M' : 'F'}
+                  ${avatarLetter}
                 </div>
                 <div class="therapist-info">
-                  <div class="therapist-name">${t.name}</div>
+                  <div class="therapist-name">${escapeHtml(t.name)}</div>
                   <div class="therapist-details">
-                    ${genderDisplay} Therapist • ${gradeDisplay}
-                    ${t.is_bathing ? ' • <span class="therapist-badge">Bathing Specialist</span>' : ''}
+                    ${escapeHtml(genderDisplay)} Therapist • ${escapeHtml(gradeDisplay)}${sessionsNote}
+                    ${t.is_bathing ? ' • <span class="therapist-badge">Bathing Specialist</span>' : ''}${halfDayBadge}
                   </div>
                 </div>
               </li>
@@ -491,36 +551,43 @@
               const isMale = genderLower === 'male' || genderLower === 'm';
               const isFemale = genderLower === 'female' || genderLower === 'f';
               const genderDisplay = isMale ? 'Male' : (isFemale ? 'Female' : (t.gender || 'Unknown'));
-              const genderClass = isMale ? 'male' : (isFemale ? 'female' : 'male'); // Default to male for avatar
+              const genderClass = isMale ? 'male' : (isFemale ? 'female' : 'male');
+              const avatarLetter = isMale ? 'M' : (isFemale ? 'F' : '?');
               const gradeDisplay = t.grade || 'N/A';
               
-              // Determine leave type badge
-              const leaveTypeBadge = t.leave_type === 'Week Off' 
-                ? '<span class="leave-badge week-off">Week Off</span>'
-                : t.leave_type === 'Emergency Leave'
-                ? '<span class="leave-badge emergency-leave">Emergency Leave</span>'
-                : t.leave_type 
-                ? `<span class="leave-badge">${t.leave_type}</span>`
+              // Render one badge per leave category (handles Week Off, Emergency Leave, Deputed, or combined)
+              const leaveTypesList = Array.isArray(t.leave_types) && t.leave_types.length
+                ? t.leave_types
+                : (t.leave_type ? [t.leave_type] : []);
+              const leaveTypeBadges = leaveTypesList.map(lt => {
+                if (lt === 'Week Off') return '<span class="leave-badge week-off">Week Off</span>';
+                if (lt === 'Emergency Leave') return '<span class="leave-badge emergency-leave">Emergency Leave</span>';
+                if (lt === 'Deputed') return '<span class="leave-badge deputed" style="background:#fef3c7;color:#92400e;">Deputed</span>';
+                return `<span class="leave-badge">${escapeHtml(lt)}</span>`;
+              }).join(' ');
+
+              const halfDayBadge = t.is_half_day
+                ? ` <span class="leave-badge half-day" style="background:#e0f2fe;color:#075985;">Half-Day${t.half_day_session && t.half_day_session !== 'Half Day' ? ` (${escapeHtml(t.half_day_session)})` : ''}</span>`
                 : '';
               
               // Show date range if different from single date
               const dateRange = (t.from_date && t.to_date && t.from_date !== t.to_date)
-                ? ` (${t.from_date} to ${t.to_date})`
+                ? ` (${escapeHtml(t.from_date)} to ${escapeHtml(t.to_date)})`
                 : '';
               
               return `
               <li class="therapist-item">
                 <div class="therapist-avatar ${genderClass}">
-                  ${isMale ? 'M' : 'F'}
+                  ${avatarLetter}
                 </div>
                 <div class="therapist-info">
-                  <div class="therapist-name">${t.name}</div>
+                  <div class="therapist-name">${escapeHtml(t.name)}</div>
                   <div class="therapist-details">
-                    ${genderDisplay} Therapist • ${gradeDisplay}
-                    ${leaveTypeBadge}
+                    ${escapeHtml(genderDisplay)} Therapist • ${escapeHtml(gradeDisplay)}
+                    ${leaveTypeBadges}${halfDayBadge}
                     ${dateRange}
-                    ${t.reason ? ` • ${t.reason}` : ''}
-                    ${t.leave_day_name ? ` • ${t.leave_day_name}` : ''}
+                    ${t.reason ? ` • ${escapeHtml(t.reason)}` : ''}
+                    ${t.leave_day_name ? ` • ${escapeHtml(t.leave_day_name)}` : ''}
                   </div>
                 </div>
               </li>
