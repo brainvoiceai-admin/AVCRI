@@ -931,4 +931,131 @@ class TestMultipleBathingTherapistsQAScenarios(TestCase):
         self.assertEqual(len(row["therapists"]), 3)
         self.assertEqual(sum(1 for t in row["therapists"] if t.get("is_bathing")), 2)
 
+    def test_wheelchair_non_bathing_treatment_forces_zero_and_exposes_bathing_flag(self):
+        """
+        When a wheelchair patient is paired with a treatment whose master has
+        bathing_required='No' (e.g., Lepam), search_therapies/patient_therapies
+        must expose bathing_required='No' and allocate/update_therapy must save
+        bathing_therapists_count=0.
+        """
+        non_bathing_therapy = TherapyMaster.objects.create(
+            therapy_code="THEB_LEPAM_NB",
+            therapy_name="Lepam Test",
+            therapy_category="Simple",
+            therapy_duration="30 mins",
+            bathing_required="No",
+            treatment_room_required="Yes",
+            cost_of_therapy=600,
+            patient_type="IP",
+            no_of_senior_therapist=1,
+            total_no_of_therapist=1,
+            is_active=True,
+        )
+
+        client = Client()
+        client.force_login(self.admin_user)
+
+        # 1) search_therapies includes bathing_required flag
+        search_resp = client.get("/sheduling/therapy-entry/?action=search_therapies&q=Lepam")
+        self.assertEqual(search_resp.status_code, 200)
+        search_items = search_resp.json()
+        lepam_item = next((i for i in search_items if i.get("therapy_code") == non_bathing_therapy.therapy_code), None)
+        self.assertIsNotNone(lepam_item)
+        self.assertEqual(lepam_item.get("bathing_required"), "No")
+
+        search_bath_resp = client.get(f"/sheduling/therapy-entry/?action=search_therapies&q={self.therapy_1t.therapy_code}")
+        self.assertEqual(search_bath_resp.status_code, 200)
+        bath_item = next((i for i in search_bath_resp.json() if i.get("therapy_code") == self.therapy_1t.therapy_code), None)
+        self.assertIsNotNone(bath_item)
+        self.assertEqual(bath_item.get("bathing_required"), "Yes")
+
+        target_d = (date.today() + timedelta(days=8)).isoformat()
+
+        # 2) allocate with is_wheelchair=True + non-bathing therapy forces bathing_therapists_count=0
+        alloc_resp = client.post(
+            "/sheduling/therapy-entry/?action=allocate",
+            data=json.dumps({
+                "patient_reg_no": self.disabled_patient.pat_reg_no,
+                "patient_name": self.disabled_patient.pat_name,
+                "therapy_code": non_bathing_therapy.therapy_code,
+                "therapy_name": non_bathing_therapy.therapy_name,
+                "slot": "08:30",
+                "is_wheelchair": True,
+                "bathing_therapists_count": 3,
+                "from_date": target_d,
+                "to_date": target_d,
+                "items_groups": [],
+            }),
+            content_type="application/json",
+        )
+        self.assertIn(alloc_resp.status_code, [200, 201], alloc_resp.content.decode("utf-8"))
+        alloc_id = alloc_resp.json()["allocation_id"]
+        alloc = TherapyAllocation.objects.get(pk=alloc_id)
+        self.assertTrue(alloc.is_wheelchair)
+        self.assertEqual(alloc.bathing_therapists_count, 0)
+        self.assertEqual(Booking.objects.get(allocation=alloc).bathing_therapists_count, 0)
+
+        # patient_therapies includes bathing_required='No'
+        pt_resp = client.get(
+            f"/sheduling/therapy-entry/?action=patient_therapies&patient_reg_no={self.disabled_patient.pat_reg_no}"
+        )
+        self.assertEqual(pt_resp.status_code, 200)
+        pt_row = next(r for r in pt_resp.json() if r["allocation_id"] == alloc_id)
+        self.assertEqual(pt_row.get("bathing_required"), "No")
+        self.assertEqual(pt_row.get("bathing_therapists_count"), 0)
+
+        # 3) Switching a bathing allocation to non-bathing resets bathing_therapists_count to 0
+        target_d2 = (date.today() + timedelta(days=9)).isoformat()
+        alloc_bath_resp = client.post(
+            "/sheduling/therapy-entry/?action=allocate",
+            data=json.dumps({
+                "patient_reg_no": self.disabled_patient.pat_reg_no,
+                "patient_name": self.disabled_patient.pat_name,
+                "therapy_code": self.therapy_1t.therapy_code,
+                "therapy_name": self.therapy_1t.therapy_name,
+                "slot": "08:30",
+                "is_wheelchair": True,
+                "bathing_therapists_count": 3,
+                "from_date": target_d2,
+                "to_date": target_d2,
+                "items_groups": [],
+            }),
+            content_type="application/json",
+        )
+        self.assertIn(alloc_bath_resp.status_code, [200, 201], alloc_bath_resp.content.decode("utf-8"))
+        bath_alloc_id = alloc_bath_resp.json()["allocation_id"]
+        self.assertEqual(TherapyAllocation.objects.get(pk=bath_alloc_id).bathing_therapists_count, 3)
+
+        upd_resp = client.post(
+            "/sheduling/therapy-entry/?action=update_therapy",
+            data=json.dumps({
+                "allocation_id": bath_alloc_id,
+                "therapy_code": non_bathing_therapy.therapy_code,
+                "therapy_name": non_bathing_therapy.therapy_name,
+                "slot": "08:30",
+                "is_wheelchair": True,
+                "bathing_therapists_count": 3,
+                "from_date": target_d2,
+                "to_date": target_d2,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(upd_resp.status_code, 200, upd_resp.content.decode("utf-8"))
+        upd_alloc = TherapyAllocation.objects.get(pk=bath_alloc_id)
+        self.assertEqual(upd_alloc.bathing_therapists_count, 0)
+        self.assertEqual(Booking.objects.get(allocation=upd_alloc).bathing_therapists_count, 0)
+
+        # 4) Verify UI template + JS include the disabling guard
+        page_resp = client.get("/sheduling/therapy-entry/")
+        self.assertEqual(page_resp.status_code, 200)
+        html = page_resp.content.decode("utf-8")
+        self.assertIn("bathing-therapists-disabled-note", html)
+        self.assertIn("updated_dash_therapy_entry.js?v=", html)
+
+        from django.conf import settings
+        js_path = settings.BASE_DIR / "static" / "js" / "updated_dash_therapy_entry.js"
+        js_text = js_path.read_text(encoding="utf-8")
+        self.assertIn("syncBathingTherapistsField", js_text)
+        self.assertIn("getSelectedTherapyRequiresBathing", js_text)
+
 

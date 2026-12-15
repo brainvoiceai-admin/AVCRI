@@ -181,9 +181,10 @@ class TestPatientEmergencyFeverReschedule(TestCase):
         self.assertEqual(t_data["session_name"], "Morning")
         self.assertEqual(len(t_data["therapists"]), 2)
 
-    def test_workflow_afternoon_session_rejected_for_fever_reschedule(self):
+    def test_workflow_afternoon_session_can_reschedule_to_remaining_slots(self):
         """
-        Step 2: If a treatment is already in the afternoon, it cannot be rescheduled under morning fever reschedule.
+        Step 2: Afternoon treatments can also be rescheduled to any remaining slot
+        (both morning and remaining afternoon slots), excluding their current slot.
         """
         target_date = date.today() + timedelta(days=2)
         alloc = TherapyAllocation.objects.create(
@@ -204,12 +205,45 @@ class TestPatientEmergencyFeverReschedule(TestCase):
             room=self.room1,
             status="scheduled"
         )
+        pt1 = Therapist.objects.get(therapist_code=self.t1.therapist_code)
+        pt2 = Therapist.objects.get(therapist_code=self.t2.therapist_code)
+        BookingAssignment.objects.create(
+            booking=b_afternoon, therapist=pt1, booking_date=target_date, booking_timeslot=self.afternoon_slot1, status="assigned"
+        )
+        BookingAssignment.objects.create(
+            booking=b_afternoon, therapist=pt2, booking_date=target_date, booking_timeslot=self.afternoon_slot1, status="assigned"
+        )
+
+        # Filter API includes afternoon bookings by default
+        filter_resp = self.client.get(
+            f"/sheduling/scheduling/api/patient-emergency-filter-treatments/?date={target_date.isoformat()}"
+        )
+        self.assertEqual(filter_resp.status_code, 200)
+        self.assertEqual([t["booking_id"] for t in filter_resp.json()["treatments"]], [b_afternoon.id])
 
         resp = self.client.get(f"/sheduling/scheduling/api/patient-emergency-afternoon-slots/?booking_id={b_afternoon.id}")
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 200)
         data = resp.json()
-        self.assertFalse(data.get("success"))
-        self.assertIn("already scheduled in an afternoon session", data.get("error", ""))
+        self.assertTrue(data.get("success"))
+        returned_ids = {s["slot_id"] for s in data.get("afternoon_slots", [])}
+        self.assertNotIn(self.afternoon_slot1.id, returned_ids)
+        self.assertIn(self.morning_slot.id, returned_ids)
+        self.assertIn(self.afternoon_slot2.id, returned_ids)
+
+        # Can confirm reschedule from afternoon (14:30) to morning (08:30)
+        confirm_resp = self.client.post(
+            "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+            data=json.dumps({
+                "booking_id": b_afternoon.id,
+                "target_slot_id": self.morning_slot.id,
+                "target_room_id": self.room1.pk,
+                "reason": "Moved from afternoon to morning",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(confirm_resp.status_code, 200)
+        b_afternoon.refresh_from_db()
+        self.assertEqual(b_afternoon.timeslot_id, self.morning_slot.id)
 
     def test_workflow_maximum_therapist_match_indicator(self):
         """
@@ -745,10 +779,33 @@ class TestPatientEmergencyFeverReschedule(TestCase):
 
     def test_hard_treatment_excludes_530_and_1130_in_patient_emergency(self):
         """
-        If a Hard treatment is selected in Patient Emergency Reschedule,
-        5:30 PM (17:30) and 11:30 AM (11:30) must not be shown or accepted,
-        while non-Hard treatments still see 5:30 PM.
+        Rescheduling 06:30 AM shows ALL remaining sessions across morning and afternoon
+        (08:30, 10:00, 11:30, 14:30, 16:00, 17:30) for non-Hard treatments (excluding 05:00/05:30),
+        while for Hard treatments 11:30 AM and 5:30 PM (17:30) are excluded from shown slots
+        and rejected on confirm.
         """
+        slot_0500, _ = SlotMaster.objects.get_or_create(
+            slot_number=8, defaults={"slot_time": time(5, 0), "slot_name": "Vamanam Slot (05:00 AM)", "is_active": True}
+        )
+        slot_0500.slot_time = time(5, 0)
+        slot_0500.slot_name = "Vamanam Slot (05:00 AM)"
+        slot_0500.is_active = True
+        slot_0500.save()
+
+        slot_0630, _ = SlotMaster.objects.get_or_create(
+            slot_number=1, defaults={"slot_time": time(6, 30), "is_active": True, "is_vamanam_slot": True}
+        )
+        slot_0630.slot_time = time(6, 30)
+        slot_0630.is_active = True
+        slot_0630.save()
+
+        slot_1000, _ = SlotMaster.objects.get_or_create(
+            slot_number=3, defaults={"slot_time": time(10, 0), "is_active": True}
+        )
+        slot_1000.slot_time = time(10, 0)
+        slot_1000.is_active = True
+        slot_1000.save()
+
         slot_1130, _ = SlotMaster.objects.get_or_create(
             slot_number=4, defaults={"slot_time": time(11, 30), "is_active": True}
         )
@@ -786,12 +843,12 @@ class TestPatientEmergencyFeverReschedule(TestCase):
         pt1 = Therapist.objects.get(therapist_code=self.t1.therapist_code)
         pt2 = Therapist.objects.get(therapist_code=self.t2.therapist_code)
 
-        def _make_morning_booking(therapy, room, b_date):
+        def _make_0630_booking(therapy, room, b_date):
             alloc = TherapyAllocation.objects.create(
                 patient=self.patient,
                 therapy_code=therapy.therapy_code,
                 therapy_name=therapy.therapy_name,
-                timeslot=self.morning_slot,
+                timeslot=slot_0630,
                 room=room,
                 from_date=b_date,
                 to_date=b_date,
@@ -801,28 +858,32 @@ class TestPatientEmergencyFeverReschedule(TestCase):
             bk = Booking.objects.create(
                 allocation=alloc,
                 date=b_date,
-                timeslot=self.morning_slot,
+                timeslot=slot_0630,
                 room=room,
                 status="scheduled",
             )
             BookingAssignment.objects.create(
-                booking=bk, therapist=pt1, booking_date=b_date, booking_timeslot=self.morning_slot, status="assigned"
+                booking=bk, therapist=pt1, booking_date=b_date, booking_timeslot=slot_0630, status="assigned"
             )
             BookingAssignment.objects.create(
-                booking=bk, therapist=pt2, booking_date=b_date, booking_timeslot=self.morning_slot, status="assigned"
+                booking=bk, therapist=pt2, booking_date=b_date, booking_timeslot=slot_0630, status="assigned"
             )
             return bk
 
-        bk_hard = _make_morning_booking(hard_therapy, self.room1, target_date)
-        bk_easy = _make_morning_booking(easy_therapy, self.room2, target_date + timedelta(days=1))
+        bk_hard = _make_0630_booking(hard_therapy, self.room1, target_date)
+        bk_easy = _make_0630_booking(easy_therapy, self.room2, target_date + timedelta(days=1))
 
         hard_resp = self.client.get(
             f"/sheduling/scheduling/api/patient-emergency-afternoon-slots/?booking_id={bk_hard.id}"
         )
         self.assertEqual(hard_resp.status_code, 200)
         hard_slot_ids = {s["slot_id"] for s in hard_resp.json()["afternoon_slots"]}
-        self.assertIn(self.afternoon_slot1.id, hard_slot_ids)
-        self.assertIn(self.afternoon_slot2.id, hard_slot_ids)
+        self.assertEqual(
+            hard_slot_ids,
+            {self.morning_slot.id, slot_1000.id, self.afternoon_slot1.id, self.afternoon_slot2.id},
+        )
+        self.assertNotIn(slot_0630.id, hard_slot_ids)
+        self.assertNotIn(slot_0500.id, hard_slot_ids)
         self.assertNotIn(slot_1730.id, hard_slot_ids)
         self.assertNotIn(slot_1130.id, hard_slot_ids)
 
@@ -831,18 +892,30 @@ class TestPatientEmergencyFeverReschedule(TestCase):
         )
         self.assertEqual(easy_resp.status_code, 200)
         easy_slot_ids = {s["slot_id"] for s in easy_resp.json()["afternoon_slots"]}
-        self.assertIn(slot_1730.id, easy_slot_ids)
-        self.assertNotIn(slot_1130.id, easy_slot_ids)
-
-        confirm_resp = self.client.post(
-            "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
-            data=json.dumps({
-                "booking_id": bk_hard.id,
-                "target_slot_id": slot_1730.id,
-                "target_room_id": self.room1.pk,
-                "reason": "Testing restricted 5:30 PM slot for Hard treatment",
-            }),
-            content_type="application/json",
+        self.assertEqual(
+            easy_slot_ids,
+            {
+                self.morning_slot.id,
+                slot_1000.id,
+                slot_1130.id,
+                self.afternoon_slot1.id,
+                self.afternoon_slot2.id,
+                slot_1730.id,
+            },
         )
-        self.assertEqual(confirm_resp.status_code, 400)
-        self.assertIn("5:30 PM", confirm_resp.json().get("error", ""))
+        self.assertNotIn(slot_0630.id, easy_slot_ids)
+        self.assertNotIn(slot_0500.id, easy_slot_ids)
+
+        for restricted_slot in (slot_1130, slot_1730):
+            confirm_resp = self.client.post(
+                "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+                data=json.dumps({
+                    "booking_id": bk_hard.id,
+                    "target_slot_id": restricted_slot.id,
+                    "target_room_id": self.room1.pk,
+                    "reason": "Testing restricted slot for Hard treatment",
+                }),
+                content_type="application/json",
+            )
+            self.assertEqual(confirm_resp.status_code, 400)
+            self.assertIn("11:30 AM or 5:30 PM", confirm_resp.json().get("error", ""))

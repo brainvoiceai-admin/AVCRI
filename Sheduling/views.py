@@ -38,6 +38,192 @@ from allocation_engine.core.primitives.booking_persistence import (
 )
 
 
+def _therapy_requires_bathing(therapy_code=None, therapy_name=None):
+    """
+    Return True if master explicitly requires bathing ('Yes'), False if master
+    explicitly does not require bathing ('No' or NurseTreatmentMaster), or None
+    if no matching master row exists.
+    """
+    try:
+        from .nurse_allocation import is_nurse_treatment
+        if is_nurse_treatment(therapy_code, therapy_name) is not None:
+            return False
+    except Exception:
+        pass
+    try:
+        from allocation_engine.core.primitives.therapy_catalog import get_therapy_details
+        tm = get_therapy_details(therapy_name=therapy_name, therapy_code=therapy_code)
+        if tm is not None:
+            return (getattr(tm, 'bathing_required', '') or '').strip().lower() == 'yes'
+    except Exception:
+        pass
+    return None
+
+
+def _normalize_items_groups_for_diff(groups):
+    """Canonical representation of therapy/prescription items_groups for change detection."""
+    out = []
+    for g in (groups or []):
+        if not isinstance(g, dict):
+            continue
+        items = []
+        for it in (g.get('items') or []):
+            if not isinstance(it, dict):
+                continue
+            items.append({
+                'code': str(it.get('item_code') or it.get('id') or '').strip(),
+                'name': str(it.get('item_name') or it.get('text') or '').strip(),
+                'dosage': str(it.get('dosage') or '').strip(),
+                'uno': str(it.get('uno') or '').strip(),
+            })
+        out.append({
+            'items': items,
+            'dosage': str(g.get('dosage') or '').strip(),
+            'uno': str(g.get('uno') or '').strip(),
+            'oil_class': str(g.get('oil_class') or '').strip(),
+            'medication_usage': str(g.get('medication_usage') or '').strip(),
+            'time': str(g.get('time') or '').strip(),
+            'procured_from': str(g.get('procured_from') or '').strip(),
+        })
+    return out
+
+
+def _therapy_allocation_snapshot(allocation):
+    """Comparable snapshot of editable TherapyAllocation fields."""
+    return {
+        'therapy_name': (allocation.therapy_name or '').strip(),
+        'therapy_code': (allocation.therapy_code or '').strip(),
+        'items_groups': _normalize_items_groups_for_diff(allocation.items_groups),
+        'oil_class': (allocation.oil_class or '').strip(),
+        'usage': (allocation.usage or '').strip(),
+        'procured_from': (allocation.procured_from or '').strip(),
+        'notes': (allocation.notes or '').strip(),
+        'ext_int': (allocation.ext_int or '').strip(),
+        'vamanam_timing': (getattr(allocation, 'vamanam_timing', None) or '').strip(),
+        'is_vip': bool(getattr(allocation, 'is_vip', False)),
+        'is_wheelchair': bool(getattr(allocation, 'is_wheelchair', False)),
+        'bathing_therapists_count': int(getattr(allocation, 'bathing_therapists_count', 0) or 0),
+        'timeslot_id': getattr(allocation.timeslot, 'id', None),
+        'from_date': allocation.from_date.isoformat() if allocation.from_date else '',
+        'to_date': allocation.to_date.isoformat() if allocation.to_date else '',
+    }
+
+
+def _prescription_allocation_snapshot(allocation, items_groups=None):
+    """Comparable snapshot of editable PrescriptionAllocation fields."""
+    groups = allocation.items_groups if items_groups is None else items_groups
+    return {
+        'prescription_name': (allocation.prescription_name or '').strip(),
+        'items_groups': _normalize_items_groups_for_diff(groups),
+        'procured_from': (allocation.procured_from or '').strip(),
+        'scope': (getattr(allocation, 'scope', '') or '').strip(),
+        'usage': (getattr(allocation, 'usage', '') or '').strip(),
+        'from_date': allocation.from_date.isoformat() if allocation.from_date else '',
+        'to_date': allocation.to_date.isoformat() if allocation.to_date else '',
+        'notes': (allocation.notes or '').strip(),
+    }
+
+
+def _audit_logs_today_by_object_id(object_type, object_ids, actions, today):
+    """Fetch today's AuthAuditLog entries grouped by object_id (oldest first)."""
+    grouped = {}
+    if not object_ids:
+        return grouped
+    try:
+        from datetime import datetime as _dt, time as _time
+        tz = timezone.get_current_timezone()
+        day_start = timezone.make_aware(_dt.combine(today, _time.min), tz)
+        day_end = day_start + timedelta(days=1)
+        qs = AuthAuditLog.objects.filter(
+            object_type=object_type,
+            object_id__in=[str(oid) for oid in object_ids],
+            action__in=actions,
+            timestamp__gte=day_start,
+            timestamp__lt=day_end,
+        ).order_by('timestamp', 'id')
+        for log in qs:
+            grouped.setdefault(str(log.object_id), []).append(log)
+    except Exception:
+        pass
+    return grouped
+
+
+def _therapy_today_flags(allocation, bookings, today, resume_logs_today=None):
+    """Return (today_is_cancelled, today_is_resumed) based strictly on today's local date."""
+    today_booking = next((b for b in (bookings or []) if b.date == today), None)
+    if today_booking is not None:
+        today_is_cancelled = (today_booking.status == 'cancelled')
+    else:
+        today_is_cancelled = bool(
+            allocation.cancelled_date_from
+            and allocation.cancelled_date_to
+            and allocation.cancelled_date_from <= today <= allocation.cancelled_date_to
+        )
+
+    today_is_resumed = False
+    if not today_is_cancelled and allocation.resumed_at and timezone.localtime(allocation.resumed_at).date() == today:
+        if resume_logs_today:
+            today_iso = today.isoformat()
+            for log in resume_logs_today:
+                data = log.additional_data or {}
+                r_from = str(data.get('resume_from') or data.get('resume_date') or '')
+                r_to = str(data.get('resume_to') or data.get('resume_date') or r_from)
+                if r_from and r_to and r_from <= today_iso <= r_to:
+                    today_is_resumed = True
+                    break
+        else:
+            today_is_resumed = True
+    return today_is_cancelled, today_is_resumed
+
+
+def _prescription_today_flags(allocation, today, audit_logs_today=None):
+    """Return (today_is_cancelled, today_is_resumed) based strictly on today's local date."""
+    today_iso = today.isoformat()
+    in_alloc_range = (
+        (not allocation.from_date or allocation.from_date <= today)
+        and (not allocation.to_date or today <= allocation.to_date)
+    )
+    if allocation.cancelled_date_from and allocation.cancelled_date_to:
+        in_cancel_range = (allocation.cancelled_date_from <= today <= allocation.cancelled_date_to)
+    else:
+        in_cancel_range = (str(allocation.status or '').strip().lower() == 'cancelled' and in_alloc_range)
+
+    last_today_state = None
+    if audit_logs_today:
+        alloc_end_iso = allocation.to_date.isoformat() if allocation.to_date else today_iso
+        for log in audit_logs_today:
+            data = log.additional_data or {}
+            act = log.action
+            if act == 'cancel_prescription':
+                c_from = str(data.get('cancel_from') or '')
+                c_to = str(data.get('cancel_to') or '')
+                if c_from and c_to and c_from <= today_iso <= c_to:
+                    last_today_state = 'cancelled'
+            elif act == 'resume_prescription':
+                r_from = str(data.get('resume_from') or data.get('resume_date') or '')
+                r_to = str(data.get('resume_to') or data.get('resume_date') or r_from)
+                if r_from and r_to and r_from <= today_iso <= r_to:
+                    last_today_state = 'resumed'
+            elif act == 'toggle_status':
+                eff_from = str(data.get('effective_from') or today_iso)
+                t_to = str(data.get('to_date') or alloc_end_iso)
+                if eff_from <= today_iso <= t_to:
+                    last_today_state = 'resumed' if data.get('turn_on') else 'cancelled'
+
+    if last_today_state == 'cancelled':
+        return True, False
+    if last_today_state == 'resumed':
+        return False, True
+
+    today_is_cancelled = in_cancel_range
+    today_is_resumed = (
+        not today_is_cancelled
+        and bool(allocation.resumed_at and timezone.localtime(allocation.resumed_at).date() == today)
+        and not audit_logs_today
+    )
+    return today_is_cancelled, today_is_resumed
+
+
 def _schedule_lock_upto_date():
     """Return (lock_upto_date, first_editable_date). Past dates (< today) are locked; today and future are editable."""
     try:
@@ -989,7 +1175,7 @@ def therapy_entry(request):
                 status_counts, status_summary, overall_status = _summarize_allocation_bookings(allocation)
                 if allocation.status != overall_status:
                     allocation.status = overall_status
-                    allocation.save(update_fields=['status'])
+                    TherapyAllocation.objects.filter(pk=allocation.pk).update(status=overall_status)
 
                 # Delete assignments to free ux_assignment_therapist_date_timeslot constraint
                 try:
@@ -1298,8 +1484,9 @@ def therapy_entry(request):
                 
                 # Compute overall status and accurate counts from all bookings
                 status_counts, status_summary, overall_status = _summarize_allocation_bookings(allocation)
-                allocation.status = overall_status
-                allocation.save(update_fields=['status'])
+                if allocation.status != overall_status:
+                    allocation.status = overall_status
+                    TherapyAllocation.objects.filter(pk=allocation.pk).update(status=overall_status)
                 
                 # Log audit event
                 log_therapy_audit(
@@ -1348,6 +1535,8 @@ def therapy_entry(request):
                 old_to_date = allocation.to_date
                 old_is_wheelchair = bool(getattr(allocation, 'is_wheelchair', False))
                 old_bathing_count = int(getattr(allocation, 'bathing_therapists_count', 0) or 0)
+                old_is_vip = bool(getattr(allocation, 'is_vip', False))
+                old_snapshot = _therapy_allocation_snapshot(allocation)
 
                 # optional timeslot update ("HH:MM" or slot_number)
                 new_timeslot = None
@@ -1452,7 +1641,7 @@ def therapy_entry(request):
                     allocation.items_groups = payload['items_groups']
                     # Detect if items actually changed (used to regenerate BookingItems for future dates)
                     try:
-                        if (payload['items_groups'] or []) != (old_items_groups or []):
+                        if _normalize_items_groups_for_diff(payload['items_groups']) != old_snapshot['items_groups']:
                             items_changed = True
                     except Exception:
                         # Fallback: assume changed if payload key present
@@ -1472,28 +1661,41 @@ def therapy_entry(request):
                 if 'is_vip' in payload:
                     vip_bool = bool(payload['is_vip'])
                     allocation.is_vip = vip_bool
-                    Booking.objects.filter(allocation=allocation).update(is_vip=vip_bool)
-                    if hasattr(allocation, 'patient') and allocation.patient:
-                        from .vip_service import set_patient_vip_status
-                        set_patient_vip_status(allocation.patient.pat_reg_no, vip_bool, allocation.patient.pat_name)
+                    if vip_bool != old_is_vip:
+                        Booking.objects.filter(allocation=allocation).update(is_vip=vip_bool)
+                        if hasattr(allocation, 'patient') and allocation.patient:
+                            from .vip_service import set_patient_vip_status
+                            set_patient_vip_status(allocation.patient.pat_reg_no, vip_bool, allocation.patient.pat_name)
+                eff_th_code = (payload.get('therapy_code') or allocation.therapy_code or '').strip()
+                eff_th_name = (payload.get('therapy_name') or allocation.therapy_name or '').strip()
+                requires_bathing = _therapy_requires_bathing(eff_th_code, eff_th_name)
+
                 if 'is_wheelchair' in payload:
                     wc_bool = bool(payload['is_wheelchair'])
                     allocation.is_wheelchair = wc_bool
                     if 'bathing_therapists_count' in payload:
-                        b_count = int(payload.get('bathing_therapists_count', 0) or 0) if wc_bool else 0
+                        raw_b_count = int(payload.get('bathing_therapists_count', 0) or 0)
                     else:
-                        b_count = int(getattr(allocation, 'bathing_therapists_count', 0) or 0) if wc_bool else 0
+                        raw_b_count = int(getattr(allocation, 'bathing_therapists_count', 0) or 0)
+                    b_count = 0 if (not wc_bool or requires_bathing is False) else raw_b_count
                     allocation.bathing_therapists_count = b_count
-                    Booking.objects.filter(allocation=allocation, status='draft').update(
-                        is_wheelchair=wc_bool,
-                        bathing_therapists_count=b_count
+                    if wc_bool != old_is_wheelchair or b_count != old_bathing_count:
+                        Booking.objects.filter(allocation=allocation, status='draft').update(
+                            is_wheelchair=wc_bool,
+                            bathing_therapists_count=b_count
+                        )
+                elif 'bathing_therapists_count' in payload or requires_bathing is False:
+                    raw_b_count = (
+                        int(payload.get('bathing_therapists_count', 0) or 0)
+                        if 'bathing_therapists_count' in payload
+                        else int(getattr(allocation, 'bathing_therapists_count', 0) or 0)
                     )
-                elif 'bathing_therapists_count' in payload:
-                    b_count = int(payload.get('bathing_therapists_count', 0) or 0) if allocation.is_wheelchair else 0
-                    allocation.bathing_therapists_count = b_count
-                    Booking.objects.filter(allocation=allocation, status='draft').update(
-                        bathing_therapists_count=b_count
-                    )
+                    b_count = 0 if (not allocation.is_wheelchair or requires_bathing is False) else raw_b_count
+                    if b_count != old_bathing_count:
+                        allocation.bathing_therapists_count = b_count
+                        Booking.objects.filter(allocation=allocation, status='draft').update(
+                            bathing_therapists_count=b_count
+                        )
                 if new_timeslot is not None:
                     allocation.timeslot = new_timeslot
                 
@@ -1586,6 +1788,17 @@ def therapy_entry(request):
                                 allocation.cancelled_date_from = allocation.from_date
                             if allocation.cancelled_date_to > allocation.to_date:
                                 allocation.cancelled_date_to = allocation.to_date
+
+                if _therapy_allocation_snapshot(allocation) == old_snapshot:
+                    status_counts, status_summary, _ = _summarize_allocation_bookings(allocation)
+                    return JsonResponse({
+                        'status': 'ok',
+                        'unchanged': True,
+                        'message': 'No changes detected',
+                        'overall_status': allocation.status,
+                        'status_counts': status_counts,
+                        'status_summary': status_summary,
+                    })
 
                 allocation.save()
 
@@ -1992,7 +2205,7 @@ def therapy_entry(request):
                 status_counts, status_summary, overall_status = _summarize_allocation_bookings(allocation)
                 if allocation.status != overall_status:
                     allocation.status = overall_status
-                    allocation.save(update_fields=['status'])
+                    TherapyAllocation.objects.filter(pk=allocation.pk).update(status=overall_status)
 
                 resp = {
                     'status': 'ok',
@@ -2272,7 +2485,7 @@ def therapy_entry(request):
 
                     is_wheelchair_val = bool(payload.get('is_wheelchair', False))
                     bathing_therapists_count_val = int(payload.get('bathing_therapists_count', 0) or 0)
-                    if not is_wheelchair_val:
+                    if not is_wheelchair_val or _therapy_requires_bathing(therapy_code_val, therapy_name_val) is False:
                         bathing_therapists_count_val = 0
                     if is_wheelchair_val and not getattr(ps, 'is_wheelchair', False):
                         ps.is_wheelchair = True
@@ -2504,20 +2717,21 @@ def therapy_entry(request):
                                 status_counts['failed'] += Booking.objects.filter(allocation=alloc, date=d, status='failed').count()
                                 date_status_map[d.isoformat()] = 'failed'
 
-                        # Update overall allocation status based on results
+                        # Update overall allocation status based on results without bumping updated_at
                         if any_succeeded:
-                            alloc.status = 'allocated'
-                            alloc.save(update_fields=['status'])
+                            new_alloc_status = 'allocated'
                         elif any_failed and not any_succeeded:
-                            alloc.status = 'failed'
-                            alloc.save(update_fields=['status'])
+                            new_alloc_status = 'failed'
                         else:
-                            alloc.status = 'draft'
-                            alloc.save(update_fields=['status'])
+                            new_alloc_status = 'draft'
+                        if alloc.status != new_alloc_status:
+                            alloc.status = new_alloc_status
+                            TherapyAllocation.objects.filter(pk=alloc.pk).update(status=new_alloc_status)
                     except Exception as e:
                         # Keep as draft if auto-scheduling fails
-                        alloc.status = 'draft'
-                        alloc.save(update_fields=['status'])
+                        if alloc.status != 'draft':
+                            alloc.status = 'draft'
+                            TherapyAllocation.objects.filter(pk=alloc.pk).update(status='draft')
                         print(f"Automatic scheduling check failed for allocation {alloc.id}: {e}")
 
                     # Log comprehensive audit event
@@ -2649,6 +2863,7 @@ def therapy_entry(request):
                     'therapy_name': getattr(t, 'therapy_name', ''),
                     'therapy_category': getattr(t, 'therapy_category', '') or '',
                     'total_no_of_therapist': getattr(t, 'total_no_of_therapist', 1),
+                    'bathing_required': 'Yes' if (getattr(t, 'bathing_required', '') or '').strip().lower() == 'yes' else 'No',
                     'is_vamanam': is_vam,
                     'is_vasthi': is_vsth,
                     'is_lepam': is_lp
@@ -2668,6 +2883,7 @@ def therapy_entry(request):
                     'therapy_code': getattr(nt, 'treatment_code', ''),
                     'therapy_name': getattr(nt, 'name', ''),
                     'therapy_category': 'Nurse Treatment',  # Mark as nurse treatment
+                    'bathing_required': 'No',
                     'is_vamanam': False,
                     'is_vasthi': False,
                     'is_lepam': False
@@ -3093,12 +3309,23 @@ def therapy_entry(request):
             return JsonResponse([], safe=False)
         visit_date = _get_patient_visit_date(reg)
         if TherapyAllocation is not None:
-            qs = TherapyAllocation.objects.filter(patient__pat_reg_no=str(reg)).select_related('timeslot','room').prefetch_related('bookings')
+            qs = list(TherapyAllocation.objects.filter(patient__pat_reg_no=str(reg)).select_related('timeslot','room').prefetch_related('bookings'))
             if visit_date:
-                qs = qs.filter(from_date__gte=visit_date)
+                qs = [a for a in qs if a.from_date >= visit_date]
+            today_local = timezone.localtime(timezone.now()).date()
+            resume_logs_by_id = _audit_logs_today_by_object_id(
+                'TherapyAllocation',
+                [a.pk for a in qs if a.resumed_at and timezone.localtime(a.resumed_at).date() == today_local],
+                ['resume_therapy'],
+                today_local,
+            )
             out = []
             for a in qs:
-                status_counts, status_summary, _ = _summarize_allocation_bookings(a, a.bookings.all())
+                bookings_list = list(a.bookings.all())
+                status_counts, status_summary, _ = _summarize_allocation_bookings(a, bookings_list)
+                today_is_cancelled, today_is_resumed = _therapy_today_flags(
+                    a, bookings_list, today_local, resume_logs_by_id.get(str(a.pk))
+                )
                 
                 # Get slot time in HH:MM format
                 slot_value = ''
@@ -3117,6 +3344,7 @@ def therapy_entry(request):
                     'is_wheelchair': bool(getattr(a, 'is_wheelchair', False)),
                     'is_vip': bool(getattr(a, 'is_vip', False) or (a.patient and getattr(a.patient, 'is_vip', False))),
                     'bathing_therapists_count': getattr(a, 'bathing_therapists_count', 0) or 0,
+                    'bathing_required': 'No' if _therapy_requires_bathing(a.therapy_code, a.therapy_name) is False else 'Yes',
                     'oil_class': a.oil_class,
                     'usage': a.usage,
                     'procured': a.procured_from,
@@ -3127,6 +3355,8 @@ def therapy_entry(request):
                     'status': a.status,
                     'status_counts': status_counts,
                     'status_summary': status_summary,
+                    'today_is_cancelled': today_is_cancelled,
+                    'today_is_resumed': today_is_resumed,
                     'cancelled_date_from': a.cancelled_date_from.isoformat() if a.cancelled_date_from else None,
                     'cancelled_date_to': a.cancelled_date_to.isoformat() if a.cancelled_date_to else None,
                     'cancellation_reason': getattr(a, 'cancellation_reason', '') or '',
@@ -3385,8 +3615,18 @@ def prescription_entry_page(request):
         else:
             plist = list(PrescriptionAllocation.objects.filter(q_obj).order_by('from_date', 'created_at').distinct())
 
+        today_local = timezone.localtime(timezone.now()).date()
+        rx_logs_by_id = _audit_logs_today_by_object_id(
+            'PrescriptionAllocation',
+            [p.id for p in plist],
+            ['cancel_prescription', 'resume_prescription', 'toggle_status'],
+            today_local,
+        )
         res_list = []
         for p in plist:
+            today_is_cancelled, today_is_resumed = _prescription_today_flags(
+                p, today_local, rx_logs_by_id.get(str(p.id))
+            )
             sc = {'draft': 0, 'scheduled': 0, 'dispatched': 0, 'active': 0, 'cancelled': 0, 'failed': 0}
             if p.from_date and p.to_date:
                 # Use patient_id from the allocation record
@@ -3430,6 +3670,8 @@ def prescription_entry_page(request):
                 'status': p.status,
                 'status_counts': sc,
                 'status_summary': summary,
+                'today_is_cancelled': today_is_cancelled,
+                'today_is_resumed': today_is_resumed,
                 'cancelled_date_from': p.cancelled_date_from.isoformat() if p.cancelled_date_from else None,
                 'cancelled_date_to': p.cancelled_date_to.isoformat() if p.cancelled_date_to else None,
                 'resumed_at': p.resumed_at.isoformat() if p.resumed_at else None,
@@ -3926,7 +4168,9 @@ def prescription_entry_page(request):
                     # Log audit
                     log_prescription_audit(request.user, 'toggle_status', 'PrescriptionAllocation', str(allocation.id), {
                         'turn_on': turn_on,
-                        'today': str(today)
+                        'today': str(today),
+                        'effective_from': (cancel_from if not turn_on else resume_from).isoformat(),
+                        'to_date': allocation.to_date.isoformat() if allocation.to_date else '',
                     })
                     
                     return JsonResponse({
@@ -4016,6 +4260,8 @@ def prescription_entry_page(request):
                     save_from_date = parse_date(from_date) if from_date else allocation.from_date
                     save_to_date = parse_date(to_date) if to_date else allocation.to_date
 
+                    old_rx_snapshot = _prescription_allocation_snapshot(allocation, old_items_groups)
+
                     # Update in place (No splitting for now, keep it simple as per request)
                     if prescription_name: allocation.prescription_name = prescription_name
                     if items_groups: allocation.items_groups = items_groups
@@ -4027,6 +4273,16 @@ def prescription_entry_page(request):
                     allocation.notes = notes or ''
                     if allocation.from_date and allocation.to_date:
                         allocation.days = (allocation.to_date - allocation.from_date).days + 1
+
+                    if _prescription_allocation_snapshot(allocation) == old_rx_snapshot:
+                        return JsonResponse({
+                            'status': 'ok',
+                            'unchanged': True,
+                            'message': 'No changes detected',
+                            'allocation_id': allocation.id,
+                            'prescriptions': _get_updated_prescriptions(patient_id),
+                        })
+
                     allocation.save()
 
                     result_allocation_id = allocation.id
@@ -4290,8 +4546,19 @@ def prescription_entry_page(request):
             
             # Already imported at top
             
+            prescriptions = list(prescriptions)
+            today_local = timezone.localtime(timezone.now()).date()
+            rx_logs_by_id = _audit_logs_today_by_object_id(
+                'PrescriptionAllocation',
+                [p.id for p in prescriptions],
+                ['cancel_prescription', 'resume_prescription', 'toggle_status'],
+                today_local,
+            )
             results = []
             for p in prescriptions:
+                today_is_cancelled, today_is_resumed = _prescription_today_flags(
+                    p, today_local, rx_logs_by_id.get(str(p.id))
+                )
                 # Calculate status counts from PrescriptionScheduling for dates within this allocation's range
                 status_counts = {
                     'draft': 0,
@@ -4351,6 +4618,8 @@ def prescription_entry_page(request):
                     'status': p.status,
                     'status_counts': status_counts,
                     'status_summary': status_summary,
+                    'today_is_cancelled': today_is_cancelled,
+                    'today_is_resumed': today_is_resumed,
                     'allocated_by': p.allocated_by.username if p.allocated_by else None,
                     'cancelled_by': p.cancelled_by.username if p.cancelled_by else None,
                     'cancelled_at': p.cancelled_at.isoformat() if p.cancelled_at else None,
@@ -9537,6 +9806,44 @@ def _is_hard_or_special_therapy(alloc, req=None):
         category=category,
     )
 
+
+def _get_patient_emergency_candidate_slots_qs(booking, alloc, req=None):
+    """
+    Return all active SlotMaster records eligible as target slots for Patient Emergency
+    Reschedule across both morning and afternoon sessions, excluding:
+    - the booking's current slot
+    - early/dedicated Vamanam slots (05:00 / 05:30) for non-Vamanam therapies
+    - 11:30 AM and 5:30 PM (17:30) when the therapy is Hard or Special
+    """
+    from datetime import time as dt_time
+    from masters.models import SlotMaster
+    from allocation_engine.rules import is_vamanam_treatment
+
+    alloc_name = getattr(alloc, 'therapy_name', None) if alloc else None
+    alloc_code = getattr(alloc, 'therapy_code', None) if alloc else None
+    is_vam = is_vamanam_treatment(alloc_name, alloc_code)
+
+    qs = SlotMaster.objects.filter(is_active=True)
+    if getattr(booking, 'timeslot_id', None):
+        qs = qs.exclude(id=booking.timeslot_id)
+    cur_slot = getattr(booking, 'timeslot', None)
+    if cur_slot and getattr(cur_slot, 'slot_time', None):
+        qs = qs.exclude(slot_time=cur_slot.slot_time)
+
+    if is_vam:
+        qs = qs.filter(is_vamanam_slot=True)
+    else:
+        qs = (
+            qs.filter(slot_time__gte=dt_time(6, 30))
+            .exclude(slot_name__icontains='vamanam')
+            .exclude(is_vamanam_slot=True, slot_time__gt=dt_time(6, 30))
+        )
+
+    if _is_hard_or_special_therapy(alloc, req):
+        qs = qs.exclude(slot_time__in=[dt_time(11, 30), dt_time(17, 30)])
+
+    return qs.order_by('slot_time', 'slot_number')
+
 @csrf_exempt
 @api_access_required
 def patient_emergency_filter_treatments_api(request):
@@ -9570,7 +9877,7 @@ def patient_emergency_filter_treatments_api(request):
 
         patient_filter = (request.GET.get('patient') or '').strip().lower()
         room_filter = (request.GET.get('room') or '').strip().lower()
-        only_morning = request.GET.get('only_morning', 'true').lower() in ['true', '1', 'yes']
+        only_morning = request.GET.get('only_morning', 'false').lower() in ['true', '1', 'yes']
 
         bookings = Booking.objects.filter(
             date=filter_date,
@@ -9695,8 +10002,11 @@ def patient_emergency_filter_treatments_api(request):
 @api_access_required
 def patient_emergency_afternoon_slots_api(request):
     """
-    Given a morning booking_id, evaluates all afternoon slots on that date.
+    Given a scheduled booking_id, evaluates all remaining eligible time slots on that date
+    (across both morning and afternoon sessions, excluding the booking's current slot and
+    excluding 11:30 AM / 5:30 PM for Hard/Special treatments).
     Calculates:
+      - Patient slot/session availability
       - Room availability
       - Original therapist availability count
       - Identifies slots with the Maximum Therapist Match
@@ -9707,11 +10017,12 @@ def patient_emergency_afternoon_slots_api(request):
     try:
         from datetime import time
         from .models import Booking
-        from masters.models import SlotMaster, TherapistMaster, TherapistLeaveMaster, EmergencyLeave
-        from masters.models import is_therapist_on_emergency_leave, is_therapist_deputed, is_therapist_omitted_for_treatment
+        from masters.models import TherapistMaster, TherapistLeaveMaster, EmergencyLeave
+        from masters.models import is_therapist_on_emergency_leave, is_therapist_deputed
         from Patient.models import TherapistBooking
         from reshedule import therapist_requirements, therapy_needs_room, therapy_needs_bath, allocate_treatment_room
         from final_allocation import resolve_desired_gender
+        from allocation_engine.rules.hard_treatment import get_slot_session, patient_has_hard_treatment_in_session
 
         booking_id = request.GET.get('booking_id')
         if not booking_id:
@@ -9726,14 +10037,6 @@ def patient_emergency_afternoon_slots_api(request):
 
         if not booking.timeslot:
             return JsonResponse({'error': 'Booking does not have an assigned time slot'}, status=400)
-
-        # Ensure the booking is originally in the morning session
-        is_morning = EmergencyLeave.is_forenoon_slot(booking.timeslot)
-        if not is_morning:
-            return JsonResponse({
-                'success': False,
-                'error': 'This treatment is already scheduled in an afternoon session. Patient emergency reschedule applies only to morning session treatments.'
-            }, status=400)
 
         alloc = booking.allocation
         pat = alloc.patient if alloc else None
@@ -9770,28 +10073,60 @@ def patient_emergency_afternoon_slots_api(request):
         needs_room = therapy_needs_room(alloc)
         needs_bath = therapy_needs_bath(alloc)
         req_bathing_count = getattr(booking, 'bathing_therapists_count', 0) or getattr(alloc, 'bathing_therapists_count', 0) or (1 if needs_bath else 0)
+        is_hard_therapy = _is_hard_or_special_therapy(alloc, req)
 
         desired_gender = resolve_desired_gender(
             getattr(pat, 'pat_sex', None),
             getattr(pat, 'pat_age', None)
         )
 
-        # Query all active afternoon slots (slot_time >= 13:00), excluding 11:30 / 17:30 for Hard/Special treatments
-        afternoon_slots_qs = SlotMaster.objects.filter(
-            is_active=True,
-            slot_time__gte=time(13, 0)
-        )
-        if _is_hard_or_special_therapy(alloc, req):
-            afternoon_slots_qs = afternoon_slots_qs.exclude(
-                slot_time__in=[time(11, 30), time(17, 30)]
+        # Query all remaining eligible slots across morning and afternoon
+        candidate_slots_qs = _get_patient_emergency_candidate_slots_qs(booking, alloc, req)
+
+        # Precompute patient's other booked slot IDs / hard-treatment sessions on target_date
+        patient_busy_slot_ids = set()
+        hard_conflict_sessions = set()
+        if pat:
+            other_bookings = Booking.objects.filter(
+                allocation__patient=pat,
+                date=target_date,
+                status='scheduled',
+            ).exclude(pk=booking.id).exclude(allocation__status='cancelled')
+            patient_busy_slot_ids = set(
+                other_bookings.exclude(timeslot_id__isnull=True).values_list('timeslot_id', flat=True)
             )
-        afternoon_slots_qs = afternoon_slots_qs.order_by('slot_time')
+            if is_hard_therapy:
+                for sess in ('morning', 'evening'):
+                    if patient_has_hard_treatment_in_session(
+                        pat.id,
+                        target_date,
+                        sess,
+                        exclude_booking_id=booking.id,
+                        exclude_allocation_id=alloc.id if alloc else None,
+                    ):
+                        hard_conflict_sessions.add(sess)
 
         omitted_ids, omitted_codes_lower = _get_booking_omitted_therapist_sets(booking, alloc)
 
         evaluated_slots = []
 
-        for slot in afternoon_slots_qs:
+        for slot in candidate_slots_qs:
+            st_formatted = slot.slot_time.strftime('%I:%M %p').lstrip('0')
+            slot_sess = get_slot_session(slot)
+            is_slot_morning = EmergencyLeave.is_forenoon_slot(slot) if slot else (slot_sess == 'morning')
+            slot_session_label = 'Morning' if is_slot_morning else 'Afternoon'
+
+            # 0. Patient availability check at this slot
+            patient_available = True
+            patient_reason = ''
+            if slot.id in patient_busy_slot_ids:
+                patient_available = False
+                patient_reason = f'Patient already has another treatment at {st_formatted}'
+            elif is_hard_therapy and slot_sess in hard_conflict_sessions:
+                patient_available = False
+                sess_word = 'morning' if slot_sess == 'morning' else 'afternoon'
+                patient_reason = f'Patient already has a Hard treatment in the {sess_word} session'
+
             # 1. Room check
             room_available = False
             cand_room_no = '—'
@@ -9847,7 +10182,7 @@ def patient_emergency_afternoon_slots_api(request):
                     continue
 
                 if is_therapist_on_emergency_leave(tm, target_date, slot):
-                    unavailable_orig_therapists.append({'code': tc, 'name': ot['name'], 'reason': 'On emergency leave in afternoon'})
+                    unavailable_orig_therapists.append({'code': tc, 'name': ot['name'], 'reason': 'On emergency leave'})
                     continue
 
                 if TherapistLeaveMaster.objects.filter(therapist=tm, leave_day=target_date.weekday()).exists():
@@ -9862,9 +10197,9 @@ def patient_emergency_afternoon_slots_api(request):
                     unavailable_orig_therapists.append({'code': tc, 'name': ot['name'], 'reason': 'Omitted for this treatment'})
                     continue
 
-                # Check if booked at THIS afternoon slot (exclude current allocation which will move from morning)
+                # Check if booked at THIS slot (exclude current allocation which will move)
                 if TherapistBooking.objects.filter(therapist=tm, date=target_date, time_slot=slot, status='BOOKED').exclude(visit=alloc).exists():
-                    unavailable_orig_therapists.append({'code': tc, 'name': ot['name'], 'reason': f'Booked on another patient at {slot.slot_time.strftime("%I:%M %p").lstrip("0")}'})
+                    unavailable_orig_therapists.append({'code': tc, 'name': ot['name'], 'reason': f'Booked on another patient at {st_formatted}'})
                     continue
 
                 # Daily session count (excluding current allocation)
@@ -9909,14 +10244,25 @@ def patient_emergency_afternoon_slots_api(request):
                         break
 
             therapists_satisfied = (match_count + available_replacements_count) >= total_required
-            is_feasible = room_available and therapists_satisfied
+            is_feasible = patient_available and room_available and therapists_satisfied
 
-            st_formatted = slot.slot_time.strftime('%I:%M %p').lstrip('0')
+            unavailable_reason = ''
+            if not is_feasible:
+                if not patient_available:
+                    unavailable_reason = patient_reason
+                elif not room_available:
+                    unavailable_reason = room_reason or 'No treatment room available'
+                else:
+                    unavailable_reason = 'Therapists unavailable'
 
             evaluated_slots.append({
                 'slot_id': slot.id,
                 'slot_time': st_formatted,
                 'slot_number': slot.slot_number,
+                'session_name': slot_session_label,
+                'is_morning': is_slot_morning,
+                'patient_available': patient_available,
+                'unavailable_reason': unavailable_reason,
                 'room_no': cand_room_no,
                 'room_id': cand_room_id,
                 'room_available': room_available,
@@ -9976,8 +10322,8 @@ def patient_emergency_afternoon_slots_api(request):
 @api_access_required
 def patient_emergency_confirm_reschedule_api(request):
     """
-    Executes the Patient Emergency Reschedule due to fever.
-    Moves the booking from the morning session to the selected afternoon slot.
+    Executes the Patient Emergency Reschedule.
+    Moves the booking from its current slot to any remaining eligible slot on the same date.
     Retains available original therapists (maximum match) and assigns qualified replacements
     for any shortfall.
     Logs the event to SchedulingAuditLog.
@@ -9989,11 +10335,12 @@ def patient_emergency_confirm_reschedule_api(request):
         from datetime import time
         from django.db import models, transaction
         from .models import Booking, BookingAssignment, SchedulingAuditLog
-        from masters.models import SlotMaster, TherapistMaster, TherapistLeaveMaster, EmergencyLeave
+        from masters.models import SlotMaster, TherapistMaster, TherapistLeaveMaster
         from masters.models import is_therapist_on_emergency_leave, is_therapist_deputed, is_therapist_omitted_for_treatment, TherapyMaster
         from Patient.models import TherapistBooking, Therapist, TreatmentRoom, RoomBooking
         from reshedule import therapist_requirements, therapy_needs_room, therapy_needs_bath, allocate_treatment_room, create_room_booking_safe
         from final_allocation import resolve_desired_gender
+        from allocation_engine.rules.hard_treatment import get_slot_session, patient_has_hard_treatment_in_session
 
         data = json.loads(request.body)
         booking_id = data.get('booking_id')
@@ -10014,14 +10361,12 @@ def patient_emergency_confirm_reschedule_api(request):
         if not booking.timeslot:
             return JsonResponse({'error': 'Booking does not have an original timeslot'}, status=400)
 
-        # Validate original session is morning
-        if not EmergencyLeave.is_forenoon_slot(booking.timeslot):
-            return JsonResponse({'error': 'Patient emergency reschedule applies only to morning session treatments.'}, status=400)
-
-        # Validate target slot is afternoon
+        # Validate target slot is active and different from current slot
         target_slot = SlotMaster.objects.filter(id=target_slot_id, is_active=True).first()
-        if not target_slot or not target_slot.slot_time or target_slot.slot_time < time(13, 0):
-            return JsonResponse({'error': 'Target slot must be an active afternoon time slot (1:00 PM or later).'}, status=400)
+        if not target_slot or not target_slot.slot_time:
+            return JsonResponse({'error': 'Target slot must be an active time slot.'}, status=400)
+        if target_slot.id == booking.timeslot_id or target_slot.slot_time == booking.timeslot.slot_time:
+            return JsonResponse({'error': 'Target slot must be different from the current time slot.'}, status=400)
 
         alloc = booking.allocation
         pat = alloc.patient if alloc else None
@@ -10049,10 +10394,37 @@ def patient_emergency_confirm_reschedule_api(request):
             })
 
         req = therapist_requirements(alloc)
-        if _is_hard_or_special_therapy(alloc, req) and target_slot.slot_time in (time(11, 30), time(17, 30)):
+        is_hard_therapy = _is_hard_or_special_therapy(alloc, req)
+        if is_hard_therapy and target_slot.slot_time in (time(11, 30), time(17, 30)):
             return JsonResponse({
                 'error': 'Hard/Special treatments cannot be rescheduled to 11:30 AM or 5:30 PM.'
             }, status=400)
+        if not _get_patient_emergency_candidate_slots_qs(booking, alloc, req).filter(id=target_slot.id).exists():
+            return JsonResponse({
+                'error': 'Selected target slot is not eligible for this treatment.'
+            }, status=400)
+        if pat:
+            if Booking.objects.filter(
+                allocation__patient=pat,
+                date=target_date,
+                timeslot=target_slot,
+                status='scheduled',
+            ).exclude(pk=booking.id).exclude(allocation__status='cancelled').exists():
+                return JsonResponse({
+                    'error': 'Patient already has another scheduled treatment in the selected slot.'
+                }, status=400)
+            target_sess = get_slot_session(target_slot)
+            if is_hard_therapy and target_sess and patient_has_hard_treatment_in_session(
+                pat.id,
+                target_date,
+                target_sess,
+                exclude_booking_id=booking.id,
+                exclude_allocation_id=alloc.id if alloc else None,
+            ):
+                sess_word = 'morning' if target_sess == 'morning' else 'afternoon'
+                return JsonResponse({
+                    'error': f'Patient already has another Hard treatment in the {sess_word} session.'
+                }, status=400)
         total_required = int(req.get('total', len(before_therapists)) or len(before_therapists) or 1)
         needs_room = therapy_needs_room(alloc)
         needs_bath = therapy_needs_bath(alloc)
@@ -10334,7 +10706,7 @@ def patient_emergency_confirm_reschedule_api(request):
             after_slot_label = target_slot.slot_time.strftime('%I:%M %p').lstrip('0')
             after_room_label = booking.room.room_no if booking.room else '—'
 
-            default_reason = f"Patient Emergency Reschedule: moved from Morning ({before_slot_label}) to Afternoon ({after_slot_label})"
+            default_reason = f"Patient Emergency Reschedule: moved from {before_slot_label} to {after_slot_label}"
             final_reason = reason if reason else default_reason
 
             # 4. Record to SchedulingAuditLog
