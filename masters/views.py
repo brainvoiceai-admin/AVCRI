@@ -3053,6 +3053,11 @@ def _shift_eligible_slots_qs():
     )
 
 
+def _on_call_eligible_slots_qs():
+    """Return active standard slots eligible for on-call therapist slot-wise scheduling."""
+    return _shift_eligible_slots_qs().order_by('slot_number')
+
+
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('shift_master_manage'), name='dispatch')
 class ShiftMasterManagementView(MasterListQueryMixin, ListView):
@@ -3840,12 +3845,11 @@ class TherapistMasterManagementView(MasterListQueryMixin, ListView):
             TherapistTreatmentOmission.objects.filter(status='pending', is_active=True)
         ))
         context['can_approve_omissions'] = can_approve_treatment_omission(self.request.user)
-        context['available_slots'] = SlotMaster.objects.filter(is_active=True).order_by('slot_number')
+        context['available_slots'] = _on_call_eligible_slots_qs()
         context['today_date'] = datetime.date.today().strftime('%Y-%m-%d')
         context['on_call_count'] = TherapistMaster.objects.filter(is_on_call=True).count()
         context['on_call_on_count'] = TherapistMaster.objects.filter(is_on_call=True, on_call_status=True).count()
         context['on_call_off_count'] = TherapistMaster.objects.filter(is_on_call=True, on_call_status=False).count()
-        context['available_slots'] = SlotMaster.objects.filter(is_active=True).order_by('slot_number')
         # Bulk upload context
         # Note: Therapist master has complex relationships, basic bulk upload support
         context['master_type'] = 'therapist'
@@ -3962,7 +3966,7 @@ class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
         context['deputation_remarks'] = ''
         context['selected_shift_ids'] = []
         context['is_on_call_mode'] = self.request.GET.get('on_call') == '1'
-        context['available_slots'] = ShiftMaster.objects.none() if False else SlotMaster.objects.filter(is_active=True).order_by('slot_number')
+        context['available_slots'] = _on_call_eligible_slots_qs()
         context['selected_on_call_slot_ids'] = [int(s) for s in self.request.POST.getlist('on_call_slot_ids') if s.isdigit()] if self.request.method == 'POST' else []
         context['object'] = None
         return context
@@ -4065,7 +4069,10 @@ class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
         instance.save()
 
         if instance.is_on_call:
-            selected_slot_ids = [int(sid) for sid in self.request.POST.getlist('on_call_slot_ids') if sid.isdigit()]
+            raw_slot_ids = [int(sid) for sid in self.request.POST.getlist('on_call_slot_ids') if sid.isdigit()]
+            selected_slot_ids = list(
+                _on_call_eligible_slots_qs().filter(id__in=raw_slot_ids).values_list('id', flat=True)
+            )
             instance.on_call_slots.set(selected_slot_ids)
             slot_names_log = ""
             if selected_slot_ids:
@@ -4212,8 +4219,13 @@ class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         context['approved_omitted_treatment_ids'] = set(self.object.treatment_omissions.filter(status='approved', is_active=True).values_list('treatment_id', flat=True))
         context['pending_omitted_treatment_ids'] = set(self.object.treatment_omissions.filter(status='pending', is_active=True).values_list('treatment_id', flat=True))
         context['can_approve_omissions'] = can_approve_treatment_omission(self.request.user)
-        context['available_slots'] = SlotMaster.objects.filter(is_active=True).order_by('slot_number')
-        context['selected_on_call_slot_ids'] = list(self.object.on_call_slots.values_list('id', flat=True)) if self.object.is_on_call else []
+        eligible_slots_qs = _on_call_eligible_slots_qs()
+        eligible_slot_ids = set(eligible_slots_qs.values_list('id', flat=True))
+        context['available_slots'] = eligible_slots_qs
+        context['selected_on_call_slot_ids'] = [
+            sid for sid in self.object.on_call_slots.values_list('id', flat=True)
+            if sid in eligible_slot_ids
+        ] if self.object.is_on_call else []
         
         return context
     
@@ -4234,7 +4246,10 @@ class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
 
         # Save on-call slots if on-call
         if self.object.is_on_call:
-            selected_slot_ids = [int(sid) for sid in self.request.POST.getlist('on_call_slot_ids') if sid.isdigit()]
+            raw_slot_ids = [int(sid) for sid in self.request.POST.getlist('on_call_slot_ids') if sid.isdigit()]
+            selected_slot_ids = list(
+                _on_call_eligible_slots_qs().filter(id__in=raw_slot_ids).values_list('id', flat=True)
+            )
             self.object.on_call_slots.set(selected_slot_ids)
 
         # Log on-call status change if modified
@@ -6904,11 +6919,15 @@ def toggle_on_call_status_view(request, pk):
             raw_slots = request.POST.getlist('on_call_slot_ids') or request.GET.getlist('on_call_slot_ids')
             if not raw_slots and (request.POST.get('slots') or request.GET.get('slots')):
                 raw_slots = str(request.POST.get('slots') or request.GET.get('slots')).split(',')
+            parsed_slot_ids = []
             for sid in raw_slots:
                 try:
-                    selected_slot_ids.append(int(str(sid).strip()))
+                    parsed_slot_ids.append(int(str(sid).strip()))
                 except (ValueError, TypeError):
                     continue
+            selected_slot_ids = list(
+                _on_call_eligible_slots_qs().filter(id__in=parsed_slot_ids).values_list('id', flat=True)
+            )
             therapist.on_call_slots.set(selected_slot_ids)
         else:
             therapist.on_call_slots.clear()

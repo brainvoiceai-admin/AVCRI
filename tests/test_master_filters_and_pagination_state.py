@@ -470,3 +470,57 @@ class MasterFiltersAndPaginationStateTests(TestCase):
                 )
                 self.assertEqual(resp.status_code, 302)
                 self.assertEqual(resp["Location"], reverse("unit_list"))
+
+    def test_on_call_therapist_excludes_vamanam_5_and_530_slots(self):
+        slot_0630 = SlotMaster.objects.create(
+            slot_number=1, slot_time=time(6, 30), slot_name="Slot 1", is_vamanam_slot=True, is_active=True
+        )
+        slot_0830 = SlotMaster.objects.create(
+            slot_number=2, slot_time=time(8, 30), slot_name="Slot 2", is_vamanam_slot=False, is_active=True
+        )
+        slot_0500 = SlotMaster.objects.create(
+            slot_number=8, slot_time=time(5, 0), slot_name="Vamanam Slot (05:00 AM)", is_vamanam_slot=False, is_active=True
+        )
+        slot_0530 = SlotMaster.objects.create(
+            slot_number=9, slot_time=time(5, 30), slot_name="Vamanam Slot (05:30 AM)", is_vamanam_slot=False, is_active=True
+        )
+
+        therapist = TherapistMaster.objects.create(
+            therapist_code="THP9001",
+            therapist_name="On Call Tester",
+            is_on_call=True,
+            on_call_status=True,
+            is_active=True,
+        )
+
+        for resp in (
+            self.client.get(reverse("therapist_master_add") + "?on_call=1"),
+            self.client.get(reverse("therapist_master_update", args=[therapist.pk])),
+            self.client.get(reverse("therapist_master_manage")),
+        ):
+            self.assertEqual(resp.status_code, 200)
+            available_ids = list(resp.context["available_slots"].values_list("id", flat=True))
+            self.assertIn(slot_0630.id, available_ids)
+            self.assertIn(slot_0830.id, available_ids)
+            self.assertNotIn(slot_0500.id, available_ids)
+            self.assertNotIn(slot_0530.id, available_ids)
+            html = resp.content.decode("utf-8")
+            self.assertNotIn(f'id="id_on_call_slot_{slot_0500.id}"', html)
+            self.assertNotIn(f'id="id_on_call_slot_{slot_0530.id}"', html)
+            self.assertNotIn(f'id="modal_slot_{slot_0500.id}"', html)
+            self.assertNotIn(f'id="modal_slot_{slot_0530.id}"', html)
+            self.assertNotIn("05:00 AM", html)
+            self.assertNotIn("05:30 AM", html)
+
+        toggle_resp = self.client.post(
+            reverse("therapist_master_toggle_on_call", args=[therapist.pk]),
+            {
+                "status": "on",
+                "on_call_slot_ids": [str(slot_0630.id), str(slot_0500.id), str(slot_0530.id)],
+            },
+        )
+        self.assertEqual(toggle_resp.status_code, 302)
+        self.assertEqual(
+            list(therapist.on_call_slots.values_list("id", flat=True)),
+            [slot_0630.id],
+        )

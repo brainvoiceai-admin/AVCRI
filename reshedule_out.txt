@@ -1,31 +1,13 @@
-Traceback (most recent call last):
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\test_reshedule.py", line 11, in <module>
-    res = expand_therapies_for_visit(3068, '2026-03-11', create_bookings=True)
-          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\reshedule.py", line 4895, in expand_therapies_for_visit
-    allocation = TherapyAllocation.objects.filter(pk=therapy_allocation_id).first()
-                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\django\db\models\query.py", line 1104, in first
-    for obj in queryset[:1]:
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\django\db\models\query.py", line 384, in __iter__
-    self._fetch_all()
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\django\db\models\query.py", line 1949, in _fetch_all
-    self._result_cache = list(self._iterable_class(self))
-                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\django\db\models\query.py", line 91, in __iter__
-    results = compiler.execute_sql(
-              ^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\django\db\models\sql\compiler.py", line 1621, in execute_sql
-    cursor = self.connection.cursor()
-             ^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\django\utils\asyncio.py", line 26, in inner
-    return func(*args, **kwargs)
-           ^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\django\db\backends\base\base.py", line 320, in cursor
-    return self._cursor()
-           ^^^^^^^^^^^^^^
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\django\db\backends\base\base.py", line 296, in _cursor
-    self.ensure_connection()
-  File "C:\Users\irfah\OneDrive\Desktop\AVCRI\venv\Lib\site-packages\pytest_django\plugin.py", line 908, in _blocking_wrapper
-    raise RuntimeError(
-RuntimeError: Database access not allowed, use the "django_db" mark, or the "db" or "transactional_db" fixtures to enable it.
+[RESCHEDULE] [CLEAN] Cleared existing bookings/assignments for allocation 3068 on 2026-03-11 to prevent ghost therapists
+[RESCHEDULE PASS1] Built booking_continuity_map with 0 continuity assignments
+[RESCHEDULE PASS2] booking_continuity_map has 1 entries (from PASS 1)
+[RESCHEDULE PASS2] Booking 21724: Using 0 continuity therapists from PASS 1: []
+[RESCHEDULE PASS2] Using 0 continuity therapists from PASS 1: []
+[RESCHEDULE PASS2] ========== CHECKING PATIENT HISTORY FOR BOOKING 21724 ==========
+[RESCHEDULE PASS2] Patient: BARINDRA PATEL (Reg No: 114042025)
+[RESCHEDULE PASS2] Target Date: 2026-03-11, Slot: 7
+[RESCHEDULE PASS2] [FAIL] Patient is NOT a repeated visitor - Skipping PatientHistory check
+[RESCHEDULE PASS2] ========== END PATIENT HISTORY CHECK (Not a repeated visitor) ==========
+[RESCHEDULE PASS2] ========== END PATIENT HISTORY CHECK ==========
+[RESCHEDULE] Using first assigned bathing therapist THP1004 for patient 742 (no continuity available)
+RESULT: [{'booking_id': 21724, 'allocation_id': 3068, 'date': '2026-03-11', 'therapy_name': 'Full body Sudhikalpana Dhara (3T)', 'slot': '08:30', 'status': 'BOOKED', 'reason': None, 'room_no': 'TRC-12', 'therapists': [{'therapist_code': 'THP1004', 'is_bathing': True, 'is_helping': False}, {'therapist_code': 'THP1206', 'is_bathing': False, 'is_helping': False}, {'therapist_code': 'THP1025', 'is_bathing': False, 'is_helping': False}]}]
