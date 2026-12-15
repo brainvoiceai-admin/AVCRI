@@ -233,3 +233,314 @@ class TodayCancelUpdateAndStatusCountsTests(TestCase):
             r1_data = json.loads(r1_resp.content)
             self.assertEqual(r1_data["status_summary"], {"allocated": 1, "draft": 5, "cancelled": 1})
             self.assertEqual(r1_data["overall_status"], "allocated")
+
+    def test_noop_update_therapy_and_prescription_do_not_bump_updated_at(self):
+        """Clicking Update without changing any field must not bump updated_at or log a change."""
+        from django.conf import settings
+        from Sheduling.models import PrescriptionAllocation, PrescriptionChangeLog
+        from Sheduling.views import prescription_entry_page
+
+        today = date.today()
+        end_date = today + timedelta(days=2)
+
+        # 1. Therapy allocate + no-op update
+        alloc_resp = self._post_action(
+            "allocate",
+            {
+                "patient_reg_no": self.patient.pat_reg_no,
+                "patient_name": self.patient.pat_name,
+                "therapy_code": self.therapy.therapy_code,
+                "therapy_name": self.therapy.therapy_name,
+                "slot": "08:30",
+                "ext_int": "External",
+                "usage": "ABF",
+                "from_date": today.isoformat(),
+                "to_date": end_date.isoformat(),
+                "days": 3,
+                "items_groups": [],
+            },
+        )
+        self.assertIn(alloc_resp.status_code, (200, 201), alloc_resp.content)
+        th_id = json.loads(alloc_resp.content)["allocation_id"]
+        th_alloc = TherapyAllocation.objects.get(pk=th_id)
+        orig_th_updated_at = th_alloc.updated_at
+
+        noop_th_resp = self._post_action(
+            "update_therapy",
+            {
+                "allocation_id": th_id,
+                "therapy_code": self.therapy.therapy_code,
+                "therapy_name": self.therapy.therapy_name,
+                "slot": "08:30",
+                "ext_int": "External",
+                "usage": "ABF",
+                "from_date": today.isoformat(),
+                "to_date": end_date.isoformat(),
+                "items_groups": [],
+            },
+        )
+        self.assertEqual(noop_th_resp.status_code, 200, noop_th_resp.content)
+        noop_th_data = json.loads(noop_th_resp.content)
+        self.assertTrue(noop_th_data.get("unchanged"))
+        th_alloc.refresh_from_db()
+        self.assertEqual(th_alloc.updated_at, orig_th_updated_at)
+
+        # Real therapy change updates updated_at
+        real_th_resp = self._post_action(
+            "update_therapy",
+            {
+                "allocation_id": th_id,
+                "therapy_code": self.therapy.therapy_code,
+                "therapy_name": self.therapy.therapy_name,
+                "slot": "08:30",
+                "ext_int": "External",
+                "usage": "BBF",
+                "from_date": today.isoformat(),
+                "to_date": end_date.isoformat(),
+                "items_groups": [],
+            },
+        )
+        self.assertEqual(real_th_resp.status_code, 200, real_th_resp.content)
+        self.assertFalse(json.loads(real_th_resp.content).get("unchanged", False))
+        th_alloc.refresh_from_db()
+        self.assertGreater(th_alloc.updated_at, orig_th_updated_at)
+
+        # 2. Prescription allocate + no-op update
+        def _post_rx(action, payload):
+            req = self.rf.post(
+                f"/sheduling/prescription-entry/?action={action}",
+                data=json.dumps(payload),
+                content_type="application/json",
+            )
+            req.user = self.user
+            return prescription_entry_page(req)
+
+        rx_alloc_resp = _post_rx(
+            "allocate",
+            {
+                "patient_reg_no": self.patient.pat_reg_no,
+                "patient_name": self.patient.pat_name,
+                "prescription_name": "Kashayam",
+                "scope": "Internal",
+                "usage": "M",
+                "from_date": today.isoformat(),
+                "to_date": end_date.isoformat(),
+                "days": 3,
+                "items_groups": [
+                    {
+                        "items": [{"item_code": "MED1", "item_name": "Med One"}],
+                        "dosage": "15",
+                        "uno": "ml",
+                        "medication_usage": "Before food",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(rx_alloc_resp.status_code, 200, rx_alloc_resp.content)
+        rx_id = json.loads(rx_alloc_resp.content)["allocation_id"]
+        rx_alloc = PrescriptionAllocation.objects.get(pk=rx_id)
+        orig_rx_updated_at = rx_alloc.updated_at
+        logs_before = PrescriptionChangeLog.objects.filter(patient_id=self.patient.id).count()
+
+        noop_rx_resp = _post_rx(
+            "update_prescription",
+            {
+                "allocation_id": rx_id,
+                "prescription_name": "Kashayam",
+                "scope": "Internal",
+                "usage": "M",
+                "from_date": today.isoformat(),
+                "to_date": end_date.isoformat(),
+                "days": 3,
+                "items_groups": [
+                    {
+                        "items": [{"item_code": "MED1", "item_name": "Med One"}],
+                        "dosage": "15",
+                        "uno": "ml",
+                        "medication_usage": "Before food",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(noop_rx_resp.status_code, 200, noop_rx_resp.content)
+        self.assertTrue(json.loads(noop_rx_resp.content).get("unchanged"))
+        rx_alloc.refresh_from_db()
+        self.assertEqual(rx_alloc.updated_at, orig_rx_updated_at)
+        self.assertEqual(PrescriptionChangeLog.objects.filter(patient_id=self.patient.id).count(), logs_before)
+
+        # Real prescription change logs update and bumps updated_at
+        real_rx_resp = _post_rx(
+            "update_prescription",
+            {
+                "allocation_id": rx_id,
+                "prescription_name": "Kashayam",
+                "scope": "Internal",
+                "usage": "M, N",
+                "from_date": today.isoformat(),
+                "to_date": end_date.isoformat(),
+                "days": 3,
+                "items_groups": [
+                    {
+                        "items": [{"item_code": "MED1", "item_name": "Med One"}],
+                        "dosage": "20",
+                        "uno": "ml",
+                        "medication_usage": "Before food",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(real_rx_resp.status_code, 200, real_rx_resp.content)
+        self.assertFalse(json.loads(real_rx_resp.content).get("unchanged", False))
+        rx_alloc.refresh_from_db()
+        self.assertGreater(rx_alloc.updated_at, orig_rx_updated_at)
+        self.assertGreater(PrescriptionChangeLog.objects.filter(patient_id=self.patient.id).count(), logs_before)
+
+        # 3. Verify CSS action colors match Added=Blue, Edit=Yellow, Resumed=Green, Cancel=Red
+        for css_rel in ("static/css/updated_dash_therapy_entry.css", "static/css/updated_dash_prescription_entry.css"):
+            css_text = (settings.BASE_DIR / css_rel).read_text(encoding="utf-8")
+            self.assertIn(".action-resumed {\n  background: #16a34a", css_text.replace("\r\n", "\n"))
+            self.assertIn("tr.action-added {\n  background: #ebf5ff", css_text.replace("\r\n", "\n"))
+            self.assertIn("tr.action-updated {\n  background: #fff8e1", css_text.replace("\r\n", "\n"))
+            self.assertIn("tr.action-resumed {\n  background: #f0fdf4", css_text.replace("\r\n", "\n"))
+            self.assertIn("tr.action-cancelled {\n  background: #ffebee", css_text.replace("\r\n", "\n"))
+
+    def test_future_cancel_and_resume_do_not_mark_today_cancelled_or_resumed(self):
+        """
+        Cancelling or resuming future dates (while today's date remains active) must set
+        today_is_cancelled=False and today_is_resumed=False on both patient_therapies and
+        patient_prescriptions; cancelling/resuming today's date itself flips those flags True.
+        """
+        from Sheduling.views import prescription_entry_page
+
+        today = date.today()
+        tomorrow = today + timedelta(days=1)
+        end_date = today + timedelta(days=3)
+
+        # --- Therapy flow ---
+        alloc_resp = self._post_action(
+            "allocate",
+            {
+                "patient_reg_no": self.patient.pat_reg_no,
+                "patient_name": self.patient.pat_name,
+                "therapy_code": self.therapy.therapy_code,
+                "therapy_name": self.therapy.therapy_name,
+                "slot": "08:30",
+                "from_date": today.isoformat(),
+                "to_date": end_date.isoformat(),
+                "days": 4,
+                "items_groups": [],
+            },
+        )
+        self.assertIn(alloc_resp.status_code, (200, 201), alloc_resp.content)
+        th_id = json.loads(alloc_resp.content)["allocation_id"]
+
+        # Cancel ONLY tomorrow..end_date (today stays active)
+        c_future = self._post_action(
+            "cancel_therapy",
+            {
+                "allocation_id": th_id,
+                "cancel_from": tomorrow.isoformat(),
+                "cancel_to": end_date.isoformat(),
+                "reason": "Cancel future only",
+            },
+        )
+        self.assertEqual(c_future.status_code, 200, c_future.content)
+        th_row = next(t for t in json.loads(self._get_action("patient_therapies", {"patient_reg_no": self.patient.pat_reg_no}).content) if t["allocation_id"] == th_id)
+        self.assertFalse(th_row["today_is_cancelled"])
+        self.assertFalse(th_row["today_is_resumed"])
+
+        # Resume ONLY tomorrow (a future date) -> today_is_resumed still False
+        r_future = self._post_action(
+            "resume_therapy",
+            {"allocation_id": th_id, "resume_date": tomorrow.isoformat()},
+        )
+        self.assertEqual(r_future.status_code, 200, r_future.content)
+        th_row = next(t for t in json.loads(self._get_action("patient_therapies", {"patient_reg_no": self.patient.pat_reg_no}).content) if t["allocation_id"] == th_id)
+        self.assertFalse(th_row["today_is_cancelled"])
+        self.assertFalse(th_row["today_is_resumed"])
+
+        # Now cancel TODAY -> today_is_cancelled=True
+        c_today = self._post_action(
+            "cancel_therapy",
+            {
+                "allocation_id": th_id,
+                "cancel_from": today.isoformat(),
+                "cancel_to": today.isoformat(),
+                "reason": "Cancel today",
+            },
+        )
+        self.assertEqual(c_today.status_code, 200, c_today.content)
+        th_row = next(t for t in json.loads(self._get_action("patient_therapies", {"patient_reg_no": self.patient.pat_reg_no}).content) if t["allocation_id"] == th_id)
+        self.assertTrue(th_row["today_is_cancelled"])
+        self.assertFalse(th_row["today_is_resumed"])
+
+        # Resume TODAY -> today_is_cancelled=False, today_is_resumed=True
+        r_today = self._post_action(
+            "resume_therapy",
+            {"allocation_id": th_id, "resume_date": today.isoformat()},
+        )
+        self.assertEqual(r_today.status_code, 200, r_today.content)
+        th_row = next(t for t in json.loads(self._get_action("patient_therapies", {"patient_reg_no": self.patient.pat_reg_no}).content) if t["allocation_id"] == th_id)
+        self.assertFalse(th_row["today_is_cancelled"])
+        self.assertTrue(th_row["today_is_resumed"])
+
+        # --- Prescription flow ---
+        def _post_rx(action, payload):
+            req = self.rf.post(
+                f"/sheduling/prescription-entry/?action={action}",
+                data=json.dumps(payload),
+                content_type="application/json",
+            )
+            req.user = self.user
+            return prescription_entry_page(req)
+
+        def _get_rx(action, params):
+            req = self.rf.get("/sheduling/prescription-entry/", {"action": action, **params})
+            req.user = self.user
+            return prescription_entry_page(req)
+
+        rx_alloc = _post_rx(
+            "allocate",
+            {
+                "patient_reg_no": self.patient.pat_reg_no,
+                "patient_name": self.patient.pat_name,
+                "prescription_name": "FutureCancelRx",
+                "scope": "Internal",
+                "usage": "M",
+                "from_date": today.isoformat(),
+                "to_date": end_date.isoformat(),
+                "days": 4,
+                "items_groups": [{"items": [{"item_code": "MED1", "item_name": "Med One"}], "dosage": "10", "uno": "ml"}],
+            },
+        )
+        self.assertEqual(rx_alloc.status_code, 200, rx_alloc.content)
+        rx_id = json.loads(rx_alloc.content)["allocation_id"]
+
+        # Cancel tomorrow..end_date -> today_is_cancelled=False
+        rx_cf = _post_rx(
+            "cancel_prescription",
+            {"allocation_id": rx_id, "cancel_from": tomorrow.isoformat(), "cancel_to": end_date.isoformat(), "reason": "Future cancel"},
+        )
+        self.assertEqual(rx_cf.status_code, 200, rx_cf.content)
+        rx_row = next(r for r in json.loads(_get_rx("patient_prescriptions", {"patient_reg_no": self.patient.pat_reg_no}).content) if r["id"] == rx_id)
+        self.assertFalse(rx_row["today_is_cancelled"])
+        self.assertFalse(rx_row["today_is_resumed"])
+
+        # Cancel today -> today_is_cancelled=True
+        rx_ct = _post_rx(
+            "cancel_prescription",
+            {"allocation_id": rx_id, "cancel_from": today.isoformat(), "cancel_to": today.isoformat(), "reason": "Today cancel"},
+        )
+        self.assertEqual(rx_ct.status_code, 200, rx_ct.content)
+        rx_row = next(r for r in json.loads(_get_rx("patient_prescriptions", {"patient_reg_no": self.patient.pat_reg_no}).content) if r["id"] == rx_id)
+        self.assertTrue(rx_row["today_is_cancelled"])
+
+        # Resume today -> today_is_cancelled=False, today_is_resumed=True
+        rx_rt = _post_rx(
+            "resume_prescription",
+            {"allocation_id": rx_id, "resume_date": today.isoformat()},
+        )
+        self.assertEqual(rx_rt.status_code, 200, rx_rt.content)
+        rx_row = next(r for r in json.loads(_get_rx("patient_prescriptions", {"patient_reg_no": self.patient.pat_reg_no}).content) if r["id"] == rx_id)
+        self.assertFalse(rx_row["today_is_cancelled"])
+        self.assertTrue(rx_row["today_is_resumed"])

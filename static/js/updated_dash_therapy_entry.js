@@ -75,17 +75,73 @@ $(function () {
   const $vipSelect = $('#vip-select');
   const $bathingTherapistsGroup = $('#bathing-therapists-group');
   const $bathingTherapistsCount = $('#bathing-therapists-count');
+  const $bathingTherapistsNote = $('#bathing-therapists-disabled-note');
 
-  $wheelchairSelect.on('change', function () {
-    if ($(this).val() === 'Yes') {
-      $bathingTherapistsGroup.slideDown(150);
-      if (!$bathingTherapistsCount.val() || parseInt($bathingTherapistsCount.val(), 10) < 1) {
-        $bathingTherapistsCount.val(1);
+  function getSelectedTherapyData() {
+    try {
+      const selData = $therapySelect.select2('data');
+      if (selData && selData.length > 0 && selData[0].id) {
+        return selData[0];
       }
-    } else {
-      $bathingTherapistsGroup.slideUp(150);
+    } catch (e) { /* Select2 may not be initialized yet */ }
+    const val = $therapySelect.val();
+    if (val) {
+      return $therapySelect.find('option:selected').data('data') || null;
+    }
+    return null;
+  }
+
+  function getSelectedTherapyRequiresBathing() {
+    const th = getSelectedTherapyData();
+    if (!th) return true;
+    if (String(th.therapy_category || '').trim().toLowerCase() === 'nurse treatment') {
+      return false;
+    }
+    if (th.bathing_required !== undefined && th.bathing_required !== null && String(th.bathing_required).trim() !== '') {
+      return String(th.bathing_required).trim().toLowerCase() === 'yes';
+    }
+    return true;
+  }
+
+  function syncBathingTherapistsField(preferredCount) {
+    const isWc = ($wheelchairSelect.val() === 'Yes');
+    if (!isWc) {
+      $bathingTherapistsGroup.slideUp(150).removeClass('opacity-75');
+      $bathingTherapistsCount.prop('disabled', false).attr('placeholder', 'e.g. 2').removeAttr('title').val(1);
+      $bathingTherapistsNote.hide();
+      return;
+    }
+
+    $bathingTherapistsGroup.slideDown(150);
+    if (!getSelectedTherapyRequiresBathing()) {
+      $bathingTherapistsCount
+        .prop('disabled', true)
+        .val('')
+        .attr('placeholder', 'Not required')
+        .attr('title', 'Bathing therapists are not required for the selected treatment');
+      $bathingTherapistsGroup.addClass('opacity-75');
+      $bathingTherapistsNote.show();
+      return;
+    }
+
+    $bathingTherapistsCount.prop('disabled', false).attr('placeholder', 'e.g. 2').removeAttr('title');
+    $bathingTherapistsGroup.removeClass('opacity-75');
+    $bathingTherapistsNote.hide();
+    if (preferredCount !== undefined && preferredCount !== null && parseInt(preferredCount, 10) >= 1) {
+      $bathingTherapistsCount.val(parseInt(preferredCount, 10));
+    } else if (!$bathingTherapistsCount.val() || parseInt($bathingTherapistsCount.val(), 10) < 1) {
       $bathingTherapistsCount.val(1);
     }
+  }
+
+  function getEffectiveBathingTherapistsCount() {
+    if ($wheelchairSelect.val() !== 'Yes') return 0;
+    if ($bathingTherapistsCount.prop('disabled') || !getSelectedTherapyRequiresBathing()) return 0;
+    return parseInt($bathingTherapistsCount.val(), 10) || 1;
+  }
+
+  $wheelchairSelect.on('change', function () {
+    syncBathingTherapistsField();
   });
 
   $vipSelect.on('change', function () {
@@ -312,83 +368,103 @@ $(function () {
   let resumingTherapyIndex = null;
   let selectedPatient = null;
   let therapyActionById = {};
+  let editTherapyBaseline = null;
   // Track insertion index for item groups to preserve order during edits
   let editingGroupInsertionIndex = null;
+
+  function canonicalTherapyKey(t) {
+    if (!t) return '';
+    const raw = (t.allocation_id != null && String(t.allocation_id).trim() !== '') ? t.allocation_id : t.id;
+    if (raw == null || String(raw).trim() === '') return '';
+    const s = String(raw).trim();
+    if (s === 'undefined' || s === 'null') return '';
+    return s;
+  }
 
   // Track the last action performed on each therapy so we can color-code rows
   // This in-memory dict is only used as an immediate-session override (e.g. right after an
   // edit action so the row turns yellow before the page re-fetches from the DB).
   function rememberTherapyAction(id, action) {
     if (!id) return;
-    const key = String(id);
+    const key = String(id).trim();
+    if (!key || key === 'undefined' || key === 'null') return;
     therapyActionById[key] = action;
   }
 
-  // Derive the row colour action from DB-persisted timestamps.
-  // Priority: cancelled_at > resumed_at > updated_today > created_today > default(added)
+  // Derive the row colour action from DB-persisted timestamps (today only).
+  // Colors: Added -> Blue, Updated (today) -> Yellow, Resumed (today) -> Green, Cancelled (today) -> Red.
   function deriveTherapyActionFromDB(t) {
-    // Get local date string YYYY-MM-DD
-    const now = new Date();
-    const todayStr = now.getFullYear() + '-' +
-      String(now.getMonth() + 1).padStart(2, '0') + '-' +
-      String(now.getDate()).padStart(2, '0');
+    const todayStr = _todayStr();
 
-    // Helper: extract YYYY-MM-DD from an ISO timestamp
     function dateOf(ts) {
       if (!ts || ts === 'null') return null;
       return String(ts).slice(0, 10);
     }
+    function tsMs(ts) {
+      if (!ts || ts === 'null') return 0;
+      const ms = new Date(ts).getTime();
+      return isNaN(ms) ? 0 : ms;
+    }
 
-    const cancelledAtDate = dateOf(t.cancelled_at);
-    const resumedAtDate = dateOf(t.resumed_at);
-    const updatedAtDate = dateOf(t.updated_at);
-    const createdAtDate = dateOf(t.created_at);
+    const todayIsCancelled = (t.today_is_cancelled !== undefined)
+      ? Boolean(t.today_is_cancelled)
+      : !!(t.cancelled_date_from && t.cancelled_date_to &&
+           t.cancelled_date_from !== 'null' && t.cancelled_date_to !== 'null' &&
+           todayStr >= t.cancelled_date_from && todayStr <= t.cancelled_date_to);
+    const todayIsResumed = (t.today_is_resumed !== undefined)
+      ? Boolean(t.today_is_resumed)
+      : (!todayIsCancelled && !!(t.resumed_at && t.resumed_at !== 'null' && dateOf(t.resumed_at) === todayStr));
 
-    // 1. Cancelled: cancelled_at is set
-    if (t.cancelled_at && t.cancelled_at !== 'null') {
-      // Unless it was resumed AFTER being cancelled
-      if (t.resumed_at && t.resumed_at !== 'null' && t.resumed_at >= t.cancelled_at) {
-        return 'resumed';
-      }
+    const resumeMs = todayIsResumed ? tsMs(t.resumed_at) : 0;
+    const rawCancelMs = tsMs(t.cancelled_at);
+    const rawResumeMs = tsMs(t.resumed_at);
+    const upMs = tsMs(t.updated_at);
+    const crMs = tsMs(t.created_at);
+    const saveFromCancelOrResume =
+      (rawCancelMs > 0 && Math.abs(upMs - rawCancelMs) <= 2000) ||
+      (rawResumeMs > 0 && Math.abs(upMs - rawResumeMs) <= 2000);
+    const updatedToday = !!(
+      dateOf(t.updated_at) === todayStr &&
+      upMs > 0 && crMs > 0 &&
+      (upMs - crMs) > 10000 &&
+      !saveFromCancelOrResume
+    );
+
+    // 1. Today's date is cancelled -> Red
+    if (todayIsCancelled) {
       return 'cancelled';
     }
 
-    // 2. Resumed (has resumed_at and no active cancellation)
-    if (t.resumed_at && t.resumed_at !== 'null') {
+    // 2. Today's date was resumed today (unless meaningfully edited afterwards today) -> Green
+    if (todayIsResumed && (!updatedToday || (upMs - resumeMs) <= 2000)) {
       return 'resumed';
     }
 
-    // 3. Updated today: Compare timestamps with a threshold to ignore immediate background saves
-    // If updated_at is at least 10 seconds later than created_at AND update happened today
-    if (updatedAtDate === todayStr && t.updated_at && t.created_at) {
-      const upTs = new Date(t.updated_at).getTime();
-      const crTs = new Date(t.created_at).getTime();
-      if (!isNaN(upTs) && !isNaN(crTs) && (upTs - crTs) > 10000) { // 10 sec diff
-        return 'updated';
-      }
+    // 3. Updated today with actual changes (save timestamp > 10s after creation) -> Yellow
+    if (updatedToday) {
+      return 'updated';
     }
 
-    // 4. Newly created today or Pre-existing (Default)
-    // Blue for everything else that isn't cancelled/resumed/recently-updated
+    // 4. Added / Active (Default: Blue)
     return 'added';
   }
 
   function decorateTherapyList(list) {
     return (list || []).map(t => {
-      // Check in-memory session override first (set immediately after a user action
-      // so the UI is responsive without waiting for DB round-trip)
-      const key1 = t.allocation_id ? String(t.allocation_id) : null;
-      const key2 = t.id ? String(t.id) : null;
-      const key3 = t.therapy_code ? String(t.therapy_code) : null;
-      const sessionOverride = (key1 && therapyActionById[key1]) ||
-        (key2 && therapyActionById[key2]) ||
-        (key3 && therapyActionById[key3]) || '';
+      const thKey = canonicalTherapyKey(t);
+      const sessionOverride = thKey ? (therapyActionById[thKey] || '') : '';
 
       // DB-derived action (persistent, survives navigation)
       const dbDerived = deriveTherapyActionFromDB(t);
 
-      // Session override wins for current session; DB-derived is authoritative on reload
-      const action = sessionOverride || dbDerived;
+      // Session wins for immediate feedback, but stale 'added' must not hide cancel/resume
+      let action = sessionOverride || dbDerived;
+      if (sessionOverride === 'added' && (dbDerived === 'cancelled' || dbDerived === 'resumed')) {
+        action = dbDerived;
+      }
+      if (sessionOverride === 'updated' && dbDerived === 'cancelled') {
+        action = dbDerived;
+      }
       return { ...t, last_action: action };
     });
   }
@@ -739,7 +815,7 @@ $(function () {
     selectedPatient = null;
     $wheelchairSelect.val('No').trigger('change');
     $vipSelect.val('No').trigger('change');
-    $bathingTherapistsCount.val(1);
+    syncBathingTherapistsField(1);
     $('#header-patient-select').val('');
     $('#hdr-pat-name').text('No patient selected');
     updatePatientAvatar(null);
@@ -939,6 +1015,7 @@ $(function () {
           therapy_code: t.therapy_code,
           therapy_category: t.therapy_category || '',
           total_no_of_therapist: t.total_no_of_therapist !== undefined ? t.total_no_of_therapist : 1,
+          bathing_required: t.bathing_required || '',
           is_vamanam: !!t.is_vamanam,
           is_vasthi: !!t.is_vasthi
         }))
@@ -1194,6 +1271,7 @@ $(function () {
       }
     }
     updateSlotRequirement();
+    syncBathingTherapistsField();
     updateSlotsForTherapy().then(() => {
       // If there's a pending slot value (from edit mode), restore it after slots are populated
       if (pendingSlotValue) {
@@ -1568,7 +1646,7 @@ $(function () {
       vamanam_timing: isVamanam ? ($vamanamTimingSelect.val() || '') : '',
       is_wheelchair: ($wheelchairSelect.val() === 'Yes'),
       is_vip: ($vipSelect.val() === 'Yes'),
-      bathing_therapists_count: ($wheelchairSelect.val() === 'Yes') ? (parseInt($bathingTherapistsCount.val(), 10) || 1) : 0,
+      bathing_therapists_count: getEffectiveBathingTherapistsCount(),
       from_date: from,
       to_date: to,
       days: Math.ceil((new Date(to).getTime() - new Date(from).getTime()) / (1000 * 60 * 60 * 24)) + 1,
@@ -1670,9 +1748,10 @@ $(function () {
   });
 
   // Build color class for today's status:
+  // - Added -> blue
   // - Updated -> yellow
-  // - Resumed -> green
-  // - Cancelled -> red (only if fully cancelled today)
+  // - Resumed (today) -> green
+  // - Cancelled (today) -> red
   function getTodayTherapyColorClass(t) {
     if (!t) return '';
     // Priority 1: Session Action
@@ -1681,12 +1760,8 @@ $(function () {
       return 'action-' + action;
     }
 
-    // Priority 2: Status-based derivation
-    const s = String(t.status || '').trim().toLowerCase();
-    const hasCancellations = t.cancelled_date_from && t.cancelled_date_to && t.cancelled_date_from !== 'null';
-    if (s === 'cancelled' || s === 'failed' || hasCancellations) return 'action-cancelled';
-
-    return 'action-added';
+    // Priority 2: DB today's-date derivation
+    return 'action-' + deriveTherapyActionFromDB(t);
   }
 
   // render therapies table
@@ -2133,8 +2208,18 @@ $(function () {
           t.status = 'cancelled';
         }
         t.cancellation_reason = reason;
-        t.last_action = 'cancelled';
-        rememberTherapyAction(t.allocation_id || t.therapy_code || t.id, 'cancelled');
+        const todayStrCancel = _todayStr();
+        const cancelsToday = !!(cfrom && cto && todayStrCancel >= cfrom && todayStrCancel <= cto);
+        const thCancelKey = canonicalTherapyKey(t);
+        if (cancelsToday || t.today_is_cancelled) {
+          t.today_is_cancelled = true;
+          t.today_is_resumed = false;
+          t.last_action = 'cancelled';
+          if (thCancelKey) rememberTherapyAction(thCancelKey, 'cancelled');
+        } else {
+          t.today_is_cancelled = false;
+          t.last_action = deriveTherapyActionFromDB(t);
+        }
 
         $cancelModal.hide();
         renderAll();
@@ -2153,6 +2238,7 @@ $(function () {
                   t.cancelled_date_to = (updated.cancelled_date_to && updated.cancelled_date_to !== 'null') ? updated.cancelled_date_to : null;
                   t.cancellation_reason = updated.cancellation_reason || '';
                   if (updated.status_summary) t.status_summary = updated.status_summary;
+                  t.last_action = decorateTherapyList([t])[0].last_action;
                   renderAll();
                 }
               }
@@ -2168,11 +2254,71 @@ $(function () {
     }
   });
 
+  function normalizeTherapyGroupsForDiff(groups) {
+    return (groups || []).map(g => ({
+      items: (g.items || []).map(it => String(it.item_code || it.id || it.item_name || '').trim()),
+      dosage: String(g.dosage || '').trim(),
+      uno: String(g.uno || '').trim(),
+      oil_class: String(g.oil_class || '').trim()
+    }));
+  }
+
+  function buildTherapySnapshotFromRecord(t) {
+    const isVam = (t.therapy_code === 'THEB126') || !!t.is_vamanam || /vamanam|vamana/i.test(t.therapy_name || '');
+    const isWc = !!t.is_wheelchair;
+    const bathCount = !isWc
+      ? 0
+      : (t.bathing_required === 'No' ? 0 : (parseInt(t.bathing_therapists_count, 10) || 1));
+    const usageText =
+      (t.usage_text && t.usage_text.trim()) ||
+      buildUsageTextFromData(t.usage) ||
+      buildUsageTextFromData(t.usage_array) ||
+      '';
+    return JSON.stringify({
+      therapy_code: String(t.therapy_code || '').trim(),
+      therapy_name: String(t.therapy_name || '').trim(),
+      ext_int: String(t.ext_int || '').trim(),
+      slot: normalizeSlotTime(t.slot || ''),
+      vamanam_timing: isVam ? String(t.vamanam_timing || '').trim() : '',
+      is_wheelchair: isWc,
+      is_vip: !!t.is_vip,
+      bathing_therapists_count: bathCount,
+      from_date: String(t.from_date || '').trim(),
+      to_date: String(t.to_date || '').trim(),
+      usage: usageText.trim(),
+      procured: String(t.procured || '').trim(),
+      items_groups: normalizeTherapyGroupsForDiff(t.items_groups)
+    });
+  }
+
+  function buildCurrentTherapyFormSnapshot(t) {
+    const selTherapy = $therapySelect.select2('data')[0];
+    const effCode = String((selTherapy && selTherapy.id) ? selTherapy.id : (t.therapy_code || '')).trim();
+    const effName = String((selTherapy && selTherapy.text) ? selTherapy.text : (t.therapy_name || '')).trim();
+    const isVam = (effCode === 'THEB126') || !!t.is_vamanam || /vamanam|vamana/i.test(effName);
+    return JSON.stringify({
+      therapy_code: effCode,
+      therapy_name: effName,
+      ext_int: String($('#ext-int-select').val() || '').trim(),
+      slot: normalizeSlotTime($slotSelect.val() || ''),
+      vamanam_timing: isVam ? String($vamanamTimingSelect.val() || '').trim() : '',
+      is_wheelchair: ($wheelchairSelect.val() === 'Yes'),
+      is_vip: ($vipSelect.val() === 'Yes'),
+      bathing_therapists_count: getEffectiveBathingTherapistsCount(),
+      from_date: String($fromDate.val() || t.from_date || '').trim(),
+      to_date: String($toDate.val() || t.to_date || '').trim(),
+      usage: String($therapyUsageInput.val() || '').trim(),
+      procured: String($procuredSelect.val() || '').trim(),
+      items_groups: normalizeTherapyGroupsForDiff(itemGroups)
+    });
+  }
+
   // Edit therapy (allow editing therapy, slot, and dates per dynamic re-scheduling rules)
   $therapiesTableBody.on('click', '.edit-therapy', function () { const i = $(this).data('i'); loadTherapyForEdit(i); });
   function loadTherapyForEdit(index) {
     const t = addedTherapies[index]; if (!t) return;
     editTherapyIndex = index;
+    editTherapyBaseline = buildTherapySnapshotFromRecord(t);
     $('#form-title').text('Edit Therapy');
 
     // Store the slot value to set after slots are populated
@@ -2191,11 +2337,18 @@ $(function () {
         therapy_name: t.therapy_name,
         therapy_code: t.therapy_code,
         therapy_category: t.therapy_category || '',
+        bathing_required: t.bathing_required || '',
         is_vamanam: !!t.is_vamanam || /vamanam|vamana/i.test(t.therapy_name || ''),
         is_vasthi: !!t.is_vasthi || (/vasthi/i.test(t.therapy_name || '') && !/mathra/i.test(t.therapy_name || ''))
       });
       $therapySelect.append(opt);
       $existingOpt = $therapySelect.find(`option[value="${t.therapy_code}"]`);
+    } else if ($existingOpt.length && t.bathing_required) {
+      const existingData = $existingOpt.data('data') || {};
+      if (existingData.bathing_required === undefined || existingData.bathing_required === '') {
+        existingData.bathing_required = t.bathing_required;
+        $existingOpt.data('data', existingData);
+      }
     }
     if (t.therapy_code) {
       $therapySelect.val(t.therapy_code);
@@ -2286,11 +2439,7 @@ $(function () {
     }
     $wheelchairSelect.val(t.is_wheelchair ? 'Yes' : 'No').trigger('change');
     $vipSelect.val(t.is_vip ? 'Yes' : 'No').trigger('change');
-    if (t.bathing_therapists_count) {
-      $bathingTherapistsCount.val(t.bathing_therapists_count);
-    } else {
-      $bathingTherapistsCount.val(1);
-    }
+    syncBathingTherapistsField(t.bathing_therapists_count || 1);
     updateSlotRequirement();
 
     $allocateBtn.hide(); $updateBtn.show(); window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2298,6 +2447,12 @@ $(function () {
   $updateBtn.on('click', function () {
     if (editTherapyIndex === null) { alert('No therapy in edit mode'); return; }
     const t = addedTherapies[editTherapyIndex]; if (!t) return;
+
+    if (editTherapyBaseline && buildCurrentTherapyFormSnapshot(t) === editTherapyBaseline) {
+      alert('No changes detected. Therapy was not updated.');
+      resetFormState();
+      return;
+    }
 
     const fromVal = $fromDate.val() || t.from_date;
     const toVal = $toDate.val() || t.to_date;
@@ -2327,7 +2482,7 @@ $(function () {
     t.is_wheelchair = isWc;
     const isVip = ($vipSelect.val() === 'Yes');
     t.is_vip = isVip;
-    t.bathing_therapists_count = isWc ? (parseInt($bathingTherapistsCount.val(), 10) || 1) : 0;
+    t.bathing_therapists_count = getEffectiveBathingTherapistsCount();
     // reflect potential edits
     const selTherapy = $therapySelect.select2('data')[0];
     if (selTherapy && selTherapy.id) {
@@ -2432,9 +2587,16 @@ $(function () {
             if (j.status_counts) t.status_counts = j.status_counts;
             if (j.overall_status) t.status = j.overall_status;
           }
+          if (j.unchanged) {
+            alert('No changes detected. Therapy was not updated.');
+            resetFormState();
+            renderAll();
+            return;
+          }
           alert('Therapy updated successfully on server.');
           t.last_action = 'updated';
-          rememberTherapyAction(t.allocation_id || t.therapy_code || t.id, 'updated');
+          const thUpdKey = canonicalTherapyKey(t);
+          if (thUpdKey) rememberTherapyAction(thUpdKey, 'updated');
           resetFormState();
 
           // Reload therapy data from server to get accurate days and other fields
@@ -2486,6 +2648,7 @@ $(function () {
 
   function resetFormState() {
     editTherapyIndex = null;
+    editTherapyBaseline = null;
     $('#form-title').text('Create New Therapy');
 
     // Clear all form fields completely
@@ -2503,7 +2666,7 @@ $(function () {
     } else {
       $wheelchairSelect.val('No').trigger('change');
     }
-    $bathingTherapistsCount.val(1);
+    syncBathingTherapistsField(1);
 
     // Clear date fields - set from date: tomorrow after 5:30 PM, otherwise today
     var _defDate2 = _defaultFromDate();
@@ -2701,9 +2864,17 @@ $(function () {
       return;
     }
 
-    // Mark as resumed for color coding FIRST, before rendering
-    therapy.last_action = 'resumed';
-    rememberTherapyAction(therapy.allocation_id || therapy.therapy_code || therapy.id, 'resumed');
+    // Mark as resumed for color coding ONLY when today's date itself was resumed
+    const isResumingToday = (date === _todayStr());
+    const thResumeKey = canonicalTherapyKey(therapy);
+    if (isResumingToday) {
+      therapy.today_is_cancelled = false;
+      therapy.today_is_resumed = true;
+      therapy.last_action = 'resumed';
+      if (thResumeKey) rememberTherapyAction(thResumeKey, 'resumed');
+    } else {
+      therapy.last_action = deriveTherapyActionFromDB(therapy);
+    }
 
     // IMMEDIATELY update local data BEFORE server call
     // Update status_summary optimistically to reflect the resume action
@@ -2805,37 +2976,22 @@ $(function () {
                 if (therapies && Array.isArray(therapies)) {
                   const updated = therapies.find(th => th.allocation_id === therapy.allocation_id);
                   if (updated) {
-                    // Preserve last_action before updating - use string keys to match storage
-                    const key1 = therapy.allocation_id ? String(therapy.allocation_id) : null;
-                    const key2 = therapy.id ? String(therapy.id) : null;
-                    const key3 = therapy.therapy_code ? String(therapy.therapy_code) : null;
-                    const rememberedAction = (key1 && therapyActionById[key1]) ||
-                      (key2 && therapyActionById[key2]) ||
-                      (key3 && therapyActionById[key3]) || '';
+                    // Preserve last_action before updating only when relevant to today
+                    const thResKey = canonicalTherapyKey(therapy);
+                    const rememberedAction = thResKey ? (therapyActionById[thResKey] || '') : '';
                     // Update all fields from server response
                     Object.assign(therapy, updated);
-                    // Restore last_action if it was remembered (always restore to preserve resumed/updated state)
-                    // This is critical - we must restore the remembered action to preserve color coding
-                    if (rememberedAction) {
-                      therapy.last_action = rememberedAction;
-                      // Also update the stored action to ensure it persists
-                      if (key1) {
-                        rememberTherapyAction(key1, rememberedAction);
-                      } else if (key2) {
-                        rememberTherapyAction(key2, rememberedAction);
-                      } else if (key3) {
-                        rememberTherapyAction(key3, rememberedAction);
-                      }
-                    } else if (therapy.last_action === 'resumed') {
-                      // If we just resumed, ensure it stays as resumed
+                    // Derive canonical today action (server today_is_cancelled / today_is_resumed wins)
+                    if (updated.today_is_cancelled) {
+                      therapy.last_action = 'cancelled';
+                      if (thResKey) rememberTherapyAction(thResKey, 'cancelled');
+                    } else if (updated.today_is_resumed || isResumingToday) {
                       therapy.last_action = 'resumed';
-                      if (key1) {
-                        rememberTherapyAction(key1, 'resumed');
-                      } else if (key2) {
-                        rememberTherapyAction(key2, 'resumed');
-                      } else if (key3) {
-                        rememberTherapyAction(key3, 'resumed');
-                      }
+                      if (thResKey) rememberTherapyAction(thResKey, 'resumed');
+                    } else if (rememberedAction) {
+                      therapy.last_action = rememberedAction;
+                    } else {
+                      therapy.last_action = deriveTherapyActionFromDB(therapy);
                     }
                     // Re-render to show updated color
                     renderAll();

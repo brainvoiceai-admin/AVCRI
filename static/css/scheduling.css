@@ -1296,3 +1296,136 @@ tr.draft-row-conflict td:first-child {
     align-items: center;
 }
 
+/* Uniform sizing & single-line toolbar for Draft Therapies filter inputs and action buttons */
+#draft .filters {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    flex-wrap: nowrap;
+    gap: 10px;
+    padding: 12px 14px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    margin-bottom: 20px;
+}
+
+#draft .draft-toolbar-filters {
+    display: flex;
+    align-items: flex-end;
+    flex-wrap: nowrap;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+#draft .draft-toolbar-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+#draft .draft-search-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+}
+
+#draft .draft-search-input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 1 1 150px;
+    min-width: 130px;
+    max-width: 220px;
+}
+
+#draft .draft-search-icon {
+    position: absolute;
+    left: 10px;
+    font-size: 12px;
+    color: #94a3b8;
+    pointer-events: none;
+    line-height: 1;
+}
+
+#draft .filters input[type="date"],
+#draft .filters input[type="text"] {
+    height: 38px;
+    box-sizing: border-box;
+    padding: 0 10px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 13.5px;
+    background: #ffffff;
+    color: #0f172a;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+#draft .filters #draft-date {
+    min-width: 138px;
+    width: 142px;
+}
+
+#draft .filters #draft-search {
+    width: 100%;
+    min-width: 130px;
+    padding-left: 30px;
+}
+
+#draft .filters input[type="date"]:focus,
+#draft .filters input[type="text"]:focus {
+    outline: none;
+    border-color: #3b82f6;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.14);
+}
+
+#draft .filters .btn {
+    height: 38px;
+    box-sizing: border-box;
+    padding: 0 12px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    border-radius: 8px;
+}
+
+@media (max-width: 992px) {
+    #draft .filters,
+    #draft .draft-toolbar-filters,
+    #draft .draft-toolbar-actions {
+        flex-wrap: wrap;
+    }
+}
+
+#draft .filters #draft-search-btn,
+#draft .filters #draft-search-clear {
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    color: #1e293b;
+}
+
+#draft .filters #draft-search-btn:hover {
+    background: #f1f5f9;
+    border-color: #94a3b8;
+}
+
+#draft .filters #draft-search-clear {
+    color: #64748b;
+}
+
+#draft .filters #draft-search-clear:hover {
+    background: #f1f5f9;
+    color: #0f172a;
+    border-color: #94a3b8;
+}
+

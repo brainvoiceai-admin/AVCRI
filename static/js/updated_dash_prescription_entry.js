@@ -252,9 +252,13 @@ $(function () {
   });
 
   // Set today's date as default for From Date field
+  function localTodayStr() {
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+
   if (!$fromDate.val()) {
-    const today = new Date().toISOString().split('T')[0];
-    $fromDate.val(today);
+    $fromDate.val(localTodayStr());
   }
 
   // --- state ---
@@ -263,6 +267,7 @@ $(function () {
   /** When cancel-reason modal is open for turning OFF, used to revert toggle if user dismisses backdrop */
   let pendingPrescriptionToggle = null;
   let editPrescriptionIndex = null;
+  let editPrescriptionBaseline = null;
   let cancelingPrescriptionIndex = null;
   let resumingPrescriptionIndex = null;
   let selectedPatient = null;
@@ -294,52 +299,61 @@ $(function () {
     prescriptionActionById[key] = action;
   }
 
-  // Derive the row colour action from DB-persisted timestamps.
-  // Priority: cancelled_at > resumed_at > updated_today > created_today > default(added)
+  // Derive the row colour action from DB-persisted timestamps (today only).
+  // Colors: Added -> Blue, Updated (today) -> Yellow, Resumed (today) -> Green, Cancelled (today) -> Red.
   function derivePrescriptionActionFromDB(p) {
-    const now = new Date();
-    const todayStr = now.getFullYear() + '-' +
-      String(now.getMonth() + 1).padStart(2, '0') + '-' +
-      String(now.getDate()).padStart(2, '0');
+    const todayStr = localTodayStr();
 
     function dateOf(ts) {
       if (!ts || ts === 'null') return null;
       return String(ts).slice(0, 10);
     }
+    function tsMs(ts) {
+      if (!ts || ts === 'null') return 0;
+      const ms = new Date(ts).getTime();
+      return isNaN(ms) ? 0 : ms;
+    }
 
-    const updatedAtDate = dateOf(p.updated_at);
-    const createdAtDate = dateOf(p.created_at);
-    const statusLower = String(p.status || '').trim().toLowerCase();
+    const todayIsCancelled = (p.today_is_cancelled !== undefined)
+      ? Boolean(p.today_is_cancelled)
+      : !!(p.cancelled_date_from && p.cancelled_date_to &&
+           p.cancelled_date_from !== 'null' && p.cancelled_date_to !== 'null' &&
+           todayStr >= p.cancelled_date_from && todayStr <= p.cancelled_date_to);
+    const todayIsResumed = (p.today_is_resumed !== undefined)
+      ? Boolean(p.today_is_resumed)
+      : (!todayIsCancelled && !!(p.resumed_at && p.resumed_at !== 'null' && dateOf(p.resumed_at) === todayStr));
 
-    // 0. Allocation marked cancelled (toggle OFF) — must not fall through to "added"
-    if (statusLower === 'cancelled') {
+    const resumeMs = todayIsResumed ? tsMs(p.resumed_at) : 0;
+    const rawCancelMs = tsMs(p.cancelled_at);
+    const rawResumeMs = tsMs(p.resumed_at);
+    const upMs = tsMs(p.updated_at);
+    const crMs = tsMs(p.created_at);
+    const saveFromCancelOrResume =
+      (rawCancelMs > 0 && Math.abs(upMs - rawCancelMs) <= 2000) ||
+      (rawResumeMs > 0 && Math.abs(upMs - rawResumeMs) <= 2000);
+    const updatedToday = !!(
+      dateOf(p.updated_at) === todayStr &&
+      upMs > 0 && crMs > 0 &&
+      (upMs - crMs) > 10000 &&
+      !saveFromCancelOrResume
+    );
+
+    // 1. Today's date is cancelled -> Red
+    if (todayIsCancelled) {
       return 'cancelled';
     }
 
-    // 1. Cancelled: cancelled_at is set
-    if (p.cancelled_at && p.cancelled_at !== 'null') {
-      // Unless it was resumed AFTER being cancelled
-      if (p.resumed_at && p.resumed_at !== 'null' && p.resumed_at >= p.cancelled_at) {
-        return 'resumed';
-      }
-      return 'cancelled';
-    }
-
-    // 2. Resumed (has resumed_at and no active cancellation)
-    if (p.resumed_at && p.resumed_at !== 'null') {
+    // 2. Today's date was resumed today (unless meaningfully edited afterwards today) -> Green
+    if (todayIsResumed && (!updatedToday || (upMs - resumeMs) <= 2000)) {
       return 'resumed';
     }
 
-    // 3. Updated today: Compare timestamps with a threshold
-    if (updatedAtDate === todayStr && p.updated_at && p.created_at) {
-      const upTs = new Date(p.updated_at).getTime();
-      const crTs = new Date(p.created_at).getTime();
-      if (!isNaN(upTs) && !isNaN(crTs) && (upTs - crTs) > 10000) { // 10 sec threshold
-        return 'updated';
-      }
+    // 3. Updated today with actual changes (save timestamp > 10s after creation) -> Yellow
+    if (updatedToday) {
+      return 'updated';
     }
 
-    // 4. Newly created today or Pre-existing
+    // 4. Added / Active (Default: Blue)
     return 'added';
   }
 
@@ -1489,8 +1503,7 @@ $(function () {
         // Reset form first
         itemGroups = [];
         renderItemGroups();
-        const today = new Date().toISOString().split('T')[0];
-        $fromDate.val(today);
+        $fromDate.val(localTodayStr());
         $toDate.val('');
         $daysInput.val('');
         // procured_from is now per group, not global - no need to clear global field 
@@ -1537,7 +1550,7 @@ $(function () {
     });
   });
 
-  // Decide row color for today's prescription status (Added/Updated/Resumed/Cancelled for today only)
+  // Decide row color for today's prescription status (Added -> Blue, Updated -> Yellow, Resumed -> Green, Cancelled -> Red)
   function getTodayPrescriptionColorClass(p) {
     if (!p) return '';
     // Priority 1: Session Action
@@ -1546,12 +1559,8 @@ $(function () {
       return 'action-' + lastAction;
     }
 
-    // Priority 2: Status-based derivation
-    const s = String(p.status || '').trim().toLowerCase();
-    const hasCancellations = p.cancelled_date_from && p.cancelled_date_to && p.cancelled_date_from !== 'null';
-    if (s === 'cancelled' || hasCancellations) return 'action-cancelled';
-
-    return 'action-added';
+    // Priority 2: DB today's-date derivation
+    return 'action-' + derivePrescriptionActionFromDB(p);
   }
 
   function buildActionBadge(actionClass) {
@@ -1918,9 +1927,12 @@ $(function () {
     .then(j => {
       if (j.status === 'ok') {
         const rk = canonicalPrescriptionKey(p);
-        if (rk) rememberPrescriptionAction(rk, isOn ? 'resumed' : 'cancelled');
         if (Array.isArray(j.prescriptions)) {
           addedPrescriptions = decoratePrescriptionList(j.prescriptions);
+          const refreshed = rk ? addedPrescriptions.find(x => canonicalPrescriptionKey(x) === rk) : null;
+          if (rk && refreshed && (refreshed.last_action === 'cancelled' || refreshed.last_action === 'resumed')) {
+            rememberPrescriptionAction(rk, refreshed.last_action);
+          }
           renderAll();
         } else {
           const pid = canonicalPrescriptionKey(p);
@@ -1931,6 +1943,7 @@ $(function () {
               status: isOn ? 'active' : 'cancelled',
             };
           }
+          if (rk) rememberPrescriptionAction(rk, isOn ? 'resumed' : 'cancelled');
           addedPrescriptions = decoratePrescriptionList(addedPrescriptions);
           renderAll();
         }
@@ -1960,6 +1973,59 @@ $(function () {
     }
   });
 
+  function normalizePrescriptionUsageForDiff(usageVal) {
+    let arr = [];
+    if (Array.isArray(usageVal)) {
+      arr = usageVal.map(u => String(u || '').trim()).filter(Boolean);
+    } else if (typeof usageVal === 'string') {
+      arr = usageVal.split(',').map(u => u.trim()).filter(Boolean);
+    }
+    return [...arr].sort((a, b) => {
+      const scoreA = getTimeScore(a);
+      const scoreB = getTimeScore(b);
+      if (scoreA !== scoreB) return scoreA - scoreB;
+      return a.localeCompare(b);
+    }).join(', ');
+  }
+
+  function normalizePrescriptionGroupsForDiff(groups, overrideMedUsage) {
+    const medOverride = String(overrideMedUsage || '').trim();
+    return (groups || []).map(g => ({
+      items: (g.items || []).map(it => String(it.item_code || it.id || it.item_name || '').trim()),
+      dosage: String(g.dosage || '').trim(),
+      medication_usage: medOverride || String(g.medication_usage || '').trim(),
+      time: String(g.time || '').trim(),
+      procured_from: String(g.procured_from || '').trim(),
+      uno: String(g.uno || '').trim(),
+      oil_class: String(g.oil_class || '').trim()
+    }));
+  }
+
+  function buildPrescriptionSnapshotFromRecord(p) {
+    const rawUsage = (p.usage_array && Array.isArray(p.usage_array)) ? p.usage_array : (p.usage || '');
+    return JSON.stringify({
+      scope: String(p.scope || '').trim(),
+      usage: normalizePrescriptionUsageForDiff(rawUsage),
+      from_date: String(p.from_date || '').trim(),
+      to_date: String(p.to_date || '').trim(),
+      days: parseInt(p.days, 10) || 0,
+      items_groups: normalizePrescriptionGroupsForDiff(p.items_groups, '')
+    });
+  }
+
+  function buildCurrentPrescriptionFormSnapshot() {
+    const selectedValues = $commonUsageSelect.val() || [];
+    const usageInstructionCommon = ($('#item-builder-medication-usage').val() || '').trim();
+    return JSON.stringify({
+      scope: String($scopeSelect.val() || '').trim(),
+      usage: normalizePrescriptionUsageForDiff(selectedValues),
+      from_date: String($fromDate.val() || '').trim(),
+      to_date: String($toDate.val() || '').trim(),
+      days: parseInt($daysInput.val(), 10) || 0,
+      items_groups: normalizePrescriptionGroupsForDiff(itemGroups, usageInstructionCommon)
+    });
+  }
+
   function loadPrescriptionForEdit(index) {
     const p = addedPrescriptions[index];
     if (!p) {
@@ -1968,6 +2034,7 @@ $(function () {
     }
     
     editPrescriptionIndex = index;
+    editPrescriptionBaseline = buildPrescriptionSnapshotFromRecord(p);
     console.log('Loading prescription for edit:', p);
     
     // Switch UI mode
@@ -1981,6 +2048,7 @@ $(function () {
     $toDate.val(p.to_date || '');
     $daysInput.val(p.days || '');
     $scopeSelect.val(p.scope || '').trigger('change');
+    $('#item-builder-medication-usage').val('');
 
     // Restore item groups
     itemGroups = (p.items_groups || []).map(g => ({
@@ -2009,6 +2077,12 @@ $(function () {
   $updateBtn.on('click', function () {
     if (editPrescriptionIndex === null) { alert('No prescription in edit mode'); return; }
     const p = addedPrescriptions[editPrescriptionIndex]; if (!p) return;
+
+    if (editPrescriptionBaseline && buildCurrentPrescriptionFormSnapshot() === editPrescriptionBaseline) {
+      alert('No changes detected. Prescription was not modified.');
+      resetFormState();
+      return;
+    }
 
     // Get common usage in selection order
     const selectedValues = $commonUsageSelect.val() || [];
@@ -2085,26 +2159,20 @@ $(function () {
         console.log('Raw result:', j);
 
         if (j.status === 'ok') {
-          // Check if today is cancelled or resumed BEFORE marking as updated
-          const today = new Date().toISOString().slice(0, 10);
-          const todayIsCancelled = p.cancelled_date_from && p.cancelled_date_to &&
-            p.cancelled_date_from !== 'null' && p.cancelled_date_to !== 'null' &&
-            today >= p.cancelled_date_from && today <= p.cancelled_date_to;
-          const todayIsResumed = p.resumed_at && p.resumed_at.slice(0, 10) === today;
-
-          // Use the potentially new allocation_id returned by the server for color-coding
-          const resultId = canonicalPrescriptionKey(p) || String(j.allocation_id != null ? j.allocation_id : '').trim();
-
-          if (todayIsCancelled) {
-            if (resultId) rememberPrescriptionAction(resultId, 'cancelled');
-          } else if (todayIsResumed) {
-            if (resultId) rememberPrescriptionAction(resultId, 'resumed');
-          } else {
-            if (resultId) rememberPrescriptionAction(resultId, 'updated');
+          if (j.unchanged) {
+            alert('No changes detected. Prescription was not modified.');
+            resetFormState();
+            if (j.prescriptions && Array.isArray(j.prescriptions)) {
+              addedPrescriptions = decoratePrescriptionList(j.prescriptions);
+            }
+            renderAll();
+            return;
           }
 
-          // Also mark the local object just in case, though it might be replaced soon
-          p.last_action = todayIsCancelled ? 'cancelled' : (todayIsResumed ? 'resumed' : 'updated');
+          // Mark as updated (yellow) for today's real value change
+          const resultId = canonicalPrescriptionKey(p) || String(j.allocation_id != null ? j.allocation_id : '').trim();
+          if (resultId) rememberPrescriptionAction(resultId, 'updated');
+          p.last_action = 'updated';
 
           // Non-blocking feedback instead of alert
           console.log('Prescription updated successfully on server. Returned ID:', resultId);
@@ -2160,47 +2228,17 @@ $(function () {
         }
       }).catch(e => {
         alert('Network error: ' + (e.message || 'Prescription updated locally only.'));
-        // Check if today is cancelled or resumed before marking as updated
-        const today = new Date().toISOString().slice(0, 10);
-        const todayIsCancelled = p.cancelled_date_from && p.cancelled_date_to &&
-          p.cancelled_date_from !== 'null' && p.cancelled_date_to !== 'null' &&
-          today >= p.cancelled_date_from && today <= p.cancelled_date_to;
-        const todayIsResumed = p.resumed_at && p.resumed_at.slice(0, 10) === today;
-
         const rkUpd = canonicalPrescriptionKey(p);
-        if (todayIsCancelled) {
-          p.last_action = 'cancelled';
-          if (rkUpd) rememberPrescriptionAction(rkUpd, 'cancelled');
-        } else if (todayIsResumed) {
-          p.last_action = 'resumed';
-          if (rkUpd) rememberPrescriptionAction(rkUpd, 'resumed');
-        } else {
-          p.last_action = 'updated';
-          if (rkUpd) rememberPrescriptionAction(rkUpd, 'updated');
-        }
+        p.last_action = 'updated';
+        if (rkUpd) rememberPrescriptionAction(rkUpd, 'updated');
         resetFormState();
         renderAll();
       });
     } else {
       // Update local data only (for unsaved prescriptions)
-      // Check if today is cancelled or resumed before marking as updated
-      const today = new Date().toISOString().slice(0, 10);
-      const todayIsCancelled = p.cancelled_date_from && p.cancelled_date_to &&
-        p.cancelled_date_from !== 'null' && p.cancelled_date_to !== 'null' &&
-        today >= p.cancelled_date_from && today <= p.cancelled_date_to;
-      const todayIsResumed = p.resumed_at && p.resumed_at.slice(0, 10) === today;
-
       const rkLoc = canonicalPrescriptionKey(p);
-      if (todayIsCancelled) {
-        p.last_action = 'cancelled';
-        if (rkLoc) rememberPrescriptionAction(rkLoc, 'cancelled');
-      } else if (todayIsResumed) {
-        p.last_action = 'resumed';
-        if (rkLoc) rememberPrescriptionAction(rkLoc, 'resumed');
-      } else {
-        p.last_action = 'updated';
-        if (rkLoc) rememberPrescriptionAction(rkLoc, 'updated');
-      }
+      p.last_action = 'updated';
+      if (rkLoc) rememberPrescriptionAction(rkLoc, 'updated');
       resetFormState();
       // Render immediately to show correct color
       renderAll();
@@ -2209,9 +2247,8 @@ $(function () {
   });
 
   function resetFormState() {
-    editPrescriptionIndex = null; $('#form-title').text('Create New Prescription');
-    const today = new Date().toISOString().split('T')[0];
-    $fromDate.val(today); $toDate.val(''); $daysInput.val('');
+    editPrescriptionIndex = null; editPrescriptionBaseline = null; $('#form-title').text('Create New Prescription');
+    $fromDate.val(localTodayStr()); $toDate.val(''); $daysInput.val('');
     // procured_from is now per group, not global - no need to clear global field
     $('#item-builder-medication-usage').val('');
     $scopeSelect.val('');
@@ -2367,10 +2404,19 @@ $(function () {
     p.status = 'cancelled';
     p.cancellation_reason = reason;
 
-    // Set last_action to 'cancelled' immediately (ignore today's date check)
-    p.last_action = 'cancelled';
+    // Mark as cancelled ONLY if today's date is inside the cancelled range
+    const todayCancelStr = localTodayStr();
+    const cancelsToday = !!(cfrom && cto && todayCancelStr >= cfrom && todayCancelStr <= cto);
     const rkCan = canonicalPrescriptionKey(p);
-    if (rkCan) rememberPrescriptionAction(rkCan, 'cancelled');
+    if (cancelsToday || p.today_is_cancelled) {
+      p.today_is_cancelled = true;
+      p.today_is_resumed = false;
+      p.last_action = 'cancelled';
+      if (rkCan) rememberPrescriptionAction(rkCan, 'cancelled');
+    } else {
+      p.today_is_cancelled = false;
+      p.last_action = derivePrescriptionActionFromDB(p);
+    }
 
     // IMMEDIATELY update UI - don't wait for server - EXACTLY like therapy entry
     $cancelModal.hide();
@@ -2566,10 +2612,17 @@ $(function () {
       prescription.status_summary = {};
     }
 
-    // Mark as resumed for color coding FIRST, before rendering
-    prescription.last_action = 'resumed';
+    // Mark as resumed ONLY when today's date itself is resumed
+    const isResumingToday = (date === localTodayStr());
     const rkRes = canonicalPrescriptionKey(prescription);
-    if (rkRes) rememberPrescriptionAction(rkRes, 'resumed');
+    if (isResumingToday) {
+      prescription.today_is_cancelled = false;
+      prescription.today_is_resumed = true;
+      prescription.last_action = 'resumed';
+      if (rkRes) rememberPrescriptionAction(rkRes, 'resumed');
+    } else {
+      prescription.last_action = derivePrescriptionActionFromDB(prescription);
+    }
 
     // Decrease cancelled count and increase draft count optimistically
     if (prescription.status_summary.cancelled && prescription.status_summary.cancelled > 0) {
@@ -2645,27 +2698,19 @@ $(function () {
                     const decoratedList = decoratePrescriptionList(list);
                     const updated = decoratedList.find(pr => pr.allocation_id === prescription.allocation_id);
                     if (updated) {
-                      // Preserve last_action before updating - use string keys to match storage
                       const rxK = canonicalPrescriptionKey(prescription);
                       const rememberedAction = rxK ? (prescriptionActionById[rxK] || '') : '';
-                      // Update all fields from server response
                       Object.assign(prescription, updated);
-                      // Restore last_action if it was remembered (always restore to preserve resumed/updated state)
-                      // This is critical - we must restore the remembered action to preserve color coding
-                      // The rememberedAction should already be 'resumed' since we set it before server call
-                      if (rememberedAction) {
-                        prescription.last_action = rememberedAction;
-                        // Also update the stored action to ensure it persists
-                        if (rxK) {
-                          rememberPrescriptionAction(rxK, rememberedAction);
-                        }
-                      } else {
-                        // If no remembered action but we just resumed, ensure it's set
-                        // This handles edge cases where the action wasn't remembered properly
+                      if (updated.today_is_cancelled) {
+                        prescription.last_action = 'cancelled';
+                        if (rxK) rememberPrescriptionAction(rxK, 'cancelled');
+                      } else if (updated.today_is_resumed || isResumingToday) {
                         prescription.last_action = 'resumed';
-                        if (rxK) {
-                          rememberPrescriptionAction(rxK, 'resumed');
-                        }
+                        if (rxK) rememberPrescriptionAction(rxK, 'resumed');
+                      } else if (rememberedAction) {
+                        prescription.last_action = rememberedAction;
+                      } else {
+                        prescription.last_action = derivePrescriptionActionFromDB(prescription);
                       }
                       // Re-render to show updated color immediately
                       renderAll();
