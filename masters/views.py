@@ -1835,12 +1835,15 @@ class TherapyMasterManagementView(MasterListQueryMixin, ListView):
             queryset = queryset.filter(is_vasthi=True)
         elif special_type == 'dhara_pizhichil':
             queryset = queryset.filter(is_dhara_pizhichil=True)
+        elif special_type == 'lepam':
+            queryset = queryset.filter(is_lepam=True)
         elif special_type == 'regular':
             queryset = queryset.filter(
                 is_steam_therapy=False,
                 is_vamanam=False,
                 is_vasthi=False,
                 is_dhara_pizhichil=False,
+                is_lepam=False,
             )
 
         return self.apply_sort(
@@ -1877,6 +1880,7 @@ class TherapyMasterManagementView(MasterListQueryMixin, ListView):
         context['optional_fields'] = ['therapy_group']
         try:
             from reshedule import get_steam_therapy_rooms, get_vamanam_treatment_rooms, get_vamanam_slots, get_vasthi_slot_names
+            from allocation_engine.rules.lepam import get_lepam_restricted_slot_names
             steam_rooms = get_steam_therapy_rooms()
             context['steam_rooms'] = steam_rooms
             context['steam_rooms_display'] = ', '.join(steam_rooms)
@@ -1889,6 +1893,9 @@ class TherapyMasterManagementView(MasterListQueryMixin, ListView):
             vasthi_slots = get_vasthi_slot_names()
             context['vasthi_slots'] = vasthi_slots
             context['vasthi_slots_display'] = ', '.join(vasthi_slots) if vasthi_slots else 'None configured'
+            lepam_slots = get_lepam_restricted_slot_names()
+            context['lepam_restricted_slots'] = lepam_slots
+            context['lepam_restricted_slots_display'] = ', '.join(lepam_slots) if lepam_slots else 'None configured'
         except Exception:
             context['steam_rooms'] = ['TR-12', 'TR-9']
             context['steam_rooms_display'] = 'TR-12, TR-9'
@@ -1898,13 +1905,15 @@ class TherapyMasterManagementView(MasterListQueryMixin, ListView):
             context['vamanam_slots_display'] = '05:00, 05:30'
             context['vasthi_slots'] = ['08:30 AM']
             context['vasthi_slots_display'] = '08:30 AM'
+            context['lepam_restricted_slots'] = []
+            context['lepam_restricted_slots_display'] = 'None configured'
         return context
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapy_master_manage'), name='dispatch')
 class TherapyMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = TherapyMaster
-    fields = ['therapy_name', 'therapy_group', 'therapy_category', 'therapy_duration', 'bathing_required', 'treatment_room_required', 'cost_of_therapy', 'patient_type', 'is_steam_therapy', 'is_vamanam', 'is_vasthi', 'is_dhara_pizhichil', 'no_of_super_senior_therapist', 'no_of_senior_therapist', 'no_of_junior_therapist', 'no_of_trainee_therapist', 'is_active']
+    fields = ['therapy_name', 'therapy_group', 'therapy_category', 'therapy_duration', 'bathing_required', 'treatment_room_required', 'cost_of_therapy', 'patient_type', 'is_steam_therapy', 'is_vamanam', 'is_vasthi', 'is_dhara_pizhichil', 'is_lepam', 'no_of_super_senior_therapist', 'no_of_senior_therapist', 'no_of_junior_therapist', 'no_of_trainee_therapist', 'is_active']
     template_name = 'masters/therapy_master_form.html'
     success_url = reverse_lazy('therapy_master_manage')
 
@@ -1912,6 +1921,7 @@ class TherapyMasterCreateView(MasterReturnUrlMixin, CreateView):
         context = super().get_context_data(**kwargs)
         try:
             from reshedule import get_steam_therapy_rooms, get_vamanam_treatment_rooms, get_vamanam_slots, get_vasthi_slot_names
+            from allocation_engine.rules.lepam import get_lepam_restricted_slot_names
             steam_rooms = get_steam_therapy_rooms()
             context['steam_rooms'] = steam_rooms
             context['steam_rooms_display'] = ', '.join(steam_rooms)
@@ -1924,6 +1934,9 @@ class TherapyMasterCreateView(MasterReturnUrlMixin, CreateView):
             vasthi_slots = get_vasthi_slot_names()
             context['vasthi_slots'] = vasthi_slots
             context['vasthi_slots_display'] = ', '.join(vasthi_slots) if vasthi_slots else 'None configured'
+            lepam_slots = get_lepam_restricted_slot_names()
+            context['lepam_restricted_slots'] = lepam_slots
+            context['lepam_restricted_slots_display'] = ', '.join(lepam_slots) if lepam_slots else 'None configured'
         except Exception:
             context['steam_rooms'] = ['TR-12', 'TR-9']
             context['steam_rooms_display'] = 'TR-12, TR-9'
@@ -1933,6 +1946,8 @@ class TherapyMasterCreateView(MasterReturnUrlMixin, CreateView):
             context['vamanam_slots_display'] = '05:00, 05:30'
             context['vasthi_slots'] = ['08:30 AM']
             context['vasthi_slots_display'] = '08:30 AM'
+            context['lepam_restricted_slots'] = []
+            context['lepam_restricted_slots_display'] = 'None configured'
         return context
 
     def get_form(self, form_class=None):
@@ -2009,7 +2024,7 @@ class TherapyMasterCreateView(MasterReturnUrlMixin, CreateView):
 @method_decorator(_master_module_access('therapy_master_manage'), name='dispatch')
 class TherapyMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = TherapyMaster
-    fields = ['therapy_name', 'therapy_group', 'therapy_category', 'therapy_duration', 'bathing_required', 'treatment_room_required', 'cost_of_therapy', 'patient_type', 'is_steam_therapy', 'is_vamanam', 'is_vasthi', 'is_dhara_pizhichil', 'no_of_super_senior_therapist', 'no_of_senior_therapist', 'no_of_junior_therapist', 'no_of_trainee_therapist', 'is_active']
+    fields = ['therapy_name', 'therapy_group', 'therapy_category', 'therapy_duration', 'bathing_required', 'treatment_room_required', 'cost_of_therapy', 'patient_type', 'is_steam_therapy', 'is_vamanam', 'is_vasthi', 'is_dhara_pizhichil', 'is_lepam', 'no_of_super_senior_therapist', 'no_of_senior_therapist', 'no_of_junior_therapist', 'no_of_trainee_therapist', 'is_active']
     template_name = 'masters/therapy_master_form.html'
     success_url = reverse_lazy('therapy_master_manage')
     
@@ -2017,6 +2032,7 @@ class TherapyMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         context = super().get_context_data(**kwargs)
         try:
             from reshedule import get_steam_therapy_rooms, get_vamanam_treatment_rooms, get_vamanam_slots, get_vasthi_slot_names
+            from allocation_engine.rules.lepam import get_lepam_restricted_slot_names
             steam_rooms = get_steam_therapy_rooms()
             context['steam_rooms'] = steam_rooms
             context['steam_rooms_display'] = ', '.join(steam_rooms)
@@ -2029,6 +2045,9 @@ class TherapyMasterUpdateView(MasterReturnUrlMixin, UpdateView):
             vasthi_slots = get_vasthi_slot_names()
             context['vasthi_slots'] = vasthi_slots
             context['vasthi_slots_display'] = ', '.join(vasthi_slots) if vasthi_slots else 'None configured'
+            lepam_slots = get_lepam_restricted_slot_names()
+            context['lepam_restricted_slots'] = lepam_slots
+            context['lepam_restricted_slots_display'] = ', '.join(lepam_slots) if lepam_slots else 'None configured'
         except Exception:
             context['steam_rooms'] = ['TR-12', 'TR-9']
             context['steam_rooms_display'] = 'TR-12, TR-9'
@@ -2038,6 +2057,8 @@ class TherapyMasterUpdateView(MasterReturnUrlMixin, UpdateView):
             context['vamanam_slots_display'] = '05:00, 05:30'
             context['vasthi_slots'] = ['08:30 AM']
             context['vasthi_slots_display'] = '08:30 AM'
+            context['lepam_restricted_slots'] = []
+            context['lepam_restricted_slots_display'] = 'None configured'
         return context
 
     def get_form(self, form_class=None):
@@ -2180,6 +2201,22 @@ def therapy_master_toggle_dhara_pizhichil(request, pk):
     _log_master_audit(request, 'update', 'TherapyMaster', str(pk), f'Changed TherapyMaster {therapy.therapy_code} Dhara & Pizhichil status to: {status_str}')
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_dhara_pizhichil': therapy.is_dhara_pizhichil, 'message': f'Therapy "{therapy.therapy_name}" is now designated as {status_str}.'})
+    messages.success(request, f'Therapy "{therapy.therapy_name}" is now designated as {status_str}.')
+    return redirect_back_to_master(request, 'therapy_master_manage')
+
+
+@login_required
+@_master_module_access('therapy_master_manage')
+@require_http_methods(["GET", "POST"])
+def therapy_master_toggle_lepam(request, pk):
+    """Toggle Lepam therapy status for a therapy"""
+    therapy = get_object_or_404(TherapyMaster, pk=pk)
+    therapy.is_lepam = not therapy.is_lepam
+    therapy.save(update_fields=['is_lepam', 'updated_at'])
+    status_str = "Lepam Therapy (Slot-Restricted)" if therapy.is_lepam else "Regular Therapy"
+    _log_master_audit(request, 'update', 'TherapyMaster', str(pk), f'Changed TherapyMaster {therapy.therapy_code} Lepam status to: {status_str}')
+    if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
+        return JsonResponse({'success': True, 'is_lepam': therapy.is_lepam, 'message': f'Therapy "{therapy.therapy_name}" is now designated as {status_str}.'})
     messages.success(request, f'Therapy "{therapy.therapy_name}" is now designated as {status_str}.')
     return redirect_back_to_master(request, 'therapy_master_manage')
 
@@ -2687,14 +2724,16 @@ class SlotMasterManagementView(MasterListQueryMixin, ListView):
         elif status == 'inactive':
             queryset = queryset.filter(is_active=False)
 
-        # Slot type filter (Vamanam / Vasthi / Regular)
+        # Slot type filter (Vamanam / Vasthi / Lepam Restricted / Regular)
         slot_type = self.request.GET.get('slot_type', '').strip().lower()
         if slot_type == 'vamanam':
             queryset = queryset.filter(is_vamanam_slot=True)
         elif slot_type == 'vasthi':
             queryset = queryset.filter(is_vasthi_slot=True)
+        elif slot_type == 'lepam_restricted':
+            queryset = queryset.filter(is_lepam_restricted=True)
         elif slot_type == 'regular':
-            queryset = queryset.filter(is_vamanam_slot=False, is_vasthi_slot=False)
+            queryset = queryset.filter(is_vamanam_slot=False, is_vasthi_slot=False, is_lepam_restricted=False)
 
         # Session filter (Morning < 12:00 / Afternoon >= 12:00)
         session = self.request.GET.get('session', '').strip().lower()
@@ -2722,7 +2761,7 @@ class SlotMasterManagementView(MasterListQueryMixin, ListView):
         context['master_type'] = 'slot'
         context['master_name'] = 'Slot Master'
         context['required_fields'] = ['slot_number', 'slot_time']
-        context['optional_fields'] = ['slot_name', 'is_vamanam_slot', 'is_vasthi_slot', 'is_active']
+        context['optional_fields'] = ['slot_name', 'is_vamanam_slot', 'is_vasthi_slot', 'is_lepam_restricted', 'is_active']
         context['search'] = self.request.GET.get('search', '')
         context['status_filter'] = self.request.GET.get('status', '')
         context['slot_type_filter'] = self.request.GET.get('slot_type', '')
@@ -2742,9 +2781,16 @@ class SlotMasterManagementView(MasterListQueryMixin, ListView):
 @method_decorator(_master_module_access('slot_master_manage'), name='dispatch')
 class SlotMasterCreateView(MasterReturnUrlMixin, CreateView):
     model = SlotMaster
-    fields = ['slot_name', 'slot_time', 'is_vamanam_slot', 'is_vasthi_slot', 'is_active']
+    fields = ['slot_name', 'slot_time', 'is_vamanam_slot', 'is_vasthi_slot', 'is_lepam_restricted', 'is_active']
     template_name = 'masters/slot_master_form.html'
     success_url = reverse_lazy('slot_master_manage')
+
+    def get_form(self, form_class=None):
+        form = super().get_form(form_class)
+        for cb in ('is_active', 'is_vamanam_slot', 'is_vasthi_slot', 'is_lepam_restricted'):
+            if cb in form.fields:
+                form.fields[cb].widget.attrs['class'] = 'form-check-input'
+        return form
 
     def form_valid(self, form):
         # Auto-generate slot_number
@@ -2763,7 +2809,7 @@ class SlotMasterCreateView(MasterReturnUrlMixin, CreateView):
 @method_decorator(_master_module_access('slot_master_manage'), name='dispatch')
 class SlotMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     model = SlotMaster
-    fields = ['slot_number', 'slot_name', 'slot_time', 'is_vamanam_slot', 'is_vasthi_slot', 'is_active']
+    fields = ['slot_number', 'slot_name', 'slot_time', 'is_vamanam_slot', 'is_vasthi_slot', 'is_lepam_restricted', 'is_active']
     template_name = 'masters/slot_master_form.html'
     success_url = reverse_lazy('slot_master_manage')
     
@@ -2771,6 +2817,9 @@ class SlotMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         form = super().get_form(form_class)
         if 'slot_number' in form.fields:
             form.fields['slot_number'].disabled = True
+        for cb in ('is_active', 'is_vamanam_slot', 'is_vasthi_slot', 'is_lepam_restricted'):
+            if cb in form.fields:
+                form.fields[cb].widget.attrs['class'] = 'form-check-input'
         return form
     
     def form_valid(self, form):
@@ -2843,6 +2892,22 @@ def slot_master_toggle_vasthi(request, pk):
     if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
         return JsonResponse({'success': True, 'is_vasthi_slot': slot.is_vasthi_slot, 'message': f'Slot {slot.slot_number} is now designated as {status_str}.'})
     messages.success(request, f'Slot {slot.slot_number} is now designated as {status_str}.')
+    return redirect_back_to_master(request, 'slot_master_manage')
+
+
+@login_required
+@_master_module_access('slot_master_manage')
+@require_http_methods(["GET", "POST"])
+def slot_master_toggle_lepam_restricted(request, pk):
+    """Toggle Lepam treatment restriction for a slot"""
+    slot = get_object_or_404(SlotMaster, pk=pk)
+    slot.is_lepam_restricted = not slot.is_lepam_restricted
+    slot.save(update_fields=['is_lepam_restricted', 'updated_at'])
+    status_str = "Lepam Restricted Slot" if slot.is_lepam_restricted else "Lepam Allowed Slot"
+    _log_master_audit(request, 'update', 'SlotMaster', str(pk), f'Changed SlotMaster {slot.slot_number} Lepam restriction status to: {status_str}')
+    if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
+        return JsonResponse({'success': True, 'is_lepam_restricted': slot.is_lepam_restricted, 'message': f'Slot {slot.slot_number} is now marked as {status_str}.'})
+    messages.success(request, f'Slot {slot.slot_number} is now marked as {status_str}.')
     return redirect_back_to_master(request, 'slot_master_manage')
 
 

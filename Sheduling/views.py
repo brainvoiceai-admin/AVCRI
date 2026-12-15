@@ -1578,6 +1578,29 @@ def therapy_entry(request):
                             'message': 'Time slot is mandatory for this treatment. Please select a time slot.'
                         }, status=400)
 
+                # Validate Lepam slot restriction on update before mutating allocation
+                try:
+                    from allocation_engine.rules.lepam import (
+                        is_lepam_treatment,
+                        is_slot_restricted_for_lepam,
+                        get_lepam_slot_restriction_message,
+                    )
+                    eff_code_lp = payload.get('therapy_code', allocation.therapy_code)
+                    eff_name_lp = payload.get('therapy_name', allocation.therapy_name)
+                    eff_slot_lp = new_timeslot if ts_val else allocation.timeslot
+                    if (
+                        not is_nurse
+                        and eff_slot_lp
+                        and is_lepam_treatment(eff_name_lp, eff_code_lp)
+                        and is_slot_restricted_for_lepam(eff_slot_lp)
+                    ):
+                        return JsonResponse({
+                            'error': 'lepam_restricted_slot',
+                            'message': get_lepam_slot_restriction_message(eff_slot_lp, eff_name_lp),
+                        }, status=400)
+                except Exception as lp_upd_err:
+                    print(f"[LEPAM UPDATE VALIDATION] Error: {lp_upd_err}")
+
                 # Validate Vamanam timing capacity on update before mutating allocation
                 try:
                     from reshedule import is_vamanam_treatment
@@ -2342,6 +2365,25 @@ def therapy_entry(request):
                         'message': 'Time slot is mandatory for this treatment. Please select a time slot.'
                     }, status=400)
 
+                # Validate Lepam slot restriction on allocate
+                if not is_nurse and timeslot_obj:
+                    try:
+                        from allocation_engine.rules.lepam import (
+                            is_lepam_treatment,
+                            is_slot_restricted_for_lepam,
+                            get_lepam_slot_restriction_message,
+                        )
+                        if (
+                            is_lepam_treatment(therapy_name_val, therapy_code_val)
+                            and is_slot_restricted_for_lepam(timeslot_obj)
+                        ):
+                            return JsonResponse({
+                                'error': 'lepam_restricted_slot',
+                                'message': get_lepam_slot_restriction_message(timeslot_obj, therapy_name_val),
+                            }, status=400)
+                    except Exception as lp_alloc_err:
+                        print(f"[LEPAM ALLOCATE VALIDATION] Error: {lp_alloc_err}")
+
                 # Validate Vamanam timing slot availability against VamanamTimingMaster capacity
                 if not is_nurse:
                     try:
@@ -2815,6 +2857,7 @@ def therapy_entry(request):
             for t in qs:
                 is_vam = bool(getattr(t, 'is_vamanam', False) or is_vamanam_treatment(getattr(t, 'therapy_name', ''), getattr(t, 'therapy_code', '')))
                 is_vsth = bool(getattr(t, 'is_vasthi', False) or is_vasthi_treatment(getattr(t, 'therapy_name', ''), getattr(t, 'therapy_code', '')))
+                is_lp = bool(getattr(t, 'is_lepam', False))
                 results.append({
                     'therapy_code': getattr(t, 'therapy_code', ''),
                     'therapy_name': getattr(t, 'therapy_name', ''),
@@ -2822,7 +2865,8 @@ def therapy_entry(request):
                     'total_no_of_therapist': getattr(t, 'total_no_of_therapist', 1),
                     'bathing_required': 'Yes' if (getattr(t, 'bathing_required', '') or '').strip().lower() == 'yes' else 'No',
                     'is_vamanam': is_vam,
-                    'is_vasthi': is_vsth
+                    'is_vasthi': is_vsth,
+                    'is_lepam': is_lp
                 })
 
         # Add nurse treatments from NurseTreatmentMaster
@@ -2841,7 +2885,8 @@ def therapy_entry(request):
                     'therapy_category': 'Nurse Treatment',  # Mark as nurse treatment
                     'bathing_required': 'No',
                     'is_vamanam': False,
-                    'is_vasthi': False
+                    'is_vasthi': False,
+                    'is_lepam': False
                 })
 
         return JsonResponse(results, safe=False)
@@ -2921,11 +2966,13 @@ def therapy_entry(request):
         if SlotMaster is not None:
             try:
                 from reshedule import is_vamanam_treatment, is_vasthi_treatment
+                from allocation_engine.rules.lepam import is_lepam_treatment
 
                 req_therapy_name = request.GET.get('therapy_name', '').strip()
                 req_therapy_code = request.GET.get('therapy_code', '').strip()
                 req_is_vamanam = request.GET.get('is_vamanam')
                 req_is_vasthi = request.GET.get('is_vasthi')
+                req_is_lepam = request.GET.get('is_lepam')
                 filter_type = (request.GET.get('filter_type') or '').strip().lower()
 
                 is_vam = False
@@ -2940,6 +2987,12 @@ def therapy_entry(request):
                 elif (req_therapy_name or req_therapy_code) and not is_vam:
                     is_vsth = is_vasthi_treatment(req_therapy_name, req_therapy_code)
 
+                is_lp = False
+                if req_is_lepam is not None:
+                    is_lp = str(req_is_lepam).lower() in ('1', 'true', 'yes')
+                elif (req_therapy_name or req_therapy_code) and not is_vam and not is_vsth:
+                    is_lp = is_lepam_treatment(req_therapy_name, req_therapy_code)
+
                 qs = SlotMaster.objects.filter(is_active=True).all().order_by('slot_number')
 
                 if is_vam or filter_type == 'vamanam_only':
@@ -2951,6 +3004,9 @@ def therapy_entry(request):
                     # Only exclude exclusive early morning slots if any (05:00, 05:30)
                     qs = qs.exclude(slot_time__in=[datetime.strptime('05:00', '%H:%M').time(), datetime.strptime('05:30', '%H:%M').time()])
 
+                if is_lp or filter_type == 'exclude_lepam_restricted':
+                    qs = qs.exclude(is_lepam_restricted=True)
+
                 for s in qs:
                     start = getattr(s, 'slot_time', '')
                     if hasattr(start, 'strftime'):
@@ -2961,7 +3017,8 @@ def therapy_entry(request):
                         'slot_number': getattr(s, 'slot_number', ''), 
                         'start_time': start_s,
                         'is_vamanam_slot': getattr(s, 'is_vamanam_slot', False),
-                        'is_vasthi_slot': getattr(s, 'is_vasthi_slot', False)
+                        'is_vasthi_slot': getattr(s, 'is_vasthi_slot', False),
+                        'is_lepam_restricted': getattr(s, 'is_lepam_restricted', False)
                     })
             except Exception as e:
                 print(f"Error loading slots: {e}")
@@ -3275,10 +3332,12 @@ def therapy_entry(request):
                 if a.timeslot and hasattr(a.timeslot, 'slot_time'):
                     slot_value = a.timeslot.slot_time.strftime('%H:%M')
                 
+                from allocation_engine.rules.lepam import is_lepam_treatment as _is_lepam_pt
                 out.append({
                     'allocation_id': a.pk,
                     'therapy_code': a.therapy_code,
                     'therapy_name': a.therapy_name,
+                    'is_lepam': _is_lepam_pt(a.therapy_name, a.therapy_code),
                     'ext_int': a.ext_int,
                     'slot': slot_value,
                     'vamanam_timing': getattr(a, 'vamanam_timing', '') or '',
@@ -4877,6 +4936,28 @@ def allocate_therapy(request):
                             },
                             status=400,
                         )
+        except Exception:
+            pass
+
+    # Lepam therapy slot restriction validation
+    if not nurse_treatment and timeslot:
+        try:
+            from allocation_engine.rules.lepam import (
+                is_lepam_treatment,
+                is_slot_restricted_for_lepam,
+                get_lepam_slot_restriction_message,
+            )
+            if (
+                is_lepam_treatment(payload.get("therapy_name"), payload.get("therapy_code"))
+                and is_slot_restricted_for_lepam(timeslot)
+            ):
+                return JsonResponse(
+                    {
+                        "error": "lepam_restricted_slot",
+                        "message": get_lepam_slot_restriction_message(timeslot, payload.get("therapy_name")),
+                    },
+                    status=400,
+                )
         except Exception:
             pass
 
@@ -10742,6 +10823,11 @@ def draft_update_slot_api(request):
         from .nurse_allocation import is_nurse_treatment
         from allocation_engine.rules.vamanam import is_vamanam_treatment, get_vamanam_slots
         from allocation_engine.rules.vasthi import is_vasthi_treatment
+        from allocation_engine.rules.lepam import (
+            is_lepam_treatment,
+            is_slot_restricted_for_lepam,
+            get_lepam_slot_restriction_message,
+        )
 
         booking = (
             Booking.objects.filter(pk=int(booking_id), status='draft')
@@ -10833,8 +10919,8 @@ def draft_update_slot_api(request):
             if slot_time_str not in allowed_vals:
                 if (is_hard_th or str(t_cat).lower() == 'special') and slot_time_str in ('11:30', '17:30'):
                     err_msg = "Hard/Special treatments cannot be scheduled in 11:30 AM or 5:30 PM slots."
-                elif 'lepam' in therapy_name.lower() and slot_time_str == '06:30':
-                    err_msg = "Lepam treatments cannot be scheduled in the 6:30 AM slot."
+                elif is_lepam_treatment(therapy_name, therapy_code) and is_slot_restricted_for_lepam(new_slot):
+                    err_msg = get_lepam_slot_restriction_message(new_slot)
                 elif is_op:
                     err_msg = "OP patients are restricted to 11:30 AM and 5:30 PM slots."
                 else:

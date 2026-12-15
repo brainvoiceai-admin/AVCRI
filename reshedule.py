@@ -44,6 +44,11 @@ from allocation_engine.rules import (
     patient_has_hard_treatment_in_session,
     is_treatment_requiring_senior_tag,
     get_senior_tag_count_for_therapist,
+    is_lepam_treatment,
+    get_lepam_restricted_slots,
+    get_lepam_restricted_slot_names,
+    is_slot_restricted_for_lepam,
+    get_lepam_slot_restriction_message,
 )
 
 # -----------------------

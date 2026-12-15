@@ -415,6 +415,50 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                         print('[VAMANAM GROUP] Final schedule: no active SlotMaster for Vamanam slot')
         except Exception as _vm_slot_e:
             print(f'[VAMANAM SLOT RULE] Final schedule slot rule skipped: {_vm_slot_e}')
+
+        # Lepam therapy slot restriction: therapies marked as Lepam cannot be scheduled in Lepam-restricted slots
+        try:
+            from allocation_engine.rules.lepam import (
+                is_lepam_treatment,
+                is_slot_restricted_for_lepam,
+                get_lepam_slot_restriction_message,
+            )
+            if (
+                pref_slot
+                and is_lepam_treatment(therapy_name, getattr(allocation, 'therapy_code', None))
+                and is_slot_restricted_for_lepam(pref_slot)
+            ):
+                reason = get_lepam_slot_restriction_message(pref_slot, therapy_name)
+                print(f"[LEPAM SLOT RULE] Booking {booking_id}: {reason}")
+                if create_bookings:
+                    try:
+                        booking.status = 'failed'
+                        booking.failure_reason = (str(reason) or '')[:512]
+                        booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+                    except Exception as _lp_e:
+                        print(f"Error updating booking {booking_id} to failed (Lepam restriction): {_lp_e}")
+                if AllocationAttempt:
+                    try:
+                        req_val_lp = pref_slot.slot_time.strftime('%H:%M') if getattr(pref_slot, 'slot_time', None) else ''
+                        AllocationAttempt.objects.create(
+                            visit=None, therapy=None, date=target_date,
+                            requested_time_slot=pref_slot, requested_time_slot_value=req_val_lp,
+                            status='FAILED', reason='lepam_restricted_slot', extra={"booking_id": booking_id}
+                        )
+                    except Exception:
+                        pass
+                tasks.append({
+                    "booking_id": booking_id, "allocation_id": therapy_allocation_id, "date": target_date.isoformat(),
+                    "therapy_name": therapy_name,
+                    "slot": pref_slot.slot_time.strftime('%H:%M') if getattr(pref_slot, 'slot_time', None) else None,
+                    "status": "FAILED", "reason": reason,
+                    "room_no": getattr(booking.room, 'room_no', None) if getattr(booking, 'room', None) else None,
+                    "therapists": []
+                })
+                continue
+        except Exception as _lp_rule_e:
+            print(f'[LEPAM SLOT RULE] Final schedule Lepam rule skipped: {_lp_rule_e}')
+
         requested_slot_value = None
         if pref_slot:
             st = getattr(pref_slot, 'start_time', None)

@@ -156,6 +156,21 @@
                                     </div>
                                     {% endif %}
                                     <small class="form-text text-success">Designate this slot for Vasthi treatments (default 08:30 AM).</small>
+
+                                    <div class="form-check form-switch mt-3">
+                                        {{ form.is_lepam_restricted }}
+                                        <label class="form-check-label fw-bold text-info" for="{{ form.is_lepam_restricted.id_for_label }}">
+                                            <i class="fas fa-leaf me-1"></i>Lepam Treatment Restriction
+                                        </label>
+                                    </div>
+                                    {% if form.is_lepam_restricted.errors %}
+                                    <div class="invalid-feedback d-block">
+                                        {% for error in form.is_lepam_restricted.errors %}
+                                        {{ error }}
+                                        {% endfor %}
+                                    </div>
+                                    {% endif %}
+                                    <small class="form-text text-muted">If enabled, therapies marked as Lepam in Therapy Master cannot be scheduled in this slot.</small>
                                 </div>
                             </div>
 

@@ -209,6 +209,11 @@ def assign_continuity_therapists_pass1(
             )
             return result
 
+    # LEPAM SLOT RESTRICTION: Do not lock continuity therapists into a Lepam-restricted slot
+    from allocation_engine.rules.lepam import is_lepam_treatment, is_slot_restricted_for_lepam
+    if is_lepam_treatment(therapy_name, therapy_code) and is_slot_restricted_for_lepam(slot_master):
+        return result
+
     # HARD TREATMENT RESTRICTION
     if is_hard_treatment(allocation, therapy_name=therapy_name, therapy_code=therapy_code):
         slot_session = get_slot_session(slot_master)
