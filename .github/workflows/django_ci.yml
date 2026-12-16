@@ -26,6 +26,11 @@ jobs:
 
       - name: Install System Dependencies (for pyodbc)
         run: |
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q "packages\.microsoft\.com" "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
           sudo apt-get update
           sudo apt-get install -y unixodbc-dev
 
@@ -59,6 +64,11 @@ jobs:
 
       - name: Install System Dependencies (for pyodbc)
         run: |
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -q "packages\.microsoft\.com" "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
           sudo apt-get update
           sudo apt-get install -y unixodbc-dev
 
