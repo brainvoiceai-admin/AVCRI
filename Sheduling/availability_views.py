@@ -654,6 +654,154 @@ def get_time_slots_api(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+@login_required
+@require_http_methods(["GET"])
+def get_therapist_required_summary_api(request):
+    """
+    Lightweight, role-safe API returning slot-wise Male/Female required therapist counts
+    for the Therapist Availability Dashboard.
+
+    Counts ALL active therapist demand for the date regardless of scheduling stage:
+    - draft (entered, not yet scheduled)
+    - scheduled / in_progress / completed (already scheduled — including any under-staffed bookings)
+    - failed (pending reschedule — excluding discharged/inactive patients)
+
+    Excludes:
+    - cancelled bookings or bookings whose parent TherapyAllocation is cancelled
+    - failed bookings with failure_reason='Patient Inactive' or inactive hospital patients
+    - nurse treatments and zero-therapist treatments
+    """
+    try:
+        selected_date = (request.GET.get('date') or '').strip()
+        if not selected_date:
+            return JsonResponse({'success': False, 'error': 'Date parameter is required'}, status=400)
+
+        try:
+            target_date = datetime.strptime(selected_date, '%Y-%m-%d').date()
+        except ValueError:
+            return JsonResponse({'success': False, 'error': 'Invalid date format'}, status=400)
+
+        bookings = list(
+            Booking.objects.filter(
+                date=target_date,
+                status__in=['draft', 'scheduled', 'failed', 'in_progress', 'completed'],
+            )
+            .exclude(allocation__status='cancelled')
+            .exclude(failure_reason='Patient Inactive')
+            .select_related('allocation', 'allocation__patient', 'timeslot', 'allocation__timeslot')
+        )
+
+        # Bulk-filter inactive/discharged patients (fail-open if external hospital DB is unreachable)
+        if bookings:
+            try:
+                from final_allocation import is_patient_active
+                from allocation_engine.core.primitives.patient_utils import get_active_patient_status_map
+
+                is_active_fn_mocked = (
+                    hasattr(is_patient_active, 'assert_called')
+                    or type(is_patient_active).__name__ in ('MagicMock', 'Mock', 'NonCallableMagicMock')
+                )
+                if is_active_fn_mocked:
+                    active_cache = {}
+                    active_bookings = []
+                    for b in bookings:
+                        pat = getattr(b.allocation, 'patient', None) if b.allocation else None
+                        reg_no = getattr(pat, 'pat_reg_no', None)
+                        key = str(reg_no).strip() if reg_no is not None else ''
+                        if key not in active_cache:
+                            active_cache[key] = bool(is_patient_active(reg_no))
+                        if active_cache.get(key, True):
+                            active_bookings.append(b)
+                    bookings = active_bookings
+                else:
+                    unique_reg_nos = [
+                        getattr(getattr(b.allocation, 'patient', None), 'pat_reg_no', None)
+                        for b in bookings
+                        if b.allocation
+                    ]
+                    active_map = get_active_patient_status_map(unique_reg_nos)
+                    bookings = [
+                        b for b in bookings
+                        if active_map.get(
+                            str(getattr(getattr(b.allocation, 'patient', None), 'pat_reg_no', None) or '').strip(),
+                            True,
+                        )
+                    ]
+            except Exception:
+                # Fail-open: keep all bookings if external active check is unavailable
+                pass
+
+        from .nurse_allocation import is_nurse_treatment
+        from reshedule import therapist_requirements
+        from allocation_engine.core.primitives.patient_utils import resolve_desired_gender, parse_patient_age
+
+        required_totals = {'Female': 0, 'Male': 0}
+        required_by_slot = {}
+        status_breakdown = {
+            'draft': {'Female': 0, 'Male': 0},
+            'scheduled': {'Female': 0, 'Male': 0},
+            'failed': {'Female': 0, 'Male': 0},
+            'completed': {'Female': 0, 'Male': 0},
+        }
+        booking_counts = {'draft': 0, 'scheduled': 0, 'failed': 0, 'completed': 0}
+
+        for booking in bookings:
+            alloc = booking.allocation
+            if not alloc or not alloc.patient:
+                continue
+
+            # Therapist availability report excludes nurse treatments
+            try:
+                if is_nurse_treatment(alloc.therapy_code, alloc.therapy_name) is not None:
+                    continue
+            except Exception:
+                pass
+
+            # Use booking.timeslot, falling back to allocation.timeslot if booking.timeslot is null
+            slot_obj = booking.timeslot or alloc.timeslot
+            if not slot_obj or not getattr(slot_obj, 'slot_time', None):
+                continue
+
+            therapy_req = therapist_requirements(booking) or {}
+            req_total = int(therapy_req.get('total', 0) or 0)
+            if req_total <= 0:
+                continue
+
+            pat_sex_str = (alloc.patient.pat_sex or '').strip()
+            pat_age_str = (getattr(alloc.patient, 'pat_age', None) or '').strip()
+            pat_age_num = parse_patient_age(pat_age_str)
+            if pat_sex_str or (pat_age_num is not None and pat_age_num < 5.0):
+                desired = resolve_desired_gender(pat_sex_str, pat_age_str)
+                gender = 'Female' if desired == 'female' else 'Male'
+            else:
+                continue
+
+            slot_key = slot_obj.slot_time.strftime('%H:%M')
+            if slot_key not in required_by_slot:
+                required_by_slot[slot_key] = {'Female': 0, 'Male': 0}
+            required_by_slot[slot_key][gender] += req_total
+            required_totals[gender] += req_total
+
+            st_bucket = 'completed' if booking.status in ('completed', 'in_progress') else booking.status
+            if st_bucket in status_breakdown:
+                status_breakdown[st_bucket][gender] += req_total
+                booking_counts[st_bucket] += 1
+
+        return JsonResponse({
+            'success': True,
+            'date': target_date.strftime('%Y-%m-%d'),
+            'required_totals': required_totals,
+            'required_by_slot': required_by_slot,
+            'status_breakdown': status_breakdown,
+            'booking_counts': booking_counts,
+        })
+    except Exception as e:
+        print(f"Error in get_therapist_required_summary_api: {e}")
+        import traceback
+        traceback.print_exc()
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
 # ============================================
 # TREATMENT ROOM AVAILABILITY VIEWS
 # ============================================

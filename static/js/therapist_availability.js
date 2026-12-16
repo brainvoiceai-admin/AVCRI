@@ -141,55 +141,20 @@
     }
 
     async function fetchTherapistRequiredBySlot(dateIso) {
-      // Include all active demand for the date: draft (entered), scheduled, failed (unscheduled demand),
-      // and completed/in_progress — deduplicated by booking_id.
-      const statuses = ['draft', 'scheduled', 'failed', 'completed'];
-      const responses = await Promise.all(
-        statuses.map(st =>
-          fetchJsonWithTimeout(
-            `/sheduling/scheduling/api/therapy-data/?status=${encodeURIComponent(st)}&date=${encodeURIComponent(dateIso)}`,
-            60000
-          ).catch(() => ({ success: false, data: [] }))
-        )
-      );
-
-      const seenBookingKeys = new Set();
-      const rows = [];
-      responses.forEach(json => {
-        if (json && json.success && Array.isArray(json.data)) {
-          json.data.forEach(item => {
-            if (!item) return;
-            const key = item.booking_id
-              ? `bk:${item.booking_id}`
-              : `alloc:${item.id || ''}:${item.timeslot || ''}:${item.therapy_code || ''}`;
-            if (seenBookingKeys.has(key)) return;
-            seenBookingKeys.add(key);
-            rows.push(item);
-          });
-        }
-      });
-
-      const requiredTotals = { Female: 0, Male: 0 };
-      const requiredBySlot = {}; // slotStartTime -> {Female: n, Male: n}
-
-      rows.forEach(item => {
-        if (!item) return;
-        if (isNurseTreatmentFlag(item)) return; // therapist availability report only
-        const slot = item.timeslot;
-        if (!slot) return;
-
-        const sex = resolveRequiredTherapistGender(item);
-        if (sex !== 'Female' && sex !== 'Male') return;
-
-        const req = parseIntSafe(item.therapists_required);
-        if (req <= 0) return;
-
-        if (!requiredBySlot[slot]) requiredBySlot[slot] = { Female: 0, Male: 0 };
-        requiredBySlot[slot][sex] += req;
-        requiredTotals[sex] += req;
-      });
-
-      return { requiredTotals, requiredBySlot };
+      // Dedicated lightweight backend summary covering all active demand for the date:
+      // draft, scheduled, failed (pending reschedule), in_progress, and completed.
+      // Never swallows permission/server errors into fake 0 counts.
+      const url = `/sheduling/therapist-availability/api/required-summary/?date=${encodeURIComponent(dateIso)}`;
+      const json = await fetchJsonWithTimeout(url, 30000);
+      if (!json || !json.success) {
+        throw new Error((json && json.error) || 'Failed to load required therapist summary');
+      }
+      return {
+        requiredTotals: json.required_totals || { Female: 0, Male: 0 },
+        requiredBySlot: json.required_by_slot || {},
+        statusBreakdown: json.status_breakdown || {},
+        bookingCounts: json.booking_counts || {},
+      };
     }
 
     async function fetchAvailableTherapistStats(dateIso, gender, timeSlotStart) {
@@ -238,6 +203,14 @@
           <div class="loading"><i class="fas fa-spinner fa-spin"></i> Loading therapist availability totals...</div>
         `;
         const requiredBySlot = required.requiredBySlot || {};
+        const failedBreakdown = (required.statusBreakdown && required.statusBreakdown.failed) || { Female: 0, Male: 0 };
+        const failedBookingCount = (required.bookingCounts && required.bookingCounts.failed) || 0;
+        const failedTotalTherapists = (failedBreakdown.Female || 0) + (failedBreakdown.Male || 0);
+        const rescheduleNoteHtml = failedBookingCount > 0 && failedTotalTherapists > 0
+          ? `<div style="margin-bottom:12px; padding:8px 12px; background:#fffbeb; border:1px solid #fcd34d; border-radius:8px; font-size:0.88em; color:#92400e;">
+               <i class="fas fa-info-circle"></i> Required counts include <b>${failedTotalTherapists}</b> therapist(s) (Female: <b>${failedBreakdown.Female || 0}</b>, Male: <b>${failedBreakdown.Male || 0}</b>) from <b>${failedBookingCount}</b> therapy booking(s) pending reschedule.
+             </div>`
+          : '';
 
         const [femaleStats, maleStats] = await Promise.all([
           fetchAvailableTherapistStats(dateIso, 'female', null),
@@ -330,6 +303,7 @@
               </div>
             </div>
           </div>
+          ${rescheduleNoteHtml}
 
           <div style="margin-top:10px;">
             <h4 style="margin-bottom:8px;">Female Therapist Required (Slot-wise)</h4>

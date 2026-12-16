@@ -46,6 +46,7 @@ from masters.models import (
 from Patient.models import Therapist, TherapistBooking
 from Sheduling.availability_views import (
     get_available_therapists_api,
+    get_therapist_required_summary_api,
     get_therapists_on_leave_api,
     get_time_slots_api,
 )
@@ -350,6 +351,122 @@ class TestTherapistAvailabilityDashboardFixes(TestCase):
         self.assertEqual(len(comp_resp["data"]), 1)
         self.assertEqual(comp_resp["data"][0]["patient_age"], "8")
         self.assertEqual(comp_resp["data"][0]["required_therapist_gender"], "Male")
+
+    def test_required_summary_api_preserves_counts_after_scheduling_and_on_reschedule_failed(self):
+        """
+        Dedicated /therapist-availability/api/required-summary/ endpoint:
+        - Never drops Required to 0 after scheduling (counts draft, scheduled, failed, in_progress, completed)
+        - Includes failed (pending reschedule) bookings and under-staffed scheduled bookings
+        - Falls back to allocation.timeslot if booking.timeslot is None
+        - Excludes cancelled allocations/bookings, Patient Inactive failed bookings, nurse & 0-therapist therapies
+        - Accessible by non-scheduling roles (e.g. hr) without 403
+        """
+        TherapyMaster.objects.create(
+            therapy_code="TM_REQ2", therapy_name="Abhyangam 2T",
+            therapy_category="Medium", therapy_duration="45",
+            bathing_required="No", treatment_room_required="Yes",
+            no_of_senior_therapist=1, no_of_junior_therapist=1, total_no_of_therapist=2,
+            patient_type="IP", is_active=True,
+        )
+        TherapyMaster.objects.create(
+            therapy_code="TM_REQ1", therapy_name="Lepam 1T",
+            therapy_category="Easy", therapy_duration="30",
+            bathing_required="No", treatment_room_required="Yes",
+            no_of_junior_therapist=1, total_no_of_therapist=1,
+            patient_type="IP", is_active=True,
+        )
+        TherapyMaster.objects.create(
+            therapy_code="TM_ZERO", therapy_name="Nasyam No Tpt",
+            therapy_category="Easy", therapy_duration="15",
+            bathing_required="No", treatment_room_required="No",
+            total_no_of_therapist=0, patient_type="IP", is_active=True,
+        )
+        NurseTreatmentMaster.objects.create(
+            treatment_code="NT_REQ", name="Nurse Vital Check", is_active=True
+        )
+
+        pat_f = PatientSnapshot.objects.create(pat_reg_no="89001", pat_name="Female Pat", pat_sex="Female", pat_age="45")
+        pat_m = PatientSnapshot.objects.create(pat_reg_no="89002", pat_name="Male Pat", pat_sex="Male", pat_age="50")
+        pat_boy3 = PatientSnapshot.objects.create(pat_reg_no="89003", pat_name="Child Boy", pat_sex="Male", pat_age="3")
+
+        # 1) Scheduled (even with 0 BookingAssignments -> under-staffed still counted!) on 06:30 -> 2 Female
+        a_sched = TherapyAllocation.objects.create(
+            patient=pat_f, therapy_code="TM_REQ2", therapy_name="Abhyangam 2T",
+            from_date=self.target_date, to_date=self.target_date, days=1, status="allocated", timeslot=self.slot_1,
+        )
+        Booking.objects.create(allocation=a_sched, date=self.target_date, timeslot=self.slot_1, status="scheduled")
+
+        # 2) Failed (pending reschedule) with booking.timeslot=None -> falls back to allocation.timeslot (06:30) -> 2 Male
+        a_fail = TherapyAllocation.objects.create(
+            patient=pat_m, therapy_code="TM_REQ2", therapy_name="Abhyangam 2T",
+            from_date=self.target_date, to_date=self.target_date, days=1, status="failed", timeslot=self.slot_1,
+        )
+        Booking.objects.create(
+            allocation=a_fail, date=self.target_date, timeslot=None, status="failed",
+            failure_reason="insufficient_therapists",
+        )
+
+        # 3) Draft pediatric male (<5 -> Female required) on 08:30 -> 1 Female
+        a_ped = TherapyAllocation.objects.create(
+            patient=pat_boy3, therapy_code="TM_REQ1", therapy_name="Lepam 1T",
+            from_date=self.target_date, to_date=self.target_date, days=1, status="draft", timeslot=self.slot_2,
+        )
+        Booking.objects.create(allocation=a_ped, date=self.target_date, timeslot=self.slot_2, status="draft")
+
+        # 4) Completed on 08:30 -> 1 Male
+        a_comp = TherapyAllocation.objects.create(
+            patient=pat_m, therapy_code="TM_REQ1", therapy_name="Lepam 1T",
+            from_date=self.target_date, to_date=self.target_date, days=1, status="allocated", timeslot=self.slot_2,
+        )
+        Booking.objects.create(allocation=a_comp, date=self.target_date, timeslot=self.slot_2, status="completed")
+
+        # Excluded rows: Patient Inactive failed, cancelled allocation, nurse treatment, 0-therapist treatment
+        a_inact = TherapyAllocation.objects.create(
+            patient=pat_f, therapy_code="TM_REQ2", therapy_name="Abhyangam 2T",
+            from_date=self.target_date, to_date=self.target_date, days=1, status="draft", timeslot=self.slot_1,
+        )
+        Booking.objects.create(
+            allocation=a_inact, date=self.target_date, timeslot=self.slot_1, status="failed",
+            failure_reason="Patient Inactive",
+        )
+        a_canc = TherapyAllocation.objects.create(
+            patient=pat_f, therapy_code="TM_REQ2", therapy_name="Abhyangam 2T",
+            from_date=self.target_date, to_date=self.target_date, days=1, status="cancelled", timeslot=self.slot_1,
+        )
+        Booking.objects.create(allocation=a_canc, date=self.target_date, timeslot=self.slot_1, status="scheduled")
+        a_nurse = TherapyAllocation.objects.create(
+            patient=pat_f, therapy_code="NT_REQ", therapy_name="Nurse Vital Check",
+            from_date=self.target_date, to_date=self.target_date, days=1, status="allocated", timeslot=self.slot_1,
+        )
+        Booking.objects.create(allocation=a_nurse, date=self.target_date, timeslot=self.slot_1, status="scheduled")
+        a_zero = TherapyAllocation.objects.create(
+            patient=pat_f, therapy_code="TM_ZERO", therapy_name="Nasyam No Tpt",
+            from_date=self.target_date, to_date=self.target_date, days=1, status="allocated", timeslot=self.slot_1,
+        )
+        Booking.objects.create(allocation=a_zero, date=self.target_date, timeslot=self.slot_1, status="scheduled")
+
+        ds = self.target_date.isoformat()
+        # Test with a non-scheduling role (hr) to confirm NO 403 -> silent 0 bug
+        hr_user = CustomUser.objects.create_user(
+            username="hr_avail_viewer", password="testpassword123", role="hr"
+        )
+        req = self.rf.get(f"/sheduling/therapist-availability/api/required-summary/?date={ds}")
+        req.user = hr_user
+        resp = get_therapist_required_summary_api(req)
+        self.assertEqual(resp.status_code, 200)
+        data = json.loads(resp.content)
+        self.assertTrue(data["success"])
+
+        # Slot 06:30: 2 Female (scheduled) + 2 Male (failed/reschedule via allocation.timeslot fallback)
+        self.assertEqual(data["required_by_slot"]["06:30"], {"Female": 2, "Male": 2})
+        # Slot 08:30: 1 Female (draft boy<5) + 1 Male (completed)
+        self.assertEqual(data["required_by_slot"]["08:30"], {"Female": 1, "Male": 1})
+        self.assertEqual(data["required_totals"], {"Female": 3, "Male": 3})
+        self.assertEqual(data["status_breakdown"]["scheduled"], {"Female": 2, "Male": 0})
+        self.assertEqual(data["status_breakdown"]["failed"], {"Female": 0, "Male": 2})
+        self.assertEqual(data["status_breakdown"]["draft"], {"Female": 1, "Male": 0})
+        self.assertEqual(data["status_breakdown"]["completed"], {"Female": 0, "Male": 1})
+        self.assertEqual(data["booking_counts"]["failed"], 1)
 
 
 @pytest.mark.django_db
