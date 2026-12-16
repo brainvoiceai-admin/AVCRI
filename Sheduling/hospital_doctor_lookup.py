@@ -6,6 +6,7 @@ from django.db import connections
 from django.db.models import Q
 
 EXTERNAL_DB_ALIAS = 'therapy_db'
+IP_THERAPY_DB_ALIAS = 'iptherapy_db'
 
 # SQL Server / Django: very large __in lists can fail; chunk OR branches.
 PAT_REG_IN_CHUNK_SIZE = 450
@@ -72,52 +73,55 @@ def doctor_code_string_variants(doctor_id):
 
 def get_doctor_codes_for_user(user):
     """
-    Get all possible doctor code variants for a given user.
-    Uses doctor_profile.doctor_id, username, and matches in hospital doctor_master by name.
+    Get all normalized doctor code variants for a given user strictly from
+    DoctorProfile.doctor_id (no name-based matching, to prevent cross-doctor
+    patient leaks when two doctors share a similar name).
     """
     if not user or not user.is_authenticated:
         return []
 
     codes = set()
-    # 1. From doctor_profile
     if hasattr(user, 'doctor_profile') and user.doctor_profile and user.doctor_profile.doctor_id:
         raw_id = user.doctor_profile.doctor_id.strip()
-        codes.update(doctor_code_string_variants(raw_id))
-
-    # 2. From username
-    if getattr(user, 'username', ''):
-        codes.update(doctor_code_string_variants(user.username.strip()))
-
-    # 3. From hospital doctor_master by doctor name
-    full_name = (user.get_full_name() or user.username or '').strip()
-    import re
-    core_name = re.sub(r'^(dr\.?|doctor)\s*', '', full_name, flags=re.IGNORECASE).strip()
-    if core_name and len(core_name) >= 3:
-        try:
-            from MySql_Data_pull.models import doctor_master
-            # Clean words to extract distinctive given name
-            clean_str = re.sub(r'[^a-zA-Z0-9\s]', '', core_name)
-            user_words = [w.lower() for w in clean_str.split() if w.strip()]
-            primary_name = user_words[0] if user_words else ''
-
-            if primary_name and len(primary_name) >= 3:
-                # Search by primary given name (e.g. 'deleep', 'somit', 'tara')
-                dms = doctor_master.objects.using(EXTERNAL_DB_ALIAS).filter(
-                    Q(Doct_Name__icontains=primary_name) | Q(Doct_Code__iexact=core_name)
-                )
-                for dm in dms:
-                    d_clean = re.sub(r'[^a-zA-Z0-9\s]', '', dm.Doct_Name or '')
-                    d_words = [w.lower() for w in d_clean.split() if w.strip()]
-                    if d_words and d_words[0] in ['dr', 'doctor']:
-                        d_words = d_words[1:]
-                    # Doctor's first name in doctor_master must match user's first name!
-                    if d_words and d_words[0] == primary_name:
-                        if dm.Doct_Code:
-                            codes.update(doctor_code_string_variants(dm.Doct_Code))
-        except Exception:
-            pass
+        if raw_id:
+            codes.update(doctor_code_string_variants(raw_id))
 
     return [c for c in codes if c]
+
+
+def local_patient_reg_nos_for_doctor_user(user):
+    """
+    Return patient registration numbers locally linked to this doctor user via
+    TherapyAllocation.allocated_by, PrescriptionScheduling.doctor, or
+    DoctorPatientPreferenceAllowance.doctor.
+    """
+    local_patients = set()
+    if not user or not getattr(user, 'is_authenticated', False):
+        return local_patients
+    try:
+        from .models import (
+            TherapyAllocation,
+            PrescriptionScheduling,
+            DoctorPatientPreferenceAllowance,
+        )
+
+        alloc_regs = TherapyAllocation.objects.filter(
+            allocated_by=user
+        ).values_list('patient__pat_reg_no', flat=True)
+        local_patients.update(str(r).strip() for r in alloc_regs if r)
+
+        ps_regs = PrescriptionScheduling.objects.filter(
+            doctor=user
+        ).values_list('patient__pat_reg_no', flat=True)
+        local_patients.update(str(r).strip() for r in ps_regs if r)
+
+        allow_regs = DoctorPatientPreferenceAllowance.objects.filter(
+            doctor=user
+        ).values_list('patient_reg_no', flat=True)
+        local_patients.update(str(r).strip() for r in allow_regs if r)
+    except Exception:
+        pass
+    return local_patients
 
 
 import time
@@ -140,33 +144,35 @@ def pat_reg_nos_for_hospital_doctor(doctor_id_str):
                 if v:
                     reg_nos.add(v)
 
-    try:
-        from MySql_Data_pull.models import Treatment
-        qs = (
-            Treatment.objects.using(EXTERNAL_DB_ALIAS)
-            .filter(Treat_Doc_Code__in=variants)
-            .values_list('Pat_Reg_No', flat=True)
-            .distinct()
-        )
-        for prn in qs:
-            if prn is not None and str(prn).strip():
-                reg_nos.add(str(prn).strip())
-    except Exception:
-        pass
+    # dbo.Treatment resides in iptherapy_db (not therapy_db)
+    if IP_THERAPY_DB_ALIAS in connections.databases:
+        try:
+            from MySql_Data_pull.models import Treatment
+            qs = (
+                Treatment.objects.using(IP_THERAPY_DB_ALIAS)
+                .filter(Treat_Doc_Code__in=variants)
+                .values_list('Pat_Reg_No', flat=True)
+                .distinct()
+            )
+            for prn in qs:
+                if prn is not None and str(prn).strip():
+                    reg_nos.add(str(prn).strip())
+        except Exception:
+            pass
 
-    try:
-        ph = ','.join(['%s'] * len(variants))
-        sql = f"""
-            SELECT DISTINCT LTRIM(RTRIM(CAST(Pat_Reg_No AS NVARCHAR(50))))
-            FROM dbo.Treatment
-            WHERE Treat_Doc_Code IS NOT NULL
-              AND LTRIM(RTRIM(CAST(Treat_Doc_Code AS NVARCHAR(100)))) IN ({ph})
-        """
-        cursor = connections[EXTERNAL_DB_ALIAS].cursor()
-        cursor.execute(sql, variants)
-        _add_rows(cursor.fetchall())
-    except Exception:
-        pass
+        try:
+            ph = ','.join(['%s'] * len(variants))
+            sql = f"""
+                SELECT DISTINCT LTRIM(RTRIM(CAST(Pat_Reg_No AS NVARCHAR(50))))
+                FROM dbo.Treatment
+                WHERE Treat_Doc_Code IS NOT NULL
+                  AND LTRIM(RTRIM(CAST(Treat_Doc_Code AS NVARCHAR(100)))) IN ({ph})
+            """
+            cursor = connections[IP_THERAPY_DB_ALIAS].cursor()
+            cursor.execute(sql, variants)
+            _add_rows(cursor.fetchall())
+        except Exception:
+            pass
 
     try:
         ph = ','.join(['%s'] * len(variants))

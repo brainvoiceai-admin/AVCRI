@@ -6711,12 +6711,15 @@ def get_therapy_data_api(request):
                 if scope == 'user_entry':
                     base_bookings_qs = base_bookings_qs.filter(allocation__allocated_by=request.user)
                 elif scope == 'doctor_patients':
+                    from .hospital_doctor_lookup import local_patient_reg_nos_for_doctor_user
                     doc_id = ''
                     if hasattr(request.user, 'doctor_profile') and request.user.doctor_profile:
                         doc_id = (request.user.doctor_profile.doctor_id or '').strip()
-                    reg_nos = (
+                    hosp_regs = (
                         _pat_reg_nos_for_hospital_doctor(doc_id) if doc_id else []
                     )
+                    local_regs = local_patient_reg_nos_for_doctor_user(request.user)
+                    reg_nos = sorted(set(hosp_regs) | local_regs)
                     if reg_nos:
                         base_bookings_qs = base_bookings_qs.filter(
                             chunked_q_pat_reg_in(reg_nos, 'allocation__patient__pat_reg_no')

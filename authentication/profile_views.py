@@ -307,8 +307,13 @@ def doctor_profile_edit(request, pk):
     profile = get_object_or_404(DoctorProfile, pk=pk)
     
     if request.method == 'POST':
-        # Update profile fields
-        profile.doctor_id = request.POST.get('doctor_id', profile.doctor_id)
+        new_doctor_id = (request.POST.get('doctor_id', profile.doctor_id) or '').strip()
+        if new_doctor_id and new_doctor_id != profile.doctor_id:
+            existing = DoctorProfile.objects.filter(doctor_id=new_doctor_id).exclude(pk=profile.pk).select_related('user').first()
+            if existing:
+                messages.error(request, f'Doctor ID "{new_doctor_id}" is already assigned to "{existing.user.username}".')
+                return redirect('doctor_profile_edit', pk=profile.pk)
+            profile.doctor_id = new_doctor_id
         profile.specialization = request.POST.get('specialization', profile.specialization)
         profile.department = request.POST.get('department', profile.department)
         profile.qualification = request.POST.get('qualification', profile.qualification)

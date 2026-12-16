@@ -621,12 +621,60 @@ def Patient_dashboard(request):
 #     """Medicine prescription table view"""
 #     return render(request, 'dashboards/doctorsAndHelpDesk/medicin_prescription_table.html')
 
+import time as _auth_time
+
+_HOSPITAL_DOCTORS_CACHE = {'ts': 0.0, 'fail_ts': 0.0, 'doctors': []}
+
+
+def _normalize_doctor_id(raw):
+    s = (str(raw) if raw is not None else '').strip()
+    if s.endswith('.0') and s[:-2].isdigit():
+        s = s[:-2]
+    return s
+
+
+def _get_hospital_doctors_catalog(force_refresh=False):
+    """
+    Fetch (Doct_Code, Doct_Name) list from therapy_db.Doctor_Master_New with
+    a 5-minute success cache and 60-second failure cooldown so User Management
+    never stalls when SQL Server is offline or in test environments.
+    """
+    now = _auth_time.time()
+    if not force_refresh:
+        if _HOSPITAL_DOCTORS_CACHE['doctors'] and (now - _HOSPITAL_DOCTORS_CACHE['ts'] < 300):
+            return list(_HOSPITAL_DOCTORS_CACHE['doctors']), True
+        if _HOSPITAL_DOCTORS_CACHE['fail_ts'] and (now - _HOSPITAL_DOCTORS_CACHE['fail_ts'] < 60):
+            return [], False
+    try:
+        from django.db import connections
+        if 'therapy_db' not in connections.databases:
+            _HOSPITAL_DOCTORS_CACHE['fail_ts'] = now
+            return [], False
+        from MySql_Data_pull.models import doctor_master
+        rows = []
+        for dm in doctor_master.objects.using('therapy_db').all():
+            code = _normalize_doctor_id(dm.Doct_Code)
+            name = (dm.Doct_Name or '').strip()
+            if code:
+                rows.append({'code': code, 'name': name or f'Doctor {code}'})
+        rows.sort(key=lambda item: (item['name'].lower(), int(item['code']) if item['code'].isdigit() else 999999, item['code']))
+        _HOSPITAL_DOCTORS_CACHE['doctors'] = rows
+        _HOSPITAL_DOCTORS_CACHE['ts'] = now
+        _HOSPITAL_DOCTORS_CACHE['fail_ts'] = 0.0
+        return list(rows), True
+    except Exception:
+        _HOSPITAL_DOCTORS_CACHE['fail_ts'] = now
+        return [], False
+
+
 @login_required
 @module_access_required('user_management')
 def Manage_user(request):
     """Enhanced user management view with module permissions"""
     # Get all users (both active and inactive) for management
-    users = CustomUser.objects.all().order_by('username')
+    users = CustomUser.objects.all().select_related(
+        'doctor_profile', 'therapist_profile', 'patient_profile', 'staff_profile', 'custom_role'
+    ).order_by('username')
     
     # Apply filters from GET parameters
     search_query = request.GET.get('search', '').strip()
@@ -737,12 +785,12 @@ def Manage_user(request):
                         is_bathing_therapist=True
                     )
                 elif role == 'doctor':
-                    doctor_id_in = (request.POST.get('doctor_id') or '').strip() or f"DOC{user.id:06d}"
+                    doctor_id_in = _normalize_doctor_id(request.POST.get('doctor_id')) or f"DOC{user.id:06d}"
                     if DoctorProfile.objects.filter(doctor_id=doctor_id_in).exists():
                         user.delete()
                         messages.error(
                             request,
-                            f'Doctor ID "{doctor_id_in}" is already assigned. Use the hospital code from Doctor Master or leave blank for auto ID.',
+                            f'Doctor ID "{doctor_id_in}" is already assigned. Use a unique hospital code from Doctor Master.',
                         )
                         return redirect('authentication:Manage_user')
                     try:
@@ -976,7 +1024,7 @@ def Manage_user(request):
                         user.patient_profile.patient_reg_no = patient_registration_number
                         user.patient_profile.save()
                 elif user.role == 'doctor':
-                    doctor_id_new = (request.POST.get('doctor_id') or '').strip()
+                    doctor_id_new = _normalize_doctor_id(request.POST.get('doctor_id'))
                     spec = (request.POST.get('specialization') or '').strip()
                     dept = (request.POST.get('doctor_department') or '').strip()
                     qual = (request.POST.get('qualification') or '').strip()
@@ -987,11 +1035,12 @@ def Manage_user(request):
                     if hasattr(user, 'doctor_profile'):
                         prof = user.doctor_profile
                         if doctor_id_new and doctor_id_new != prof.doctor_id:
-                            if DoctorProfile.objects.filter(doctor_id=doctor_id_new).exclude(pk=prof.pk).exists():
-                                messages.error(
-                                    request,
-                                    f'Doctor ID "{doctor_id_new}" is already assigned to another user.',
-                                )
+                            existing_prof = DoctorProfile.objects.filter(doctor_id=doctor_id_new).exclude(pk=prof.pk).select_related('user').first()
+                            if existing_prof:
+                                err_msg = f'Doctor ID "{doctor_id_new}" is already assigned to "{existing_prof.user.username}".'
+                                messages.error(request, err_msg)
+                                request.session['edit_error_user_id'] = user.id
+                                request.session['edit_error_message'] = err_msg
                                 return redirect('authentication:Manage_user')
                             prof.doctor_id = doctor_id_new
                         if spec:
@@ -1004,11 +1053,12 @@ def Manage_user(request):
                         prof.save()
                     else:
                         fallback_id = doctor_id_new or f"DOC{user.id:06d}"
-                        if DoctorProfile.objects.filter(doctor_id=fallback_id).exists():
-                            messages.error(
-                                request,
-                                f'Doctor ID "{fallback_id}" is already in use. Set a unique hospital doctor code.',
-                            )
+                        existing_prof = DoctorProfile.objects.filter(doctor_id=fallback_id).select_related('user').first()
+                        if existing_prof:
+                            err_msg = f'Doctor ID "{fallback_id}" is already assigned to "{existing_prof.user.username}". Set a unique hospital doctor code.'
+                            messages.error(request, err_msg)
+                            request.session['edit_error_user_id'] = user.id
+                            request.session['edit_error_message'] = err_msg
                             return redirect('authentication:Manage_user')
                         DoctorProfile.objects.create(
                             user=user,
@@ -1131,6 +1181,25 @@ def Manage_user(request):
         
         return JsonResponse(result)
     
+    # Handle AJAX validation for unique Doctor ID (hospital code)
+    if request.method == 'GET' and request.GET.get('action') == 'check_doctor_id_exists':
+        doc_id_check = _normalize_doctor_id(request.GET.get('doctor_id', ''))
+        exclude_user_id = request.GET.get('exclude_user_id', '').strip()
+        result = {'exists': False, 'message': '', 'assigned_username': ''}
+        if doc_id_check:
+            dp_qs = DoctorProfile.objects.filter(doctor_id=doc_id_check).select_related('user')
+            if exclude_user_id:
+                try:
+                    dp_qs = dp_qs.exclude(user_id=int(exclude_user_id))
+                except (TypeError, ValueError):
+                    pass
+            existing_dp = dp_qs.first()
+            if existing_dp:
+                result['exists'] = True
+                result['assigned_username'] = existing_dp.user.username
+                result['message'] = f'Doctor ID "{doc_id_check}" is already assigned to "{existing_dp.user.username}".'
+        return JsonResponse(result)
+
     # Pop edit-modal error from session so it shows in the modal and we reopen that modal
     edit_error_user_id = request.session.pop('edit_error_user_id', None)
     edit_error_message = request.session.pop('edit_error_message', None)
@@ -1140,13 +1209,55 @@ def Manage_user(request):
         except (TypeError, ValueError):
             edit_error_user_id = None
             edit_error_message = None
-    
+
+    # Build Hospital Doctor Master catalog + assignment map for the doctor code selector
+    hospital_doctors_raw, hospital_doctors_online = _get_hospital_doctors_catalog()
+    assigned_doctor_map = {}
+    for dp in DoctorProfile.objects.select_related('user').all():
+        code_norm = _normalize_doctor_id(dp.doctor_id)
+        if code_norm:
+            assigned_doctor_map[code_norm] = {
+                'user_id': dp.user_id,
+                'username': dp.user.username,
+            }
+
+    hospital_doctor_name_map = {}
+    hospital_doctors_enriched = []
+    for item in hospital_doctors_raw:
+        c = item['code']
+        n = item['name']
+        hospital_doctor_name_map[c] = n
+        assigned = assigned_doctor_map.get(c)
+        hospital_doctors_enriched.append({
+            'code': c,
+            'name': n,
+            'assigned_user_id': assigned['user_id'] if assigned else None,
+            'assigned_username': assigned['username'] if assigned else '',
+        })
+
+    users_list = list(users)
+    for u in users_list:
+        u.hospital_doctor_name = ''
+        u.is_auto_doctor_id = False
+        if u.role == 'doctor':
+            dp = getattr(u, 'doctor_profile', None)
+            if dp and dp.doctor_id:
+                cid = _normalize_doctor_id(dp.doctor_id)
+                u.hospital_doctor_name = hospital_doctor_name_map.get(cid, '')
+                u.is_auto_doctor_id = cid.upper().startswith('DOC0') and not u.hospital_doctor_name
+
+    hospital_doctors_payload = {
+        'online': hospital_doctors_online,
+        'doctors': hospital_doctors_enriched,
+    }
+
     context = {
-        'users': users,
+        'users': users_list,
         'roles': roles,
         'modules': modules,
         'edit_error_user_id': edit_error_user_id,
         'edit_error_message': edit_error_message,
+        'hospital_doctors_payload': hospital_doctors_payload,
     }
     return render(request, 'dashboards/superadmin/Manage_user.html', context)
 
