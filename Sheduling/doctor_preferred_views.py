@@ -676,9 +676,16 @@ def scheduling_preferred_therapists_view(request):
     Displays week offs for all therapists.
     """
     now = timezone.now()
-    allowed_count = DoctorPatientPreferenceAllowance.objects.filter(is_active=True).count()
-    roster_count = PatientPreferredTherapistRoster.objects.filter(is_active=True).count()
-    quota = DoctorPatientPreferenceAllowance.get_monthly_quota(year=now.year, month=now.month)
+    all_active_allowances = list(DoctorPatientPreferenceAllowance.objects.filter(is_active=True))
+    all_active_rosters = list(PatientPreferredTherapistRoster.objects.filter(is_active=True))
+    quota = DoctorPatientPreferenceAllowance.get_monthly_quota(
+        year=now.year,
+        month=now.month,
+        active_allowances=all_active_allowances,
+        active_rosters=all_active_rosters,
+    )
+    allowed_count = sum(1 for a in all_active_allowances if a.is_active)
+    roster_count = sum(1 for r in all_active_rosters if r.is_active)
 
     context = {
         'dashboard_title': 'Preferred Therapist Assignment — Allowed Patients',
@@ -687,7 +694,7 @@ def scheduling_preferred_therapists_view(request):
         'pending_count': max(0, allowed_count - roster_count),
         'quota': quota,
         'user_role': getattr(request.user, 'role', ''),
-        'max_preferred_therapists': get_max_preferred_therapists(),
+        'max_preferred_therapists': quota.get('max_preferred_therapists', 7),
     }
     return render(request, 'dashboards/scheduling/preferred_therapist_assignment.html', context)
 
