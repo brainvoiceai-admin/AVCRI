@@ -678,12 +678,14 @@ def scheduling_preferred_therapists_view(request):
     now = timezone.now()
     allowed_count = DoctorPatientPreferenceAllowance.objects.filter(is_active=True).count()
     roster_count = PatientPreferredTherapistRoster.objects.filter(is_active=True).count()
+    quota = DoctorPatientPreferenceAllowance.get_monthly_quota(year=now.year, month=now.month)
 
     context = {
         'dashboard_title': 'Preferred Therapist Assignment — Allowed Patients',
         'allowed_count': allowed_count,
         'roster_count': roster_count,
         'pending_count': max(0, allowed_count - roster_count),
+        'quota': quota,
         'user_role': getattr(request.user, 'role', ''),
         'max_preferred_therapists': get_max_preferred_therapists(),
     }
@@ -714,9 +716,11 @@ def get_allowed_patients_preferred_therapists_api(request):
     pending_count = 0
 
     if not allowances:
+        quota = DoctorPatientPreferenceAllowance.get_monthly_quota(year=now.year, month=now.month)
         return JsonResponse({
             'status': 'success',
             'patients': patient_records,
+            'quota': quota,
             'counts': {
                 'total_allowed': 0,
                 'configured': 0,
@@ -965,9 +969,11 @@ def get_allowed_patients_preferred_therapists_api(request):
             'roster': roster_data,
         })
 
+    quota = DoctorPatientPreferenceAllowance.get_monthly_quota(year=now.year, month=now.month)
     return JsonResponse({
         'status': 'success',
         'patients': patient_records,
+        'quota': quota,
         'counts': {
             'total_allowed': len(allowances),
             'configured': configured_count,
@@ -1041,6 +1047,7 @@ def save_patient_preferred_roster_api(request):
         return JsonResponse({'status': 'error', 'message': 'Invalid JSON data'}, status=400)
 
     patient_reg_no = data.get('patient_reg_no')
+    action = (data.get('action') or '').strip().lower()
     therapist_codes = data.get('therapist_codes', [])
     unpreferred_codes = data.get('unpreferred_codes', data.get('unpreferred_therapist_codes', []))
     primary_bathing_code = data.get('primary_bathing_code')
@@ -1049,6 +1056,29 @@ def save_patient_preferred_roster_api(request):
 
     if not patient_reg_no:
         return JsonResponse({'status': 'error', 'message': 'Patient registration number is required.'}, status=400)
+
+    if action == 'revoke':
+        try:
+            from .preferred_therapist_service import revoke_preferred_therapist_roster
+            revoke_preferred_therapist_roster(patient_reg_no=patient_reg_no, revoked_by=request.user)
+        except ValidationError as ve:
+            quota = DoctorPatientPreferenceAllowance.get_monthly_quota()
+            return JsonResponse({
+                'status': 'error',
+                'message': str(ve.message if hasattr(ve, 'message') else ve),
+                'quota': quota,
+            }, status=400)
+        except Exception as e:
+            return JsonResponse({'status': 'error', 'message': f'Error revoking therapist preferences: {str(e)}'}, status=500)
+
+        quota = DoctorPatientPreferenceAllowance.get_monthly_quota()
+        return JsonResponse({
+            'status': 'success',
+            'action': 'revoked',
+            'message': f'Therapist preferences revoked for patient {patient_reg_no}.',
+            'patient_reg_no': str(patient_reg_no).strip(),
+            'quota': quota,
+        })
 
     try:
         roster = save_preferred_therapist_roster(
@@ -1061,10 +1091,16 @@ def save_patient_preferred_roster_api(request):
             unpreferred_codes=unpreferred_codes
         )
     except ValidationError as ve:
-        return JsonResponse({'status': 'error', 'message': str(ve.message if hasattr(ve, 'message') else ve)}, status=400)
+        quota = DoctorPatientPreferenceAllowance.get_monthly_quota()
+        return JsonResponse({
+            'status': 'error',
+            'message': str(ve.message if hasattr(ve, 'message') else ve),
+            'quota': quota,
+        }, status=400)
     except Exception as e:
         return JsonResponse({'status': 'error', 'message': f'Error saving therapist preferences: {str(e)}'}, status=500)
 
+    quota = DoctorPatientPreferenceAllowance.get_monthly_quota()
     return JsonResponse({
         'status': 'success',
         'message': f'Therapist preferences saved successfully for patient {patient_reg_no} ({len(roster.therapist_codes)} preferred, {len(roster.unpreferred_therapist_codes)} excluded).',
@@ -1074,4 +1110,5 @@ def save_patient_preferred_roster_api(request):
         'unpreferred_count': len(roster.unpreferred_therapist_codes),
         'primary_bathing_code': roster.primary_bathing_code,
         'secondary_bathing_code': roster.secondary_bathing_code,
+        'quota': quota,
     })

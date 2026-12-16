@@ -35,6 +35,33 @@ def _matches_therapy(code_candidate, name_candidate, target_code_norm, target_na
     return False
 
 
+def build_single_booking_continuity_map(booking, alloc, target_date):
+    """Build Pass-1 continuity/preferred map for a single booking before Pass-2 retry."""
+    booking_continuity_map = {}
+    try:
+        from Sheduling.nurse_allocation import is_nurse_treatment
+        if is_nurse_treatment(getattr(alloc, "therapy_code", None), getattr(alloc, "therapy_name", None)):
+            return None
+    except Exception:
+        pass
+    try:
+        from allocation_engine.scheduling.bulk_allocator import (
+            assign_continuity_therapists_pass1,
+            therapist_requirements,
+        )
+        t_req = therapist_requirements(alloc)
+        if int(t_req.get("total", 1) or 0) <= 0:
+            return None
+        locked_therapist_slots = set()
+        cont_res = assign_continuity_therapists_pass1(
+            booking, alloc, target_date, locked_therapist_slots
+        )
+        booking_continuity_map[booking.pk] = cont_res
+    except Exception:
+        return None
+    return booking_continuity_map
+
+
 def _retry_single_failed_booking(booking):
     """
     Re-attempt scheduling a single failed booking at its registered slot via
@@ -61,21 +88,25 @@ def _retry_single_failed_booking(booking):
         return "skipped"
 
     target_date = booking.date
+    booking_continuity_map = build_single_booking_continuity_map(booking, alloc, target_date)
     tasks = expand_therapies_for_visit(
         alloc.id,
         target_date.strftime("%Y-%m-%d"),
         create_bookings=True,
+        booking_continuity_map=booking_continuity_map,
     )
 
     if isinstance(tasks, dict) and "error" in tasks:
         err_reason = str(tasks.get("error") or "allocation_failed")[:512]
         booking.refresh_from_db()
-        if booking.status == "failed" and err_reason:
-            booking.failure_reason = err_reason
-            booking.save(update_fields=["failure_reason", "updated_at"])
+        cleanup_failed_booking_resources(booking, failure_reason=err_reason)
+        BookingItem.objects.filter(booking=booking).update(status="failed")
         return "failed"
 
     if not isinstance(tasks, list):
+        booking.refresh_from_db()
+        cleanup_failed_booking_resources(booking, failure_reason="allocation_failed")
+        BookingItem.objects.filter(booking=booking).update(status="failed")
         return "failed"
 
     matching_task = None
@@ -103,15 +134,69 @@ def _retry_single_failed_booking(booking):
             f"insufficient_therapists_available: Assigned {act_cnt}/{req_cnt} required therapists"
         )
         cleanup_failed_booking_resources(booking, failure_reason=fail_msg)
+        BookingItem.objects.filter(booking=booking).update(status="failed")
         return "failed"
 
-    new_reason = (matching_task.get("reason") if isinstance(matching_task, dict) else None) or ""
-    if booking.status == "failed" and new_reason:
-        trimmed = str(new_reason)[:512]
-        if booking.failure_reason != trimmed:
-            booking.failure_reason = trimmed
-            booking.save(update_fields=["failure_reason", "updated_at"])
+    new_reason = (
+        (matching_task.get("reason") if isinstance(matching_task, dict) else None)
+        or "allocation_failed"
+    )
+    trimmed = str(new_reason)[:512]
+    cleanup_failed_booking_resources(booking, failure_reason=trimmed)
+    BookingItem.objects.filter(booking=booking).update(status="failed")
     return "failed"
+
+
+def _retry_bookings_queryset(failed_qs):
+    """Run `_retry_single_failed_booking` over a Booking queryset and return summary counts."""
+    summary = {"retried": 0, "scheduled": 0, "still_failed": 0}
+    for bk in list(failed_qs):
+        outcome = _retry_single_failed_booking(bk)
+        if outcome == "skipped":
+            continue
+        summary["retried"] += 1
+        if outcome == "scheduled":
+            summary["scheduled"] += 1
+        else:
+            summary["still_failed"] += 1
+    return summary
+
+
+def retry_failed_bookings_for_patient_date(
+    patient_id,
+    target_date,
+    exclude_allocation_id=None,
+    exclude_vip=False,
+):
+    """
+    Re-attempt any failed bookings (excluding 'Patient Inactive') for `patient_id`
+    on `target_date`. Automatically schedules bookings that are now ready, or updates
+    `failure_reason` to the exact current blocker if the reason changed.
+    """
+    from Sheduling.models import Booking
+
+    if not patient_id or not target_date:
+        return {"retried": 0, "scheduled": 0, "still_failed": 0}
+
+    failed_qs = (
+        Booking.objects.filter(
+            allocation__patient_id=patient_id,
+            date=target_date,
+            status="failed",
+        )
+        .exclude(failure_reason="Patient Inactive")
+        .exclude(allocation__status="cancelled")
+        .select_related("allocation", "timeslot")
+        .order_by("timeslot_id", "id")
+    )
+    if exclude_vip:
+        failed_qs = failed_qs.exclude(
+            Q(is_vip=True) | Q(allocation__is_vip=True) | Q(allocation__patient__is_vip=True)
+        )
+    if exclude_allocation_id:
+        failed_qs = failed_qs.exclude(allocation_id=exclude_allocation_id)
+
+    return _retry_bookings_queryset(failed_qs)
 
 
 def retry_hard_conflict_bookings_for_patient_date(patient_id, target_date, exclude_allocation_id=None):
@@ -121,9 +206,8 @@ def retry_hard_conflict_bookings_for_patient_date(patient_id, target_date, exclu
     """
     from Sheduling.models import Booking
 
-    summary = {"retried": 0, "scheduled": 0, "still_failed": 0}
     if not patient_id or not target_date:
-        return summary
+        return {"retried": 0, "scheduled": 0, "still_failed": 0}
 
     failed_qs = (
         Booking.objects.filter(
@@ -139,17 +223,7 @@ def retry_hard_conflict_bookings_for_patient_date(patient_id, target_date, exclu
     if exclude_allocation_id:
         failed_qs = failed_qs.exclude(allocation_id=exclude_allocation_id)
 
-    for bk in list(failed_qs):
-        outcome = _retry_single_failed_booking(bk)
-        if outcome == "skipped":
-            continue
-        summary["retried"] += 1
-        if outcome == "scheduled":
-            summary["scheduled"] += 1
-        else:
-            summary["still_failed"] += 1
-
-    return summary
+    return _retry_bookings_queryset(failed_qs)
 
 
 def retry_hard_conflict_bookings_for_therapy_downgrade(

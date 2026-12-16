@@ -1208,9 +1208,11 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
             is_patient_vip(getattr(allocation, 'patient', None))
         )
 
-        if is_vip_booking and len(candidate_therapists) < req_total:
-            print(f"[VIP FAIL-SAFE] Shortage for VIP booking {booking_id} ({len(candidate_therapists)}/{req_total}). Attempting preemption...")
+        has_preferred_pool = bool(preferred_roster_info and preferred_roster_info.get('therapist_codes_set'))
+        if (is_vip_booking or has_preferred_pool) and len(candidate_therapists) < req_total:
+            print(f"[VIP FAIL-SAFE] Shortage for VIP/Preferred booking {booking_id} ({len(candidate_therapists)}/{req_total}). Attempting preemption...")
             try:
+                pref_codes_set = preferred_roster_info.get('therapist_codes_set', set()) if has_preferred_pool else set()
                 conf_tbs = TherapistBooking.objects.filter(
                     date=target_date,
                     time_slot=allocate_slot,
@@ -1219,11 +1221,15 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 for c_tb in conf_tbs:
                     if len(candidate_therapists) >= req_total:
                         break
+                    c_code = getattr(c_tb.therapist, 'therapist_code', None) if c_tb.therapist else None
+                    if not is_vip_booking and c_code not in pref_codes_set:
+                        continue
                     if c_tb.therapist and c_tb.therapist not in candidate_therapists:
                         from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
                         displace_non_vip_therapist_for_slot(
                             c_tb.therapist, target_date, allocate_slot,
-                            exclude_therapist_codes=[getattr(t, 'therapist_code', '') for t in candidate_therapists]
+                            exclude_therapist_codes=[getattr(t, 'therapist_code', '') for t in candidate_therapists] + list(pref_codes_set),
+                            vip_patient=pat_reg_id,
                         )
 
                 candidate_therapists = allocate_therapists(
@@ -1799,19 +1805,14 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         # Determine number of bathing therapists required
         req_bathing_count = getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0) or 0
         num_bathing_required = req_bathing_count if req_bathing_count > 0 else (1 if needs_bath_flag else 0)
-        bath_assigned_set = set()
-        if num_bathing_required > 0:
-            if bath_assigned and bath_assigned in assigned_therapists:
-                bath_assigned_set.add(bath_assigned)
-            for t in assigned_therapists:
-                if len(bath_assigned_set) >= num_bathing_required:
-                    break
-                if getattr(t, 'is_bathing_therapist', False):
-                    bath_assigned_set.add(t)
-            for t in assigned_therapists:
-                if len(bath_assigned_set) >= num_bathing_required:
-                    break
-                bath_assigned_set.add(t)
+        from Sheduling.preferred_therapist_service import select_bathing_therapists_from_assigned
+        bath_assigned_set = select_bathing_therapists_from_assigned(
+            assigned_therapists,
+            num_bathing_required,
+            preferred_roster_info=preferred_roster_info,
+            primary_bathing=bath_assigned,
+            excluded_therapist=senior_therapist if (requires_senior_tag and senior_therapist) else None,
+        )
 
         # build therapist audit list - mark senior therapist for special treatments
         therapists_for_audit = []
