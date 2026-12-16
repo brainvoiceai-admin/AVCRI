@@ -188,7 +188,12 @@ window.toggleUserStatus = toggleUserStatus;
           const email = emailInput.value.trim();
           
           // Check if there are any visible errors
-          if (usernameError.style.display === 'block' || emailError.style.display === 'block') {
+          const doctorIdError = document.getElementById('doctor_id-error');
+          if (
+            usernameError.style.display === 'block' ||
+            emailError.style.display === 'block' ||
+            (doctorIdError && doctorIdError.style.display === 'block')
+          ) {
             e.preventDefault();
             alert('Please fix the errors before submitting the form.');
             return false;
@@ -663,3 +668,450 @@ window.toggleUserStatus = toggleUserStatus;
   window.deleteUser = deleteUser;
   window.changeRole = changeRole;
   window.confirmRoleChange = confirmRoleChange;
+
+  // =========================================================================
+  // Hospital Doctor Master Searchable Dropdown & Live Unique Validation
+  // =========================================================================
+  (function initHospitalDoctorPickers() {
+    var openPickerCloser = null;
+
+    function loadCatalog() {
+      var el = document.getElementById('hospital-doctors-data');
+      if (!el) return { online: false, doctors: [] };
+      try {
+        return JSON.parse(el.textContent || '{}');
+      } catch (e) {
+        return { online: false, doctors: [] };
+      }
+    }
+
+    function wirePicker(container, catalog) {
+      if (!container || container.dataset.pickerInitialized === '1') return;
+      container.dataset.pickerInitialized = '1';
+
+      var targetInputId = container.getAttribute('data-target-input');
+      var errorElId = container.getAttribute('data-error-el');
+      var currentUserId = container.getAttribute('data-current-user-id') || '';
+      var codeInput = targetInputId ? document.getElementById(targetInputId) : null;
+      var errorEl = errorElId ? document.getElementById(errorElId) : null;
+
+      var combobox = container.querySelector('.hospital-doc-combobox');
+      var triggerBtn = container.querySelector('.hospital-doc-trigger');
+      var triggerLabel = container.querySelector('.hospital-doc-trigger-label');
+      var clearBtn = container.querySelector('.hospital-doc-clear-btn');
+      var menuEl = container.querySelector('.hospital-doc-menu');
+      var searchInput = container.querySelector('.hospital-doctor-search');
+      var countBar = container.querySelector('.hospital-doc-count-bar');
+      var listEl = container.querySelector('.hospital-doc-list');
+      var statusEl = container.querySelector('.hospital-doctor-status');
+
+      var doctors = Array.isArray(catalog.doctors) ? catalog.doctors : [];
+      var doctorsByCode = {};
+      for (var k = 0; k < doctors.length; k++) {
+        doctorsByCode[doctors[k].code] = doctors[k];
+      }
+
+      var activeIdx = -1;
+      var filteredSelectable = [];
+
+      function updateTriggerDisplay() {
+        if (!triggerLabel) return;
+        var val = codeInput ? codeInput.value.trim() : '';
+        var match = val ? doctorsByCode[val] : null;
+        if (match) {
+          triggerLabel.textContent = match.code + ' — ' + match.name;
+          triggerLabel.classList.remove('placeholder');
+          if (clearBtn) clearBtn.style.display = 'inline-block';
+        } else if (val) {
+          triggerLabel.textContent = val + ' (Manual / Unlisted Code)';
+          triggerLabel.classList.remove('placeholder');
+          if (clearBtn) clearBtn.style.display = 'inline-block';
+        } else {
+          triggerLabel.textContent = doctors.length
+            ? '-- Search & select hospital doctor --'
+            : '-- Hospital Master offline (type code below) --';
+          triggerLabel.classList.add('placeholder');
+          if (clearBtn) clearBtn.style.display = 'none';
+        }
+      }
+
+      function closeMenu() {
+        if (!menuEl || !triggerBtn) return;
+        menuEl.classList.remove('show');
+        triggerBtn.classList.remove('open');
+        triggerBtn.setAttribute('aria-expanded', 'false');
+        activeIdx = -1;
+        if (openPickerCloser === closeMenu) {
+          openPickerCloser = null;
+        }
+      }
+
+      function openMenu() {
+        if (!menuEl || !triggerBtn) return;
+        if (openPickerCloser && openPickerCloser !== closeMenu) {
+          openPickerCloser();
+        }
+        openPickerCloser = closeMenu;
+        menuEl.classList.add('show');
+        triggerBtn.classList.add('open');
+        triggerBtn.setAttribute('aria-expanded', 'true');
+        if (searchInput) {
+          searchInput.value = '';
+          renderList('');
+          setTimeout(function () { searchInput.focus(); }, 20);
+        } else {
+          renderList('');
+        }
+      }
+
+      function setHighlight(newIdx) {
+        if (!listEl) return;
+        var items = listEl.querySelectorAll('.hospital-doc-item:not(.disabled)');
+        if (!items.length) {
+          activeIdx = -1;
+          return;
+        }
+        if (newIdx < 0) newIdx = items.length - 1;
+        if (newIdx >= items.length) newIdx = 0;
+        for (var i = 0; i < items.length; i++) {
+          items[i].classList.toggle('active-opt', i === newIdx);
+        }
+        activeIdx = newIdx;
+        items[newIdx].scrollIntoView({ block: 'nearest' });
+      }
+
+      function selectDoctor(doc) {
+        if (!doc) return;
+        if (codeInput) {
+          codeInput.value = doc.code;
+        }
+        updateTriggerDisplay();
+        checkDoctorIdUnique();
+        closeMenu();
+      }
+
+      function renderList(queryText) {
+        if (!listEl) return;
+        var rawQ = (queryText || '').trim().toLowerCase();
+        var tokens = rawQ ? rawQ.split(/\s+/).filter(Boolean) : [];
+        var currentVal = codeInput ? codeInput.value.trim() : '';
+
+        listEl.innerHTML = '';
+        filteredSelectable = [];
+        activeIdx = -1;
+
+        var matchedCount = 0;
+        for (var i = 0; i < doctors.length; i++) {
+          var d = doctors[i];
+          var haystack = (d.code + ' ' + d.name).toLowerCase();
+          var allMatch = true;
+          for (var t = 0; t < tokens.length; t++) {
+            if (haystack.indexOf(tokens[t]) === -1) {
+              allMatch = false;
+              break;
+            }
+          }
+          if (!allMatch) continue;
+          matchedCount++;
+
+          var assignedToOther =
+            d.assigned_user_id &&
+            String(d.assigned_user_id) !== String(currentUserId);
+          var isCurrentUser =
+            d.assigned_user_id &&
+            String(d.assigned_user_id) === String(currentUserId);
+          var isSelected = currentVal && d.code === currentVal;
+
+          var li = document.createElement('li');
+          li.className = 'hospital-doc-item' +
+            (assignedToOther ? ' disabled' : '') +
+            (isSelected ? ' selected' : '');
+          li.setAttribute('data-code', d.code);
+
+          var mainSpan = document.createElement('span');
+          mainSpan.className = 'hospital-doc-item-main';
+
+          var codePill = document.createElement('span');
+          codePill.className = 'hospital-doc-code-pill';
+          codePill.textContent = d.code;
+
+          var nameSpan = document.createElement('span');
+          nameSpan.className = 'hospital-doc-item-name';
+          nameSpan.textContent = d.name;
+          nameSpan.title = d.code + ' — ' + d.name;
+
+          mainSpan.appendChild(codePill);
+          mainSpan.appendChild(nameSpan);
+          li.appendChild(mainSpan);
+
+          if (assignedToOther) {
+            var lockBadge = document.createElement('span');
+            lockBadge.className = 'badge bg-secondary';
+            lockBadge.textContent = 'Assigned: ' + d.assigned_username;
+            li.appendChild(lockBadge);
+          } else if (isCurrentUser) {
+            var curBadge = document.createElement('span');
+            curBadge.className = 'badge bg-primary';
+            curBadge.textContent = 'Current';
+            li.appendChild(curBadge);
+          }
+
+          if (!assignedToOther) {
+            filteredSelectable.push(d);
+            (function (docObj) {
+              li.addEventListener('click', function (ev) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                selectDoctor(docObj);
+              });
+            })(d);
+          }
+
+          listEl.appendChild(li);
+        }
+
+        if (matchedCount === 0) {
+          var emptyLi = document.createElement('li');
+          emptyLi.className = 'hospital-doc-empty';
+          emptyLi.textContent = doctors.length
+            ? 'No hospital doctor matched "' + queryText.trim() + '".'
+            : 'Hospital Doctor Master is offline. Enter the code manually below.';
+          listEl.appendChild(emptyLi);
+        }
+
+        if (countBar) {
+          if (!catalog.online) {
+            countBar.textContent = 'Hospital SQL Server offline — manual code entry available below.';
+          } else if (rawQ) {
+            countBar.textContent = 'Showing ' + matchedCount + ' of ' + doctors.length + ' hospital doctors';
+          } else {
+            countBar.textContent = doctors.length + ' hospital doctors available (assigned codes are locked)';
+          }
+        }
+      }
+
+      var checkTimer = null;
+      function checkDoctorIdUnique() {
+        if (!codeInput || !errorEl) return;
+        var val = codeInput.value.trim();
+        if (!val) {
+          errorEl.style.display = 'none';
+          errorEl.textContent = '';
+          codeInput.classList.remove('is-invalid');
+          return;
+        }
+        var manageUrl = (window.manageUserConfig && window.manageUserConfig.manageUserActionUrl) || window.location.pathname;
+        var url = manageUrl + '?action=check_doctor_id_exists&doctor_id=' + encodeURIComponent(val);
+        if (currentUserId) {
+          url += '&exclude_user_id=' + encodeURIComponent(currentUserId);
+        }
+        fetch(url)
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            if (data && data.exists) {
+              errorEl.textContent = data.message || 'Doctor ID is already assigned to another user.';
+              errorEl.style.display = 'block';
+              codeInput.classList.add('is-invalid');
+            } else {
+              errorEl.style.display = 'none';
+              errorEl.textContent = '';
+              codeInput.classList.remove('is-invalid');
+            }
+          })
+          .catch(function () {});
+      }
+
+      if (statusEl) {
+        statusEl.textContent = catalog.online
+          ? doctors.length + ' hospital doctors loaded from Doctor_Master_New. Click above to search by name or code.'
+          : 'Hospital SQL Server is offline; you can enter the Hospital Doctor Code manually below.';
+      }
+      updateTriggerDisplay();
+
+      if (triggerBtn) {
+        triggerBtn.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (menuEl && menuEl.classList.contains('show')) {
+            closeMenu();
+          } else {
+            openMenu();
+          }
+        });
+      }
+
+      if (clearBtn) {
+        clearBtn.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (codeInput) codeInput.value = '';
+          updateTriggerDisplay();
+          checkDoctorIdUnique();
+        });
+      }
+
+      if (searchInput) {
+        searchInput.addEventListener('input', function () {
+          renderList(this.value);
+        });
+        searchInput.addEventListener('keydown', function (ev) {
+          if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            setHighlight(activeIdx + 1);
+          } else if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            setHighlight(activeIdx - 1);
+          } else if (ev.key === 'Enter') {
+            ev.preventDefault();
+            if (activeIdx >= 0 && filteredSelectable[activeIdx]) {
+              selectDoctor(filteredSelectable[activeIdx]);
+            } else if (filteredSelectable.length === 1) {
+              selectDoctor(filteredSelectable[0]);
+            }
+          } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            closeMenu();
+          }
+        });
+      }
+
+      if (codeInput) {
+        codeInput.addEventListener('input', function () {
+          updateTriggerDisplay();
+          clearTimeout(checkTimer);
+          checkTimer = setTimeout(checkDoctorIdUnique, 350);
+        });
+        codeInput.addEventListener('blur', checkDoctorIdUnique);
+      }
+
+      // Close when clicking outside this combobox
+      document.addEventListener('click', function (ev) {
+        if (combobox && !combobox.contains(ev.target)) {
+          closeMenu();
+        }
+      });
+
+      // Expose reset helper on container
+      container._resetHospitalPicker = function () {
+        closeMenu();
+        updateTriggerDisplay();
+      };
+
+      // Prevent submitting edit form while duplicate doctor_id error is active
+      var parentForm = container.closest('form');
+      if (parentForm && currentUserId) {
+        parentForm.addEventListener('submit', function (e) {
+          if (errorEl && errorEl.style.display === 'block') {
+            e.preventDefault();
+            alert(errorEl.textContent || 'Doctor ID is already assigned to another user.');
+            return false;
+          }
+        });
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+      var catalog = loadCatalog();
+
+      // Wire Create User modal picker eagerly
+      var addPicker = document.querySelector('[data-hospital-doctor-picker="add"]');
+      if (addPicker) {
+        wirePicker(addPicker, catalog);
+      }
+
+      // Reset Add modal picker when modal closes
+      var addModal = document.getElementById('addUserModal');
+      if (addModal && addPicker) {
+        addModal.addEventListener('hidden.bs.modal', function () {
+          var err = document.getElementById('doctor_id-error');
+          var inp = document.getElementById('doctor_id');
+          if (inp) { inp.value = ''; inp.classList.remove('is-invalid'); }
+          if (err) { err.style.display = 'none'; err.textContent = ''; }
+          if (typeof addPicker._resetHospitalPicker === 'function') {
+            addPicker._resetHospitalPicker();
+          }
+        });
+      }
+
+      // Lazily wire each Edit User modal picker ONLY when that modal opens
+      document.querySelectorAll('[id^="editUserModal"]').forEach(function (modalEl) {
+        modalEl.addEventListener('show.bs.modal', function () {
+          var picker = modalEl.querySelector('[data-hospital-doctor-picker="edit"]');
+          if (picker) {
+            wirePicker(picker, catalog);
+            if (typeof picker._resetHospitalPicker === 'function') {
+              picker._resetHospitalPicker();
+            }
+          }
+        });
+        modalEl.addEventListener('hidden.bs.modal', function () {
+          if (openPickerCloser) openPickerCloser();
+        });
+      });
+    });
+  })();
+
+  // =========================================================================
+  // Password Show/Hide Toggle & Copy Helpers (User Management)
+  // =========================================================================
+  (function initPasswordHelpers() {
+    var EYE_OPEN_SVG =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">' +
+      '<path d="M16 8s-3-5.5-8-5.5S0 8 0 8s3 5.5 8 5.5S16 8 16 8M1.173 8a13 13 0 0 1 1.66-2.043C4.12 4.668 5.88 3.5 8 3.5s3.879 1.168 5.168 2.457A13 13 0 0 1 14.828 8q-.086.13-.195.288c-.335.48-.83 1.12-1.465 1.755C11.879 11.332 10.119 12.5 8 12.5s-3.879-1.168-5.168-2.457A13 13 0 0 1 1.172 8z"/>' +
+      '<path d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M4.5 8a3.5 3.5 0 1 1 7 0 3.5 3.5 0 0 1-7 0"/>' +
+      '</svg>';
+
+    var EYE_SLASH_SVG =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">' +
+      '<path d="M13.359 11.238C15.06 9.72 16 8 16 8s-3-5.5-8-5.5a7 7 0 0 0-2.79.588l.77.771A6 6 0 0 1 8 3.5c2.12 0 3.879 1.168 5.168 2.457A13 13 0 0 1 14.828 8q-.086.13-.195.288c-.335.48-.83 1.12-1.465 1.755q-.247.248-.517.486z"/>' +
+      '<path d="M11.297 9.176a3.5 3.5 0 0 0-4.474-4.474l.823.823a2.5 2.5 0 0 1 2.829 2.829zm-2.943 1.299.822.822a3.5 3.5 0 0 1-4.474-4.474l.823.823a2.5 2.5 0 0 0 2.829 2.829"/>' +
+      '<path d="M3.35 5.47q-.27.24-.518.487A13 13 0 0 0 1.172 8l.195.288c.335.48.83 1.12 1.465 1.755C4.121 11.332 5.881 12.5 8 12.5c.716 0 1.39-.133 2.02-.36l.77.772A7 7 0 0 1 8 13.5C3 13.5 0 8 0 8s.939-1.721 2.641-3.238l.708.709zm10.296 8.884-12-12 .708-.708 12 12z"/>' +
+      '</svg>';
+
+    function syncEyeIcon(btn, input) {
+      if (!btn || !input) return;
+      var isVisible = input.type === 'text';
+      btn.innerHTML = isVisible ? EYE_SLASH_SVG : EYE_OPEN_SVG;
+      btn.setAttribute('title', isVisible ? 'Hide password' : 'Show password');
+      btn.setAttribute('aria-label', isVisible ? 'Hide password' : 'Show password');
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+      document.querySelectorAll('[data-toggle-password]').forEach(function (btn) {
+        var target = document.getElementById(btn.getAttribute('data-toggle-password'));
+        if (target) syncEyeIcon(btn, target);
+      });
+    });
+
+    document.addEventListener('click', function (ev) {
+      var toggleBtn = ev.target.closest('[data-toggle-password]');
+      if (toggleBtn) {
+        ev.preventDefault();
+        var inputId = toggleBtn.getAttribute('data-toggle-password');
+        var input = document.getElementById(inputId);
+        if (input) {
+          input.type = input.type === 'password' ? 'text' : 'password';
+          syncEyeIcon(toggleBtn, input);
+        }
+        return;
+      }
+
+      var copyBtn = ev.target.closest('[data-copy-password]');
+      if (copyBtn) {
+        ev.preventDefault();
+        var cId = copyBtn.getAttribute('data-copy-password');
+        var cInput = document.getElementById(cId);
+        if (cInput && cInput.value) {
+          var originalText = copyBtn.textContent;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(cInput.value).catch(function () {});
+          } else {
+            cInput.select();
+            try { document.execCommand('copy'); } catch (e) {}
+          }
+          copyBtn.textContent = 'Copied!';
+          setTimeout(function () { copyBtn.textContent = originalText; }, 1500);
+        }
+      }
+    });
+  })();

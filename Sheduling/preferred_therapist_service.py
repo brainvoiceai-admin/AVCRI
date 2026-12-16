@@ -635,43 +635,26 @@ def is_real_doctor_user(u):
 
 
 def find_doctor_user_by_code_or_name(doc_code, doc_name):
-    """Find a CustomUser doctor matching a doctor code or doctor name."""
+    """Find a CustomUser doctor strictly matching a hospital doctor code."""
     from authentication.models import CustomUser
     from .hospital_doctor_lookup import doctor_code_string_variants
     from django.db.models import Q
-    import re
+
+    if not doc_code:
+        return None
 
     doc_users_qs = CustomUser.objects.filter(
         Q(role__in=['doctor', 'doctor_admin']) | Q(doctor_profile__isnull=False)
-    ).distinct()
+    ).select_related('doctor_profile').distinct()
 
-    if doc_code:
-        code_variants = set(doctor_code_string_variants(str(doc_code).strip()))
-        for u in doc_users_qs:
-            u_doc_id = str(getattr(getattr(u, 'doctor_profile', None), 'doctor_id', '') or '').strip()
-            u_username = str(getattr(u, 'username', '') or '').strip()
-            u_variants = set(doctor_code_string_variants(u_doc_id) + doctor_code_string_variants(u_username))
-            if code_variants.intersection(u_variants):
-                return u
-
-    if doc_name and doc_name != "Not Assigned":
-        def _clean_words(s):
-            s = re.sub(r'\b(dr\.?|doctor|bams|md|ms|ayu|ayurveda|mbbs|vaidya)\b', '', s, flags=re.IGNORECASE)
-            s = re.sub(r'[^a-zA-Z0-9\s]', '', s)
-            return [w.lower() for w in s.split() if w.strip()]
-
-        d_words = _clean_words(doc_name)
-        d_tokens = set(d_words)
-        if d_tokens:
-            for u in doc_users_qs:
-                u_fullname = u.get_full_name() or ''
-                u_username = u.username or ''
-                u_words = _clean_words(f"{u_fullname} {u_username}")
-                u_tokens = set(u_words)
-                # Primary given name (first name) must match!
-                if d_words and u_words and d_words[0] == u_words[0]:
-                    if d_tokens == u_tokens or d_tokens.issubset(u_tokens) or u_tokens.issubset(d_tokens):
-                        return u
+    code_variants = set(doctor_code_string_variants(str(doc_code).strip()))
+    for u in doc_users_qs:
+        u_doc_id = str(getattr(getattr(u, 'doctor_profile', None), 'doctor_id', '') or '').strip()
+        if not u_doc_id:
+            continue
+        u_variants = set(doctor_code_string_variants(u_doc_id))
+        if code_variants.intersection(u_variants):
+            return u
 
     return None
 
@@ -939,36 +922,18 @@ def is_user_patient_treating_doctor(user, patient_reg_no):
         return True
 
     user_doc_id = str(getattr(getattr(user, 'doctor_profile', None), 'doctor_id', '') or '').strip()
-    user_username = str(getattr(user, 'username', '') or '').strip()
-    user_fullname = (user.get_full_name() or '').strip()
 
     from .hospital_doctor_lookup import doctor_code_string_variants
 
-    # Compare doc_code
-    if doc_code:
+    # Compare doc_code strictly against DoctorProfile.doctor_id
+    if doc_code and user_doc_id:
         dc_str = str(doc_code).strip()
         doc_code_variants = set(doctor_code_string_variants(dc_str))
-        user_code_variants = set(doctor_code_string_variants(user_doc_id) + doctor_code_string_variants(user_username))
+        user_code_variants = set(doctor_code_string_variants(user_doc_id))
         if doc_code_variants.intersection(user_code_variants):
             return True
 
-    # Compare doc_name
-    if doc_name and doc_name != "Not Assigned":
-        import re
-        def _clean_words(s):
-            s = re.sub(r'\b(dr\.?|doctor|bams|md|ms|ayu|ayurveda|mbbs|vaidya)\b', '', s, flags=re.IGNORECASE)
-            s = re.sub(r'[^a-zA-Z0-9\s]', '', s)
-            return [w.lower() for w in s.split() if w.strip()]
-        d_words = _clean_words(doc_name)
-        u_words = _clean_words(f"{user_fullname} {user_username}")
-        # Primary given name (first name) must match!
-        if d_words and u_words and d_words[0] == u_words[0]:
-            d_tokens = set(d_words)
-            u_tokens = set(u_words)
-            if d_tokens == u_tokens or d_tokens.issubset(u_tokens) or u_tokens.issubset(d_tokens):
-                return True
-
-    # 3. Check hospital DB doctor patients lookup
+    # 3. Check hospital DB doctor patients lookup (strictly via doctor_profile.doctor_id)
     try:
         from .hospital_doctor_lookup import get_doctor_codes_for_user, pat_reg_nos_for_hospital_doctor
         doc_codes = get_doctor_codes_for_user(user)

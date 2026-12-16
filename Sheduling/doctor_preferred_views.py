@@ -157,24 +157,13 @@ def get_doctor_patients_vip_repeated_api(request):
         ).values_list('patient__pat_reg_no', flat=True) if r
     )
 
-    # Precompute logged-in doctor's code variants and name words once for O(1) matching
+    # Precompute logged-in doctor's code variants once for O(1) strict code-only matching
     doc_code_variants_set = set(doc_codes)
     for dc in list(doc_codes):
         doc_code_variants_set.update(doctor_code_string_variants(dc))
     user_doc_id = str(getattr(getattr(request.user, 'doctor_profile', None), 'doctor_id', '') or '').strip()
     if user_doc_id:
         doc_code_variants_set.update(doctor_code_string_variants(user_doc_id))
-    if getattr(request.user, 'username', ''):
-        doc_code_variants_set.update(doctor_code_string_variants(request.user.username.strip()))
-
-    import re as _re
-    def _clean_doc_words(s):
-        s = _re.sub(r'\b(dr\.?|doctor|bams|md|ms|ayu|ayurveda|mbbs|vaidya)\b', '', s or '', flags=_re.IGNORECASE)
-        s = _re.sub(r'[^a-zA-Z0-9\s]', '', s)
-        return [w.lower() for w in s.split() if w.strip()]
-
-    user_doc_words = _clean_doc_words(f"{request.user.get_full_name() or ''} {request.user.username or ''}")
-    user_doc_tokens = set(user_doc_words)
 
     def _matches_resolved_doc(u_res, c_res, n_res):
         if u_res and u_res.id == request.user.id:
@@ -183,12 +172,6 @@ def get_doctor_patients_vip_repeated_api(request):
             c_vars = set(doctor_code_string_variants(str(c_res).strip()))
             if c_vars & doc_code_variants_set:
                 return True
-        if n_res and n_res != "Not Assigned" and user_doc_words:
-            d_words = _clean_doc_words(n_res)
-            if d_words and d_words[0] == user_doc_words[0]:
-                d_tokens = set(d_words)
-                if d_tokens == user_doc_tokens or d_tokens.issubset(user_doc_tokens) or user_doc_tokens.issubset(d_tokens):
-                    return True
         return False
 
     # Helper function to check if a patient belongs to this doctor using preloaded data
@@ -248,23 +231,6 @@ def get_doctor_patients_vip_repeated_api(request):
                 active_doc_cache[code_key] = d_name
                 if code_key.isdigit():
                     active_doc_cache[str(int(code_key))] = d_name
-
-            # Resolve logged-in doctor's hospital doctor codes from active_doc_cache by exact first name
-            if is_doctor and not is_admin:
-                full_name = (request.user.get_full_name() or request.user.username or '').strip()
-                u_words = _clean_doc_words(full_name)
-                u_primary = u_words[0] if u_words else ''
-                if u_primary and len(u_primary) >= 3:
-                    for dc_key, doc_disp in list(active_doc_cache.items()):
-                        if not doc_disp:
-                            continue
-                        d_words = _clean_doc_words(doc_disp)
-                        if d_words and d_words[0] == u_primary:
-                            doc_codes.add(dc_key)
-                            doc_code_variants_set.update(doctor_code_string_variants(dc_key))
-                            if dc_key.isdigit():
-                                doc_codes.add(str(int(dc_key)))
-                                doc_codes.add(dc_key.zfill(4))
     except Exception:
         # Hospital DB offline / unreachable (falls back to active PatientSnapshot)
         pass

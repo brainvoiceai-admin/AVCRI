@@ -98,49 +98,40 @@ def format_local_dt(dt):
 def is_user_treating_doctor(user, pref_req_or_patient_id):
     """
     Check if the given user is the assigned Treating Doctor for the patient.
-    Requires exact doctor code or doctor name token match.
+    Uses strict Doctor Code matching (DoctorProfile.doctor_id vs hospital Doctcode/Treat_Doc_Code)
+    to prevent cross-doctor collisions between doctors with similar names.
     """
     if not user or not user.is_authenticated:
         return False
 
     patient_id = getattr(pref_req_or_patient_id, 'patient_id', pref_req_or_patient_id)
     doc_code = getattr(pref_req_or_patient_id, 'treating_doctor_code', None)
-    doc_name = getattr(pref_req_or_patient_id, 'treating_doctor_name', None)
 
-    if not doc_code or not doc_name:
-        resolved_code, resolved_name = get_patient_treating_doctor(patient_id)
+    if not doc_code:
+        resolved_code, _ = get_patient_treating_doctor(patient_id)
         doc_code = doc_code or resolved_code
-        doc_name = doc_name or resolved_name
 
-    user_full = (user.get_full_name() or user.username or '').strip().lower()
-    user_emp = str(getattr(user, 'employee_code', '') or getattr(user, 'doctor_id', '') or getattr(user, 'username', '') or '').strip().lower()
+    profile_doc_id = str(getattr(getattr(user, 'doctor_profile', None), 'doctor_id', '') or '').strip()
+    user_doc_code = (
+        profile_doc_id
+        or str(getattr(user, 'doctor_id', '') or '').strip()
+        or str(getattr(user, 'employee_code', '') or '').strip()
+    )
 
-    # Match by doctor code
-    if doc_code and user_emp:
-        dc_str = str(doc_code).strip().lower()
-        if dc_str == user_emp:
+    # Match strictly by doctor code
+    if doc_code and user_doc_code:
+        dc_str = str(doc_code).split('.')[0].strip().lower()
+        u_code_str = user_doc_code.lower()
+        if dc_str == u_code_str:
             return True
         try:
             from .hospital_doctor_lookup import doctor_code_string_variants
-            if dc_str in [v.lower() for v in doctor_code_string_variants(user_emp)]:
+            dc_vars = {v.lower() for v in doctor_code_string_variants(dc_str)}
+            u_vars = {v.lower() for v in doctor_code_string_variants(user_doc_code)}
+            if dc_vars & u_vars:
                 return True
         except Exception:
             pass
-
-    # Match by doctor name tokens
-    if doc_name:
-        import re
-        d_tokens = set(re.findall(r'\b[a-z0-9]+\b', doc_name.lower())) - {'dr', 'doctor'}
-        u_tokens = set(re.findall(r'\b[a-z0-9]+\b', user_full.lower())) - {'dr', 'doctor'}
-        username_tokens = set(re.findall(r'\b[a-z0-9]+\b', user.username.lower())) - {'dr', 'doctor'}
-        u_tokens.update(username_tokens)
-
-        # Significant tokens (> 1 char)
-        d_sig = {t for t in d_tokens if len(t) > 1} or d_tokens
-        u_sig = {t for t in u_tokens if len(t) > 1} or u_tokens
-
-        if d_sig and u_sig and d_sig.intersection(u_sig):
-            return True
 
     return False
 
