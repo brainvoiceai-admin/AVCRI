@@ -54,6 +54,16 @@ from .lepam import (
     is_slot_restricted_for_lepam,
     get_lepam_slot_restriction_message,
 )
+from .upcoming_slot import (
+    PAST_SLOT_RESCHEDULE_REASON,
+    PAST_SLOT_ERROR_MESSAGE,
+    PAST_SOURCE_BOOKING_ERROR_MESSAGE,
+    get_local_now,
+    is_slot_upcoming_for_reschedule,
+    is_slot_finished_for_reschedule,
+    filter_upcoming_slot_values,
+    filter_upcoming_slots_qs,
+)
 
 __all__ = [
     "is_steam_therapy_treatment",
@@ -88,4 +98,12 @@ __all__ = [
     "get_lepam_restricted_slot_names",
     "is_slot_restricted_for_lepam",
     "get_lepam_slot_restriction_message",
+    "PAST_SLOT_RESCHEDULE_REASON",
+    "PAST_SLOT_ERROR_MESSAGE",
+    "PAST_SOURCE_BOOKING_ERROR_MESSAGE",
+    "get_local_now",
+    "is_slot_upcoming_for_reschedule",
+    "is_slot_finished_for_reschedule",
+    "filter_upcoming_slot_values",
+    "filter_upcoming_slots_qs",
 ]

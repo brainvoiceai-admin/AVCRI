@@ -1590,15 +1590,15 @@
                                     <div style="flex: 1;">
                                         <div class="reschedule-option-title">Select Available Time Slot</div>
                                         <div class="reschedule-option-desc">
-                                            Choose from slots where both room and required therapists are available.
+                                            Choose from upcoming slots where both room and required therapists are available.
                                         </div>
                                         
                                         <!-- Available Slots Dropdown -->
                                         <select id="availableSlotsDropdown" class="form-control" onchange="onAvailableSlotDropdownChange(event)">
-                                            <option value="">-- Select Time Slot --</option>
+                                            <option value="">-- Select Upcoming Time Slot --</option>
                                         </select>
                                         <div id="noAvailableSlotsMsg" style="display: none;">
-                                            No alternate time slots found with both room and therapists available.
+                                            No upcoming alternate time slots found with both room and therapists available.
                                         </div>
                                     </div>
                                 </label>
@@ -1618,7 +1618,7 @@
                                         </div>
 
                                         <div id="noGradeSwapOptionsMsg" style="display: none;">
-                                            No eligible time slots found with a free Senior therapist or a valid multi-Senior swap.
+                                            No upcoming eligible time slots found with a free Senior therapist or a valid multi-Senior swap.
                                         </div>
                                         <div id="gradeSwapSlotDiagnosticBanner" class="grade-swap-info-banner" style="display: none; margin-top: 8px;"></div>
 
@@ -2024,7 +2024,7 @@
                             <span style="font-size: 22px;">⚠️</span> Patient Emergency Reschedule
                         </h3>
                         <div style="font-size: 12px; color: #64748b; margin-top: 2px;">
-                            Reschedule a patient treatment to another available time slot with maximum original therapist continuity.
+                            Reschedule an upcoming patient treatment to another upcoming available time slot with maximum original therapist continuity.
                         </div>
                     </div>
                     <span class="close" onclick="closePatientEmergencyRescheduleModal()" title="Close">&times;</span>
@@ -2067,9 +2067,12 @@
                             </div>
                         </div>
 
+                        <!-- Past Date / Finished Slots Notice -->
+                        <div id="pemDateNotice" style="display: none; margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; font-size: 12px; font-weight: 600; align-items: center; gap: 8px;"></div>
+
                         <!-- Treatments Table -->
                         <div style="font-size: 14px; font-weight: 600; color: #1e293b; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center;">
-                            <span>Select Treatment to Reschedule:</span>
+                            <span>Select Upcoming Treatment to Reschedule:</span>
                             <span id="pemTreatmentCountBadge" style="font-size: 12px; color: #64748b; font-weight: normal;">0 treatments found</span>
                         </div>
                         <div style="max-height: 380px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
@@ -2116,7 +2119,7 @@
                             <div style="font-size: 14px; font-weight: 700; color: #1e293b; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between;">
                                 <div style="display: flex; align-items: center; gap: 8px;">
                                     <i class="fas fa-clock" style="color: #e11d48;"></i>
-                                    <span>Available Remaining Time Slots:</span>
+                                    <span>Available Upcoming Time Slots:</span>
                                 </div>
                                 <span style="font-size: 12px; font-weight: normal; color: #64748b;">
                                     <i class="fas fa-star" style="color: #10b981;"></i> Highlighted slots preserve the maximum number of the patient's original therapists.
@@ -3611,14 +3614,29 @@
         let selectedAfternoonSlot = null;
         let currentAfternoonSlotsData = null;
 
-        function openPatientEmergencyRescheduleModal() {
-            const todayStr = getLocalTodayStr();
-            const curDate = document.getElementById('scheduled-date')?.value || '';
+        function getPemLocalTodayISO() {
+            const now = new Date();
+            const year = now.getFullYear();
+            const month = String(now.getMonth() + 1).padStart(2, '0');
+            const day = String(now.getDate()).padStart(2, '0');
+            return `${year}-${month}-${day}`;
+        }
+
+        function syncPemDateInputConstraints(preferredDate, serverToday) {
             const filterDateInput = document.getElementById('pemFilterDate');
-            if (filterDateInput) {
-                filterDateInput.min = todayStr;
-                filterDateInput.value = resolveMinTodayDate(curDate);
+            if (!filterDateInput) return '';
+            const todayIso = serverToday || getPemLocalTodayISO();
+            filterDateInput.min = todayIso;
+            if (preferredDate !== undefined) {
+                const candidate = preferredDate || '';
+                filterDateInput.value = (!candidate || candidate < todayIso) ? todayIso : candidate;
             }
+            return filterDateInput.value;
+        }
+
+        function openPatientEmergencyRescheduleModal() {
+            const curDate = document.getElementById('scheduled-date')?.value || '';
+            syncPemDateInputConstraints(curDate);
             const modal = document.getElementById('patientEmergencyRescheduleModal');
             if (modal) {
                 modal.style.display = 'flex';
@@ -3638,13 +3656,8 @@
         }
 
         function resetPatientEmergencyFilters() {
-            const todayStr = getLocalTodayStr();
             const curDate = document.getElementById('scheduled-date')?.value || '';
-            const filterDateInput = document.getElementById('pemFilterDate');
-            if (filterDateInput) {
-                filterDateInput.min = todayStr;
-                filterDateInput.value = resolveMinTodayDate(curDate);
-            }
+            syncPemDateInputConstraints(curDate);
             const patientInput = document.getElementById('pemFilterPatient');
             if (patientInput) patientInput.value = '';
             const roomInput = document.getElementById('pemFilterRoom');
@@ -3656,13 +3669,21 @@
         }
 
         function loadPatientEmergencyTreatments() {
-            const todayStr = getLocalTodayStr();
+            const todayStr = (typeof getLocalTodayStr === 'function') ? getLocalTodayStr() : getPemLocalTodayISO();
             const filterDateInput = document.getElementById('pemFilterDate');
-            if (filterDateInput) filterDateInput.min = todayStr;
+            if (filterDateInput && !filterDateInput.min) {
+                filterDateInput.min = todayStr;
+            }
             const date = filterDateInput?.value || todayStr;
             const patient = document.getElementById('pemFilterPatient')?.value || '';
             const room = document.getElementById('pemFilterRoom')?.value || '';
             const onlyMorning = Boolean(document.getElementById('pemOnlyMorningToggle')?.checked);
+
+            const noticeEl = document.getElementById('pemDateNotice');
+            if (noticeEl) {
+                noticeEl.style.display = 'none';
+                noticeEl.innerHTML = '';
+            }
 
             const tbody = document.getElementById('pemTreatmentsTableBody');
             if (date && date < todayStr) {
@@ -3689,8 +3710,11 @@
                 .then(r => r.json())
                 .then(data => {
                     if (data.success) {
+                        if (data.today) {
+                            syncPemDateInputConstraints(undefined, data.today);
+                        }
                         currentPatientEmergencyTreatments = data.treatments || [];
-                        renderPatientEmergencyTreatmentsTable(currentPatientEmergencyTreatments);
+                        renderPatientEmergencyTreatmentsTable(currentPatientEmergencyTreatments, data);
                     } else {
                         if (tbody) {
                             tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; padding: 25px; color: #ef4444;">Error: ${data.error || 'Failed to load treatments'}</td></tr>`;
@@ -3704,21 +3728,58 @@
                 });
         }
 
-        function renderPatientEmergencyTreatmentsTable(treatments) {
+        function renderPatientEmergencyTreatmentsTable(treatments, meta = {}) {
             const tbody = document.getElementById('pemTreatmentsTableBody');
             const countBadge = document.getElementById('pemTreatmentCountBadge');
+            const noticeEl = document.getElementById('pemDateNotice');
             if (!tbody) return;
 
+            const isPastDate = Boolean(meta && meta.is_past_date);
+            const upcomingCount = treatments.filter(t => t.can_reschedule !== false).length;
+            const finishedCount = treatments.length - upcomingCount;
+
             if (countBadge) {
-                countBadge.textContent = `${treatments.length} treatment${treatments.length === 1 ? '' : 's'} found`;
+                if (finishedCount > 0) {
+                    countBadge.textContent = `${upcomingCount} upcoming / ${treatments.length} total treatment${treatments.length === 1 ? '' : 's'}`;
+                } else {
+                    countBadge.textContent = `${treatments.length} treatment${treatments.length === 1 ? '' : 's'} found`;
+                }
+            }
+
+            if (noticeEl) {
+                if (isPastDate) {
+                    noticeEl.style.display = 'flex';
+                    noticeEl.style.background = '#fef2f2';
+                    noticeEl.style.border = '1px solid #fecaca';
+                    noticeEl.style.color = '#991b1b';
+                    noticeEl.innerHTML = `<i class="fas fa-calendar-times"></i> <span>The selected date has already passed. Emergency rescheduling is disabled for past dates — please select today or a future date.</span>`;
+                } else if (treatments.length > 0 && upcomingCount === 0) {
+                    noticeEl.style.display = 'flex';
+                    noticeEl.style.background = '#fffbeb';
+                    noticeEl.style.border = '1px solid #fde68a';
+                    noticeEl.style.color = '#92400e';
+                    noticeEl.innerHTML = `<i class="fas fa-clock"></i> <span>All scheduled treatment slots for this date have already finished. Only upcoming slots can be emergency-rescheduled.</span>`;
+                } else if (finishedCount > 0) {
+                    noticeEl.style.display = 'flex';
+                    noticeEl.style.background = '#f8fafc';
+                    noticeEl.style.border = '1px solid #cbd5e1';
+                    noticeEl.style.color = '#475569';
+                    noticeEl.innerHTML = `<i class="fas fa-info-circle" style="color: #64748b;"></i> <span>${finishedCount} already-finished treatment slot${finishedCount === 1 ? '' : 's'} cannot be rescheduled and ${finishedCount === 1 ? 'is' : 'are'} disabled below. Only upcoming treatments can be emergency-rescheduled.</span>`;
+                } else {
+                    noticeEl.style.display = 'none';
+                    noticeEl.innerHTML = '';
+                }
             }
 
             if (!treatments.length) {
+                const emptyText = isPastDate
+                    ? 'Past dates cannot be emergency-rescheduled. Please select today or a future date.'
+                    : 'No scheduled treatments found for the selected date and filters.';
                 tbody.innerHTML = `
                     <tr>
                         <td colspan="6" style="text-align: center; padding: 35px; color: #94a3b8;">
-                            <div style="font-size: 28px; margin-bottom: 8px;">🔍</div>
-                            <div style="font-weight: 500;">No scheduled treatments found for the selected date and filters.</div>
+                            <div style="font-size: 28px; margin-bottom: 8px;">${isPastDate ? '📅' : '🔍'}</div>
+                            <div style="font-weight: 500;">${emptyText}</div>
                         </td>
                     </tr>
                 `;
@@ -3727,9 +3788,16 @@
 
             let html = '';
             treatments.forEach(t => {
+                const canReschedule = !isPastDate && t.can_reschedule !== false;
+                const disabledReason = (t.disabled_reason || (isPastDate ? 'Selected date has already passed.' : 'Treatment slot has already finished.')).replace(/"/g, '&quot;');
+
                 const sessionBadge = t.is_morning
                     ? `<span class="badge" style="background: #dbeafe; color: #1e40af; font-size: 11px; padding: 3px 8px; font-weight: 600; border-radius: 4px;">🌅 Morning (${t.slot_time})</span>`
                     : `<span class="badge" style="background: #fef3c7; color: #92400e; font-size: 11px; padding: 3px 8px; font-weight: 600; border-radius: 4px;">🌇 Afternoon (${t.slot_time})</span>`;
+
+                const statusPill = !canReschedule
+                    ? `<div style="margin-top: 4px;"><span class="badge" style="background: #fee2e2; color: #991b1b; font-size: 10px; padding: 2px 6px; font-weight: 700; border-radius: 4px;">${isPastDate ? 'Past Date' : 'Finished'}</span></div>`
+                    : '';
 
                 const therapistsBadges = (t.therapists || []).map(th => {
                     const bathMark = th.is_bathing ? '<span style="color: #f59e0b; font-weight: 700;">*</span>' : '';
@@ -3738,12 +3806,20 @@
                     </span>`;
                 }).join('');
 
-                const actionButton = `<button type="button" class="btn btn-sm" onclick="selectPatientForEmergencyReschedule(${t.booking_id})" style="background: #e11d48; color: white; font-weight: 600; padding: 6px 14px; border-radius: 6px; font-size: 12px; border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; box-shadow: 0 1px 3px rgba(225,29,72,0.2);">
-                        <i class="fas fa-calendar-alt"></i> Reschedule
-                    </button>`;
+                const actionButton = canReschedule
+                    ? `<button type="button" class="btn btn-sm" onclick="selectPatientForEmergencyReschedule(${t.booking_id})" style="background: #e11d48; color: white; font-weight: 600; padding: 6px 14px; border-radius: 6px; font-size: 12px; border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; box-shadow: 0 1px 3px rgba(225,29,72,0.2);">
+                            <i class="fas fa-calendar-alt"></i> Reschedule
+                        </button>`
+                    : `<button type="button" class="btn btn-sm" disabled title="${disabledReason}" style="background: #e2e8f0; color: #64748b; font-weight: 600; padding: 6px 12px; border-radius: 6px; font-size: 12px; border: 1px solid #cbd5e1; cursor: not-allowed; display: inline-flex; align-items: center; gap: 5px;">
+                            <i class="fas fa-ban"></i> ${isPastDate ? 'Past Date' : 'Finished'}
+                        </button>`;
+
+                const rowStyle = canReschedule
+                    ? 'border-bottom: 1px solid #f1f5f9;'
+                    : 'border-bottom: 1px solid #e2e8f0; background: #f8fafc; opacity: 0.72;';
 
                 html += `
-                    <tr style="border-bottom: 1px solid #f1f5f9;">
+                    <tr style="${rowStyle}">
                         <td style="padding: 12px; font-weight: 600; color: #1e293b;">
                             <div>${t.patient_name}</div>
                             <div style="font-size: 11px; color: #64748b; font-weight: normal;">Reg: ${t.patient_reg_no} | Staying Rm: ${t.patient_room_no}</div>
@@ -3753,7 +3829,7 @@
                             ${t.is_wheelchair ? '<span class="badge" style="background: #e0e7ff; color: #3730a3; font-size: 10px; padding: 1px 5px; border-radius: 3px;">♿ Wheelchair</span> ' : ''}
                             ${t.bathing_count > 0 ? `<span class="badge" style="background: #fef3c7; color: #92400e; font-size: 10px; padding: 1px 5px; border-radius: 3px;">🛁 Bathing: ${t.bathing_count}</span>` : ''}
                         </td>
-                        <td style="padding: 12px;">${sessionBadge}</td>
+                        <td style="padding: 12px;">${sessionBadge}${statusPill}</td>
                         <td style="padding: 12px; color: #0284c7; font-weight: 600;">${t.treatment_room}</td>
                         <td style="padding: 12px;">${therapistsBadges || '—'}</td>
                         <td style="padding: 12px; text-align: center;">${actionButton}</td>
@@ -3780,7 +3856,7 @@
 
         function selectPatientForEmergencyReschedule(bookingId) {
             const booking = currentPatientEmergencyTreatments.find(t => t.booking_id === bookingId);
-            if (!booking) return;
+            if (!booking || booking.can_reschedule === false) return;
 
             selectedPatientBooking = booking;
             selectedAfternoonSlot = null;
@@ -3882,7 +3958,7 @@
             if (!slots.length) {
                 container.innerHTML = `
                     <div style="grid-column: 1/-1; padding: 30px; text-align: center; color: #64748b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;">
-                        No eligible remaining slots found in system configuration.
+                        No upcoming eligible time slots remaining for this date.
                     </div>
                 `;
                 return;

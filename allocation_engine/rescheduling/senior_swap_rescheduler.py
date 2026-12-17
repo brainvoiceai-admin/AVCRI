@@ -663,6 +663,11 @@ def preview_available_grade_and_swap_options(allocation, booking, target_date):
     canonical_reg_slot = map_to_canonical_slot(reg_slot) if reg_slot else None
     reg_slot_id = getattr(canonical_reg_slot, "id", None)
 
+    from allocation_engine.rules.upcoming_slot import (
+        filter_upcoming_slot_values,
+        is_slot_upcoming_for_reschedule,
+    )
+
     allowed_slot_values = get_allowed_slot_values(
         patient_type=patient_type,
         therapy_category=therapy_req.get("therapy_category"),
@@ -674,6 +679,7 @@ def preview_available_grade_and_swap_options(allocation, booking, target_date):
         exclude_allocation_id=getattr(allocation, "id", None),
         exclude_booking_id=getattr(booking, "id", None) if booking else None,
     )
+    allowed_slot_values = filter_upcoming_slot_values(target_date, allowed_slot_values)
 
     all_slots_by_time = {
         s.slot_time.strftime("%H:%M"): s
@@ -682,8 +688,12 @@ def preview_available_grade_and_swap_options(allocation, booking, target_date):
 
     candidate_slots = []
     seen_slot_ids = set()
-    # Registered slot first if allowed
-    if canonical_reg_slot and canonical_reg_slot.slot_time:
+    # Registered slot first if allowed and still upcoming
+    if (
+        canonical_reg_slot
+        and canonical_reg_slot.slot_time
+        and is_slot_upcoming_for_reschedule(target_date, canonical_reg_slot)
+    ):
         reg_hm = canonical_reg_slot.slot_time.strftime("%H:%M")
         if reg_hm in allowed_slot_values:
             candidate_slots.append(canonical_reg_slot)
@@ -1426,6 +1436,13 @@ def execute_available_grade_or_swap_reschedule(
         target_slot = SlotMaster.objects.get(id=int(target_slot_id))
     except (SlotMaster.DoesNotExist, ValueError, TypeError):
         return False, {"success": False, "error": "Selected time slot was not found."}, 404
+
+    from allocation_engine.rules.upcoming_slot import (
+        PAST_SLOT_ERROR_MESSAGE,
+        is_slot_upcoming_for_reschedule,
+    )
+    if not is_slot_upcoming_for_reschedule(target_date, target_slot):
+        return False, {"success": False, "error": PAST_SLOT_ERROR_MESSAGE}, 400
 
     patient = getattr(allocation, "patient", None)
     pat_reg_no = getattr(patient, "pat_reg_no", None) if patient else None

@@ -7403,6 +7403,10 @@ def reschedule_options_api(request):
         needs_room_flag = therapy_needs_room(allocation)
         needs_bath_flag = therapy_needs_bath(allocation)
         
+        from allocation_engine.rules.upcoming_slot import (
+            filter_upcoming_slot_values,
+            is_slot_upcoming_for_reschedule,
+        )
         allowed_slot_values = get_allowed_slot_values(
             patient_type,
             therapy_req.get("therapy_category"),
@@ -7414,6 +7418,7 @@ def reschedule_options_api(request):
             exclude_allocation_id=allocation.id,
             exclude_booking_id=booking.id if booking else None,
         )
+        allowed_slot_values = filter_upcoming_slot_values(target_date, allowed_slot_values)
         
         dummy_last_allocation = {'therapists': [], 'continuity_assigned': {}}
         # Base continuity: therapist codes from previous allocations/history (no slot-specific pass1 locks)
@@ -7602,11 +7607,17 @@ def reschedule_options_api(request):
                 or "preferred therapist" in rl_lower
             )
 
-        # Check helping therapist availability in registered slot
+        # Check helping therapist availability in registered slot (only if slot is still upcoming)
         can_use_helping_in_registered_slot = False
         helping_unavailable_reason = ""
+        reg_slot_is_upcoming = bool(
+            canonical_reg_slot and is_slot_upcoming_for_reschedule(target_date, canonical_reg_slot)
+        )
 
-        if is_shortage_failure and canonical_reg_slot:
+        if is_shortage_failure and canonical_reg_slot and not reg_slot_is_upcoming:
+            can_use_helping_in_registered_slot = False
+            helping_unavailable_reason = "Registered time slot has already finished — please select an upcoming slot"
+        elif is_shortage_failure and canonical_reg_slot:
             from masters.models import TherapistMaster, TherapistLeaveMaster, EmergencyLeave
             from Patient.models import TherapistBooking
             from django.db.models import Q
@@ -7802,6 +7813,11 @@ def reschedule_therapy_api(request):
             target_slot_obj = None
             force_slot_only = False
 
+            from allocation_engine.rules.upcoming_slot import (
+                PAST_SLOT_ERROR_MESSAGE,
+                is_slot_upcoming_for_reschedule,
+            )
+
             if use_registered_slot:
                 # User chose Option 1: Use Helping Therapist in Registered Slot
                 reg_slot = None
@@ -7812,6 +7828,8 @@ def reschedule_therapy_api(request):
                         pass
                 if not reg_slot:
                     reg_slot = getattr(booking, 'timeslot', None) or getattr(allocation, 'timeslot', None)
+                if reg_slot and not is_slot_upcoming_for_reschedule(target_date, reg_slot):
+                    return JsonResponse({'success': False, 'error': PAST_SLOT_ERROR_MESSAGE}, status=400)
                 if reg_slot:
                     target_slot_obj = reg_slot
                     if booking:
@@ -7824,12 +7842,14 @@ def reschedule_therapy_api(request):
                 # User chose Option 2: specific available slot from dropdown
                 try:
                     target_slot_obj = SlotMaster.objects.get(id=target_slot_id)
-                    if booking:
-                        booking.room = None
-                        booking.timeslot = target_slot_obj
-                        booking.save(update_fields=['room', 'timeslot'])
                 except SlotMaster.DoesNotExist:
-                    pass
+                    return JsonResponse({'success': False, 'error': 'Selected time slot was not found.'}, status=404)
+                if not is_slot_upcoming_for_reschedule(target_date, target_slot_obj):
+                    return JsonResponse({'success': False, 'error': PAST_SLOT_ERROR_MESSAGE}, status=400)
+                if booking:
+                    booking.room = None
+                    booking.timeslot = target_slot_obj
+                    booking.save(update_fields=['room', 'timeslot'])
                 allow_helping_fallback = False
                 force_slot_only = True
             else:
@@ -8845,9 +8865,13 @@ def therapy_change_log_api(request):
 
 def _validate_emergency_not_past_date(target_date):
     """Reject emergency rescheduling queries/mutations for dates before local today."""
-    if target_date and target_date < timezone.localdate():
+    from allocation_engine.rules.upcoming_slot import get_local_now
+    today_local = get_local_now().date()
+    if target_date and target_date < today_local:
         return JsonResponse({
             'success': False,
+            'is_past_date': True,
+            'today': today_local.isoformat(),
             'error': 'Emergency rescheduling is not allowed for past dates. Only today and future dates can be changed.',
             'treatments': [],
         }, status=400)
@@ -10052,6 +10076,11 @@ def _get_patient_emergency_candidate_slots_qs(booking, alloc, req=None):
     if _is_hard_or_special_therapy(alloc, req):
         qs = qs.exclude(slot_time__in=[dt_time(11, 30), dt_time(17, 30)])
 
+    from allocation_engine.rules.upcoming_slot import filter_upcoming_slots_qs
+    booking_date = getattr(booking, 'date', None)
+    if booking_date is not None:
+        qs = filter_upcoming_slots_qs(qs, booking_date)
+
     return qs.order_by('slot_time', 'slot_number')
 
 @csrf_exempt
@@ -10075,15 +10104,24 @@ def patient_emergency_filter_treatments_api(request):
         from Patient.models import TherapistBooking
         from .nurse_allocation import is_nurse_treatment
         from reshedule import therapist_requirements
+        from allocation_engine.rules.upcoming_slot import (
+            get_local_now,
+            is_slot_upcoming_for_reschedule,
+        )
+
+        now_local = get_local_now()
+        today_local = now_local.date()
 
         date_str = request.GET.get('date', '')
         if date_str:
             try:
-                filter_date = parse_date(date_str)
+                filter_date = parse_date(date_str) or today_local
             except Exception:
-                filter_date = timezone.localdate()
+                filter_date = today_local
         else:
-            filter_date = timezone.localdate()
+            filter_date = today_local
+
+        is_past_date = bool(filter_date < today_local)
 
         past_err = _validate_emergency_not_past_date(filter_date)
         if past_err:
@@ -10181,6 +10219,16 @@ def patient_emergency_filter_treatments_api(request):
                 except Exception:
                     slot_str = str(b.timeslot.slot_time)
 
+            slot_upcoming = bool(
+                b.timeslot and is_slot_upcoming_for_reschedule(filter_date, b.timeslot, now_local=now_local)
+            )
+            if is_past_date:
+                disabled_reason = 'Selected date has already passed. Only upcoming treatments can be rescheduled.'
+            elif not slot_upcoming:
+                disabled_reason = 'Treatment slot has already finished. Only upcoming treatments can be rescheduled.'
+            else:
+                disabled_reason = ''
+
             slot_time_obj = b.timeslot.slot_time if b.timeslot else None
             slot_number_val = getattr(b.timeslot, 'slot_number', None) if b.timeslot else None
             treatments_list.append({
@@ -10201,18 +10249,35 @@ def patient_emergency_filter_treatments_api(request):
                 'therapists': assigned_list,
                 'bathing_count': getattr(b, 'bathing_therapists_count', 0) or getattr(alloc, 'bathing_therapists_count', 0) or 0,
                 'is_wheelchair': getattr(b, 'is_wheelchair', False) or getattr(alloc, 'is_wheelchair', False),
+                'is_upcoming': slot_upcoming,
+                'can_reschedule': slot_upcoming,
+                'disabled_reason': disabled_reason,
             })
 
-        treatments_list.sort(key=lambda x: (x.get('_sort_time', '99:99:99'), x.get('_sort_slot_no', 9999), (x.get('patient_name') or '').lower()))
+        # Show upcoming (reschedulable) treatments first, sorted chronologically by slot time & patient name within each group
+        treatments_list.sort(
+            key=lambda x: (
+                0 if x.get('can_reschedule') else 1,
+                x.get('_sort_time', '99:99:99'),
+                x.get('_sort_slot_no', 9999),
+                (x.get('patient_name') or '').lower(),
+            )
+        )
         for item in treatments_list:
             item.pop('_sort_time', None)
             item.pop('_sort_slot_no', None)
+        upcoming_count = sum(1 for item in treatments_list if item.get('can_reschedule'))
+        finished_count = len(treatments_list) - upcoming_count
 
         return JsonResponse({
             'success': True,
             'date': filter_date.isoformat(),
+            'today': today_local.isoformat(),
+            'is_past_date': is_past_date,
             'treatments': treatments_list,
-            'total_count': len(treatments_list)
+            'total_count': len(treatments_list),
+            'upcoming_count': upcoming_count,
+            'finished_count': finished_count,
         })
 
     except Exception as e:
@@ -10268,6 +10333,13 @@ def patient_emergency_afternoon_slots_api(request):
         alloc = booking.allocation
         pat = alloc.patient if alloc else None
         target_date = booking.date
+
+        from allocation_engine.rules.upcoming_slot import (
+            PAST_SOURCE_BOOKING_ERROR_MESSAGE,
+            is_slot_upcoming_for_reschedule,
+        )
+        if not is_slot_upcoming_for_reschedule(target_date, booking.timeslot):
+            return JsonResponse({'success': False, 'error': PAST_SOURCE_BOOKING_ERROR_MESSAGE}, status=400)
 
         # Fetch original assigned therapists
         original_assignments = list(booking.assignments.filter(status='assigned').select_related('therapist'))
@@ -10602,6 +10674,16 @@ def patient_emergency_confirm_reschedule_api(request):
         alloc = booking.allocation
         pat = alloc.patient if alloc else None
         target_date = booking.date
+
+        from allocation_engine.rules.upcoming_slot import (
+            PAST_SLOT_ERROR_MESSAGE,
+            PAST_SOURCE_BOOKING_ERROR_MESSAGE,
+            is_slot_upcoming_for_reschedule,
+        )
+        if not is_slot_upcoming_for_reschedule(target_date, booking.timeslot):
+            return JsonResponse({'error': PAST_SOURCE_BOOKING_ERROR_MESSAGE}, status=400)
+        if not is_slot_upcoming_for_reschedule(target_date, target_slot):
+            return JsonResponse({'error': PAST_SLOT_ERROR_MESSAGE}, status=400)
 
         # Capture BEFORE state
         before_slot_label = booking.timeslot.slot_time.strftime('%I:%M %p').lstrip('0')

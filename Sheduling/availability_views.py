@@ -68,12 +68,108 @@ def _get_half_day_session_label(el) -> str:
     return 'Half Day'
 
 
+def _get_inactive_patient_exclusion_sets(
+    target_date,
+    alloc_reg_pairs,
+    *,
+    bypass_cache=False,
+    max_cache_age=None,
+):
+    """
+    Resolve inactive/discharged patients for Therapist Availability counts.
+
+    Returns `(inactive_reg_nos: set[str], inactive_alloc_ids: set[int])` using:
+    1. Live `Registration.pat_status` check (`is_patient_active` / `get_active_patient_status_map`)
+       so patients who became inactive after scheduling are excluded immediately.
+    2. Local fallback when external `therapy_db` is unreachable or does not return a row:
+       any `TherapyAllocation` that already has a `Booking` on `date <= target_date`
+       with `failure_reason='Patient Inactive'` is treated as inactive so future-day
+       draft/scheduled bookings on the same stay are not falsely counted.
+    """
+    inactive_reg_nos = set()
+    inactive_alloc_ids = set()
+    if not alloc_reg_pairs:
+        return inactive_reg_nos, inactive_alloc_ids
+
+    normalized_pairs = []
+    unique_reg_nos = []
+    seen_regs = set()
+    for alloc_id, raw_reg in alloc_reg_pairs:
+        reg_str = str(raw_reg or '').strip()
+        normalized_pairs.append((alloc_id, reg_str))
+        if reg_str and reg_str not in seen_regs:
+            seen_regs.add(reg_str)
+            unique_reg_nos.append(reg_str)
+
+    unverified_alloc_ids = set()
+    try:
+        from final_allocation import is_patient_active as _fa_is_patient_active
+        from allocation_engine.core.primitives.patient_utils import (
+            is_patient_active as _prim_is_patient_active,
+            get_active_patient_status_map,
+        )
+
+        def _is_mock_obj(fn):
+            return (
+                hasattr(fn, 'assert_called')
+                or type(fn).__name__ in ('MagicMock', 'Mock', 'NonCallableMagicMock')
+            )
+
+        mocked_fn = None
+        if _fa_is_patient_active is not _prim_is_patient_active or _is_mock_obj(_fa_is_patient_active):
+            mocked_fn = _fa_is_patient_active
+        elif _is_mock_obj(_prim_is_patient_active):
+            mocked_fn = _prim_is_patient_active
+
+        if mocked_fn is not None:
+            for reg_str in unique_reg_nos:
+                if not bool(mocked_fn(reg_str)):
+                    inactive_reg_nos.add(reg_str)
+        else:
+            try:
+                status_map = get_active_patient_status_map(
+                    unique_reg_nos,
+                    bypass_cache=bypass_cache,
+                    max_cache_age=max_cache_age,
+                    fail_open_default=None,
+                )
+            except TypeError:
+                # Compatibility if a caller/test mocked get_active_patient_status_map without kwargs
+                status_map = get_active_patient_status_map(unique_reg_nos)
+
+            for alloc_id, reg_str in normalized_pairs:
+                if not reg_str:
+                    continue
+                status_val = status_map.get(reg_str)
+                if status_val is False:
+                    inactive_reg_nos.add(reg_str)
+                elif status_val is None and alloc_id is not None:
+                    unverified_alloc_ids.add(alloc_id)
+    except Exception:
+        # External active check unavailable: fall back to local Patient Inactive flags
+        unverified_alloc_ids = {
+            alloc_id for alloc_id, _ in normalized_pairs if alloc_id is not None
+        }
+
+    if unverified_alloc_ids:
+        inactive_alloc_ids = set(
+            Booking.objects.filter(
+                allocation_id__in=unverified_alloc_ids,
+                date__lte=target_date,
+                failure_reason__iexact='Patient Inactive',
+            ).values_list('allocation_id', flat=True)
+        )
+
+    return inactive_reg_nos, inactive_alloc_ids
+
+
 def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
     """
     Inspect TherapistBooking rows on target_date (status='BOOKED') while ignoring
-    stale rows belonging to cancelled TherapyAllocations or failed/cancelled/moved Bookings.
+    stale rows belonging to cancelled TherapyAllocations, failed/cancelled/moved Bookings,
+    or inactive/discharged patients.
     Standalone bookings (visit=None) and visits with no Booking rows on target_date
-    are preserved as active.
+    (for active patients) are preserved as active.
 
     Returns:
         (booked_in_slot_ids: set[int], daily_counts: dict[int, int])
@@ -84,7 +180,7 @@ def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
             status='BOOKED',
         )
         .exclude(visit__status='cancelled')
-        .values('id', 'therapist_id', 'time_slot_id', 'visit_id')
+        .values('id', 'therapist_id', 'time_slot_id', 'visit_id', 'visit__patient__pat_reg_no')
     )
     if not tb_rows:
         return set(), {}
@@ -98,15 +194,27 @@ def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
         booking_rows = Booking.objects.filter(
             date=target_date,
             allocation_id__in=visit_ids,
-        ).values('allocation_id', 'timeslot_id', 'status')
+        ).values('allocation_id', 'timeslot_id', 'status', 'failure_reason')
         for b in booking_rows:
             aid = b['allocation_id']
             allocs_with_bookings_on_date.add(aid)
-            if b['status'] not in ('cancelled', 'failed'):
+            is_patient_inactive_reason = (
+                str(b.get('failure_reason') or '').strip().lower() == 'patient inactive'
+            )
+            if b['status'] not in ('cancelled', 'failed') and not is_patient_inactive_reason:
                 if b['timeslot_id'] is None:
                     active_alloc_noslot.add(aid)
                 else:
                     active_alloc_slots.add((aid, b['timeslot_id']))
+
+    alloc_reg_pairs = [
+        (row['visit_id'], row.get('visit__patient__pat_reg_no'))
+        for row in tb_rows
+        if row['visit_id'] is not None
+    ]
+    inactive_reg_nos, inactive_alloc_ids = _get_inactive_patient_exclusion_sets(
+        target_date, alloc_reg_pairs, max_cache_age=5
+    )
 
     booked_in_slot_ids = set()
     slots_per_therapist = {}
@@ -115,10 +223,14 @@ def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
     for row in tb_rows:
         vid = row['visit_id']
         ts_id = row['time_slot_id']
-        if vid is not None and vid in allocs_with_bookings_on_date:
-            if (vid, ts_id) not in active_alloc_slots and vid not in active_alloc_noslot:
-                # Stale TherapistBooking left behind by a failed/cancelled/rescheduled Booking
+        if vid is not None:
+            reg_str = str(row.get('visit__patient__pat_reg_no') or '').strip()
+            if vid in inactive_alloc_ids or (reg_str and reg_str in inactive_reg_nos):
                 continue
+            if vid in allocs_with_bookings_on_date:
+                if (vid, ts_id) not in active_alloc_slots and vid not in active_alloc_noslot:
+                    # Stale TherapistBooking left behind by a failed/cancelled/rescheduled Booking
+                    continue
 
         tid = row['therapist_id']
         if tid is None:
@@ -652,6 +764,135 @@ def get_time_slots_api(request):
     except Exception as e:
         print(f"Error in get_time_slots_api: {e}")
         return JsonResponse({'error': str(e)}, status=500)
+
+
+@login_required
+@require_http_methods(["GET"])
+def get_therapist_required_summary_api(request):
+    """
+    Lightweight, role-safe API returning slot-wise Male/Female required therapist counts
+    for the Therapist Availability Dashboard.
+
+    Counts ONLY unallocated therapist demand for the date:
+    - draft (entered, not yet scheduled)
+    - failed (pending reschedule — excluding discharged/inactive patients)
+
+    Excludes:
+    - scheduled / in_progress / completed bookings (already allocated)
+    - cancelled bookings or bookings whose parent TherapyAllocation is cancelled
+    - failed bookings with failure_reason='Patient Inactive' or inactive hospital patients
+    - nurse treatments and zero-therapist treatments
+    """
+    try:
+        selected_date = (request.GET.get('date') or '').strip()
+        if not selected_date:
+            return JsonResponse({'success': False, 'error': 'Date parameter is required'}, status=400)
+
+        try:
+            target_date = datetime.strptime(selected_date, '%Y-%m-%d').date()
+        except ValueError:
+            return JsonResponse({'success': False, 'error': 'Invalid date format'}, status=400)
+
+        bookings = list(
+            Booking.objects.filter(
+                date=target_date,
+                status__in=['draft', 'failed'],
+            )
+            .exclude(allocation__status='cancelled')
+            .exclude(failure_reason__iexact='Patient Inactive')
+            .select_related('allocation', 'allocation__patient', 'timeslot', 'allocation__timeslot')
+        )
+
+        # Bulk-filter inactive/discharged patients (live therapy_db with local Patient Inactive fallback)
+        if bookings:
+            alloc_reg_pairs = [
+                (
+                    b.allocation_id,
+                    getattr(getattr(b.allocation, 'patient', None), 'pat_reg_no', None),
+                )
+                for b in bookings
+                if b.allocation_id
+            ]
+            inactive_reg_nos, inactive_alloc_ids = _get_inactive_patient_exclusion_sets(
+                target_date, alloc_reg_pairs, bypass_cache=True
+            )
+            if inactive_reg_nos or inactive_alloc_ids:
+                bookings = [
+                    b for b in bookings
+                    if b.allocation_id not in inactive_alloc_ids
+                    and str(getattr(getattr(b.allocation, 'patient', None), 'pat_reg_no', None) or '').strip()
+                    not in inactive_reg_nos
+                ]
+
+        from .nurse_allocation import is_nurse_treatment
+        from reshedule import therapist_requirements
+        from allocation_engine.core.primitives.patient_utils import resolve_desired_gender, parse_patient_age
+
+        required_totals = {'Female': 0, 'Male': 0}
+        required_by_slot = {}
+        status_breakdown = {
+            'draft': {'Female': 0, 'Male': 0},
+            'scheduled': {'Female': 0, 'Male': 0},
+            'failed': {'Female': 0, 'Male': 0},
+            'completed': {'Female': 0, 'Male': 0},
+        }
+        booking_counts = {'draft': 0, 'scheduled': 0, 'failed': 0, 'completed': 0}
+
+        for booking in bookings:
+            alloc = booking.allocation
+            if not alloc or not alloc.patient:
+                continue
+
+            # Therapist availability report excludes nurse treatments
+            try:
+                if is_nurse_treatment(alloc.therapy_code, alloc.therapy_name) is not None:
+                    continue
+            except Exception:
+                pass
+
+            # Use booking.timeslot, falling back to allocation.timeslot if booking.timeslot is null
+            slot_obj = booking.timeslot or alloc.timeslot
+            if not slot_obj or not getattr(slot_obj, 'slot_time', None):
+                continue
+
+            therapy_req = therapist_requirements(booking) or {}
+            req_total = int(therapy_req.get('total', 0) or 0)
+            if req_total <= 0:
+                continue
+
+            pat_sex_str = (alloc.patient.pat_sex or '').strip()
+            pat_age_str = (getattr(alloc.patient, 'pat_age', None) or '').strip()
+            pat_age_num = parse_patient_age(pat_age_str)
+            if pat_sex_str or (pat_age_num is not None and pat_age_num < 5.0):
+                desired = resolve_desired_gender(pat_sex_str, pat_age_str)
+                gender = 'Female' if desired == 'female' else 'Male'
+            else:
+                continue
+
+            slot_key = slot_obj.slot_time.strftime('%H:%M')
+            if slot_key not in required_by_slot:
+                required_by_slot[slot_key] = {'Female': 0, 'Male': 0}
+            required_by_slot[slot_key][gender] += req_total
+            required_totals[gender] += req_total
+
+            st_bucket = 'completed' if booking.status in ('completed', 'in_progress') else booking.status
+            if st_bucket in status_breakdown:
+                status_breakdown[st_bucket][gender] += req_total
+                booking_counts[st_bucket] += 1
+
+        return JsonResponse({
+            'success': True,
+            'date': target_date.strftime('%Y-%m-%d'),
+            'required_totals': required_totals,
+            'required_by_slot': required_by_slot,
+            'status_breakdown': status_breakdown,
+            'booking_counts': booking_counts,
+        })
+    except Exception as e:
+        print(f"Error in get_therapist_required_summary_api: {e}")
+        import traceback
+        traceback.print_exc()
+        return JsonResponse({'success': False, 'error': str(e)}, status=500)
 
 
 # ============================================

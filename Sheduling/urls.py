@@ -91,6 +91,7 @@ urlpatterns = [
     path('therapist-availability/api/available-therapists/', availability_views.get_available_therapists_api, name='get_available_therapists_api'),
     path('therapist-availability/api/therapists-on-leave/', availability_views.get_therapists_on_leave_api, name='get_therapists_on_leave_api'),
     path('therapist-availability/api/time-slots/', availability_views.get_time_slots_api, name='get_time_slots_api'),
+    path('therapist-availability/api/required-summary/', availability_views.get_therapist_required_summary_api, name='get_therapist_required_summary_api'),
     
     # Treatment Room Availability URLs
     path('room-availability/', availability_views.room_availability_dashboard, name='room_availability_dashboard'),

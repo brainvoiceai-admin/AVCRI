@@ -1335,13 +1335,21 @@ def test_adding_preferred_roster_after_final_schedule_reschedules_and_uses_avail
         month=today_d.month,
         is_active=True,
     )
-    save_preferred_therapist_roster(
-        patient_reg_no=cottage_pat.pat_reg_no,
-        therapist_codes=[t1.therapist_code, t2.therapist_code],
-        primary_bathing_code=t1.therapist_code,
-        secondary_bathing_code=t2.therapist_code,
-        configured_by=doc_user,
-    )
+    # Pin local clock to 08:00 AM IST on today_d so both 10:00 AM and 2:30 PM slots
+    # are upcoming regardless of what time of day CI / local pytest runs.
+    from datetime import datetime as dt_datetime
+    from unittest.mock import patch as mock_patch
+    from zoneinfo import ZoneInfo
+
+    sim_morning_ist = dt_datetime(today_d.year, today_d.month, today_d.day, 8, 0, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    with mock_patch("allocation_engine.rules.upcoming_slot.get_local_now", return_value=sim_morning_ist):
+        save_preferred_therapist_roster(
+            patient_reg_no=cottage_pat.pat_reg_no,
+            therapist_codes=[t1.therapist_code, t2.therapist_code],
+            primary_bathing_code=t1.therapist_code,
+            secondary_bathing_code=t2.therapist_code,
+            configured_by=doc_user,
+        )
 
     for bk_check, d_check in [(bk_today, today_d), (bk_tomorrow, tomorrow)]:
         bk_check.refresh_from_db()
