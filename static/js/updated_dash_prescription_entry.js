@@ -612,6 +612,7 @@ $(function () {
     const age = patient.pat_age || '—';
     const gender = patient.pat_sex || '—';
     const type = patient.patient_type || '—';
+    const treatingDoctor = patient.doctor_name || '—';
     const doa = patient.doa || '—';
     const team = patient.doctor_team || '—';
 
@@ -620,6 +621,7 @@ $(function () {
     $('#hdr-pat-age').html(`<strong style="font-weight: bold; color: var(--primary);">${age}</strong>`);
     $('#hdr-pat-gender').html(`<strong style="font-weight: bold; color: var(--primary);">${gender}</strong>`);
     $('#hdr-pat-type').html(`<strong style="font-weight: bold; color: var(--primary);">${type}</strong>`);
+    $('#hdr-pat-doctor').empty().append($('<strong style="font-weight: bold; color: var(--primary);"></strong>').text(treatingDoctor));
     $('#hdr-pat-doa').html(`<strong style="font-weight: bold; color: var(--primary);">${doa}</strong>`);
     $('#hdr-pat-team').html(`<strong style="font-weight: bold; color: var(--primary);">${team}</strong>`);
   }
@@ -680,6 +682,7 @@ $(function () {
     $('#hdr-pat-age').html('—');
     $('#hdr-pat-gender').html('—');
     $('#hdr-pat-type').html('—');
+    $('#hdr-pat-doctor').html('—');
     $('#hdr-pat-doa').html('—');
     $('#hdr-pat-team').html('—');
     addedPrescriptions = [];

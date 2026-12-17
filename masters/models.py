@@ -1828,10 +1828,22 @@ class TherapistPreferenceConfig(models.Model):
             )
         return config
 
+    @classmethod
+    def get_limits(cls):
+        """Return `(doctor_monthly_quota, max_preferred_therapists)` in 1 read-only query."""
+        row = (
+            cls.objects.filter(is_active=True)
+            .values_list('doctor_monthly_quota', 'max_preferred_therapists')
+            .first()
+        )
+        if row:
+            return int(row[0] or 5), int(row[1] or 7)
+        return 5, 7
+
 
 def get_doctor_monthly_quota():
     try:
-        return TherapistPreferenceConfig.get_config().doctor_monthly_quota
+        return TherapistPreferenceConfig.get_limits()[0]
     except Exception:
         return 5
 
@@ -1842,7 +1854,7 @@ def get_team_monthly_quota():
 
 def get_max_preferred_therapists():
     try:
-        return TherapistPreferenceConfig.get_config().max_preferred_therapists
+        return TherapistPreferenceConfig.get_limits()[1]
     except Exception:
         return 7
 

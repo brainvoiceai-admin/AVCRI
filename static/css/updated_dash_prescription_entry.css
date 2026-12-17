@@ -152,7 +152,8 @@ body {
 
 .patient-meta {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 8px 16px;
   color: var(--text-light);
   font-size: 0.9rem;
 }

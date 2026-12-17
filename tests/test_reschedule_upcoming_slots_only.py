@@ -515,20 +515,19 @@ class TestRescheduleUpcomingSlotsOnly(TestCase):
             # Upcoming treatment sorted ahead of finished treatments
             self.assertEqual(today_data["treatments"][0]["booking_id"], bk_upcoming_1430.id)
 
-            # 2. Filter treatments on past date (yesterday)
+            # 2. Filter treatments on past date (yesterday) -> rejected with HTTP 400
             req_past = self.rf.get(
                 f"/sheduling/scheduling/api/patient-emergency-filter-treatments/?date={SIM_YESTERDAY.isoformat()}"
             )
             req_past.user = self.admin
             resp_past = patient_emergency_filter_treatments_api(req_past)
-            self.assertEqual(resp_past.status_code, 200)
+            self.assertEqual(resp_past.status_code, 400)
             past_data = json.loads(resp_past.content)
 
+            self.assertFalse(past_data["success"])
             self.assertTrue(past_data["is_past_date"])
-            self.assertEqual(past_data["upcoming_count"], 0)
-            self.assertEqual(past_data["finished_count"], 1)
-            self.assertFalse(past_data["treatments"][0]["can_reschedule"])
-            self.assertIn("passed", past_data["treatments"][0]["disabled_reason"].lower())
+            self.assertEqual(past_data["treatments"], [])
+            self.assertIn("past dates", (past_data.get("error") or "").lower())
 
             # 3a. Preview slots & confirm-reschedule blocked for finished 10:00 AM booking today
             req_fin_slots = self.rf.get(

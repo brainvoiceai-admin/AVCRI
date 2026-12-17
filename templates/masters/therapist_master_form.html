@@ -74,11 +74,17 @@
                             
                             <div class="col-md-6 mb-3">
                                 <label for="id_therapist_name" class="form-label required-field">Therapist Name</label>
-                                <input type="text" class="form-control" id="id_therapist_name" name="therapist_name" 
+                                <input type="text" class="form-control {% if form.therapist_name.errors %}is-invalid{% endif %}" id="id_therapist_name" name="therapist_name" 
                                        value="{{ form.therapist_name.value|default:'' }}" required>
-                                <div class="invalid-feedback">
-                                    Please provide the therapist's name.
-                                </div>
+                                {% if form.therapist_name.errors %}
+                                    <div class="invalid-feedback d-block">
+                                        {% for error in form.therapist_name.errors %}{{ error }}{% endfor %}
+                                    </div>
+                                {% else %}
+                                    <div class="invalid-feedback">
+                                        Please provide the therapist's name.
+                                    </div>
+                                {% endif %}
                             </div>
                         </div>
                         
@@ -86,9 +92,15 @@
                             <div class="col-md-6 mb-3">
                                 <label for="id_therapist_grade" class="form-label required-field">Therapist Grade</label>
                                 {{ form.therapist_grade }}
-                                <div class="invalid-feedback">
-                                    Please select a therapist grade.
-                                </div>
+                                {% if form.therapist_grade.errors %}
+                                    <div class="invalid-feedback d-block">
+                                        {% for error in form.therapist_grade.errors %}{{ error }}{% endfor %}
+                                    </div>
+                                {% else %}
+                                    <div class="invalid-feedback">
+                                        Please select a therapist grade.
+                                    </div>
+                                {% endif %}
                                 <small class="form-text text-muted">
                                     <a href="{% url 'therapistgrade_manage' %}" target="_blank">
                                         <i class="fas fa-external-link-alt"></i> Manage Grades
@@ -122,9 +134,15 @@
                             <div class="col-md-6 mb-3">
                                 <label for="id_therapist_gender" class="form-label required-field">Gender</label>
                                 {{ form.therapist_gender }}
-                                <div class="invalid-feedback">
-                                    Please select a gender.
-                                </div>
+                                {% if form.therapist_gender.errors %}
+                                    <div class="invalid-feedback d-block">
+                                        {% for error in form.therapist_gender.errors %}{{ error }}{% endfor %}
+                                    </div>
+                                {% else %}
+                                    <div class="invalid-feedback">
+                                        Please select a gender.
+                                    </div>
+                                {% endif %}
                             </div>
                         </div>
 

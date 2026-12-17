@@ -1237,3 +1237,538 @@ def test_vip_multi_therapist_partial_roster_and_preemption_schedules_successfull
         assert n_tb.therapist.therapist_code != t3.therapist_code
 
 
+@pytest.mark.django_db
+def test_adding_preferred_roster_after_final_schedule_reschedules_and_uses_available_slot(base_setup):
+    """
+    When FinalScheduleRun is already given (both today and tomorrow):
+    - If a patient's preferred therapists are added/updated afterwards and are only
+      available in an alternate slot (e.g. booked at registered slot 1 or failed before),
+      reassign_patient_upcoming_bookings_with_roster must automatically reschedule onto the
+      available slot instead of failing with 'insufficient_therapists_available'.
+    """
+    slot1 = base_setup["slot"]
+    room = base_setup["room"]
+    therapy = base_setup["therapy"]
+    doc_user = base_setup["doc_user"]
+    t1, t2, t3, t4 = base_setup["therapists"]
+
+    today_d = date.today()
+    tomorrow = today_d + timedelta(days=1)
+
+    slot2, _ = SlotMaster.objects.get_or_create(
+        slot_number=2,
+        defaults={
+            "slot_time": time(14, 30),
+            "slot_name": "Slot 2 (02:30 PM)",
+            "is_active": True,
+        },
+    )
+
+    FinalScheduleRun.objects.get_or_create(run_date=today_d, defaults={"status": "success"})
+    FinalScheduleRun.objects.get_or_create(run_date=tomorrow, defaults={"status": "success"})
+
+    # Occupy slot1 with another VIP using t1 & t2, and make t3 & t4 busy at slot1 too
+    vip_hold = PatientSnapshot.objects.create(
+        pat_reg_no="VIP_HOLD_S1", pat_name="Hold VIP", pat_sex="Female", pat_age=50, is_vip=True, pat_room_no="NR-1"
+    )
+    hold_alloc = TherapyAllocation.objects.create(
+        patient=vip_hold, therapy_name=therapy.therapy_name, therapy_code=therapy.therapy_code,
+        timeslot=slot1, room=room, from_date=today_d, to_date=tomorrow, days=2, is_vip=True, allocated_by=doc_user
+    )
+    for d_run in (today_d, tomorrow):
+        Booking.objects.create(allocation=hold_alloc, date=d_run, timeslot=slot1, room=room, status="scheduled", is_vip=True)
+        for th_b, is_b in [(t1, True), (t2, False), (t3, False), (t4, False)]:
+            TherapistBooking.objects.create(
+                therapist=th_b, date=d_run, time_slot=slot1, therapy_name=therapy.therapy_name,
+                patient_id=vip_hold.id, visit=hold_alloc, is_bathing=is_b, status="BOOKED"
+            )
+
+    # Create accessible Cottage treatment room TRC-10 for CT-10
+    rn_c10, _ = RoomName.objects.get_or_create(name="TRC-10")
+    room_c10, _ = TreatmentRoom.objects.get_or_create(
+        room_no="TRC-10",
+        defaults={"room_name": rn_c10, "is_active": True},
+    )
+
+    # Non-VIP Cottage quota patient failed at slot1 after Final Schedule (t1 & t2 ARE free at slot2!)
+    cottage_pat = PatientSnapshot.objects.create(
+        pat_reg_no="COTTAGE_RESCHED_AFTER_FINAL",
+        pat_name="Cottage Post Final Patient",
+        pat_sex="Female",
+        pat_age=48,
+        is_vip=False,
+        pat_room_no="CT-10",
+    )
+    cot_alloc = TherapyAllocation.objects.create(
+        patient=cottage_pat,
+        therapy_name=therapy.therapy_name,
+        therapy_code=therapy.therapy_code,
+        timeslot=slot1,
+        room=room_c10,
+        from_date=today_d,
+        to_date=tomorrow,
+        days=2,
+        is_vip=False,
+        allocated_by=doc_user,
+    )
+    bk_today = Booking.objects.create(
+        allocation=cot_alloc,
+        date=today_d,
+        timeslot=slot1,
+        status="failed",
+        failure_reason="insufficient_therapists_available",
+        is_vip=False,
+    )
+    bk_tomorrow = Booking.objects.create(
+        allocation=cot_alloc,
+        date=tomorrow,
+        timeslot=slot1,
+        status="failed",
+        failure_reason="insufficient_therapists_available",
+        is_vip=False,
+    )
+
+    DoctorPatientPreferenceAllowance.objects.create(
+        doctor=doc_user,
+        patient_reg_no=cottage_pat.pat_reg_no,
+        year=today_d.year,
+        month=today_d.month,
+        is_active=True,
+    )
+    # Pin local clock to 08:00 AM IST on today_d so both 10:00 AM and 2:30 PM slots
+    # are upcoming regardless of what time of day CI / local pytest runs.
+    from datetime import datetime as dt_datetime
+    from unittest.mock import patch as mock_patch
+    from zoneinfo import ZoneInfo
+
+    sim_morning_ist = dt_datetime(today_d.year, today_d.month, today_d.day, 8, 0, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    with mock_patch("allocation_engine.rules.upcoming_slot.get_local_now", return_value=sim_morning_ist):
+        save_preferred_therapist_roster(
+            patient_reg_no=cottage_pat.pat_reg_no,
+            therapist_codes=[t1.therapist_code, t2.therapist_code],
+            primary_bathing_code=t1.therapist_code,
+            secondary_bathing_code=t2.therapist_code,
+            configured_by=doc_user,
+        )
+
+    for bk_check, d_check in [(bk_today, today_d), (bk_tomorrow, tomorrow)]:
+        bk_check.refresh_from_db()
+        assert bk_check.status == "scheduled", f"Expected {d_check} rescheduled, got {bk_check.status} ({bk_check.failure_reason})"
+        assert bk_check.timeslot == slot2
+        codes = {
+            tb.therapist.therapist_code
+            for tb in TherapistBooking.objects.filter(visit=cot_alloc, date=d_check, time_slot=slot2, status="BOOKED")
+        }
+        assert codes == {t1.therapist_code, t2.therapist_code}
+
+
+@pytest.mark.django_db
+def test_non_vip_preferred_roster_post_final_schedule_and_reschedule_fallback(base_setup):
+    """
+    A non-VIP patient allowed via doctor monthly quota with 2 preferred therapists
+    when 1 preferred therapist is on leave must still schedule cleanly using the available
+    preferred therapist + an available fallback therapist (both in bulk_allocate_for_date
+    and in allocate_therapy_for_visit), rather than failing with insufficient_therapists_available.
+    """
+    from reshedule import allocate_therapy_for_visit
+
+    slot = base_setup["slot"]
+    room = base_setup["room"]
+    therapy = base_setup["therapy"]
+    doc_user = base_setup["doc_user"]
+    t1, t2, t3, t4 = base_setup["therapists"]
+
+    tomorrow = date.today() + timedelta(days=1)
+    FinalScheduleRun.objects.get_or_create(run_date=tomorrow, defaults={"status": "success"})
+
+    # t2 is on weekly off tomorrow
+    TherapistLeaveMaster.objects.create(therapist=t2, leave_day=tomorrow.weekday(), is_active=True)
+
+    # Create Cottage treatment room TRC-12 for CT-12
+    rn_c12, _ = RoomName.objects.get_or_create(name="TRC-12")
+    room_c12, _ = TreatmentRoom.objects.get_or_create(
+        room_no="TRC-12",
+        defaults={"room_name": rn_c12, "is_active": True},
+    )
+
+    pat = PatientSnapshot.objects.create(
+        pat_reg_no="NONVIP_PREF_FALLBACK",
+        pat_name="Non-VIP Preferred Fallback",
+        pat_sex="Female",
+        pat_age=52,
+        is_vip=False,
+        pat_room_no="CT-12",
+    )
+    DoctorPatientPreferenceAllowance.objects.create(
+        doctor=doc_user,
+        patient_reg_no=pat.pat_reg_no,
+        year=tomorrow.year,
+        month=tomorrow.month,
+        is_active=True,
+    )
+    save_preferred_therapist_roster(
+        patient_reg_no=pat.pat_reg_no,
+        therapist_codes=[t1.therapist_code, t2.therapist_code],
+        primary_bathing_code=t1.therapist_code,
+        secondary_bathing_code=t2.therapist_code,
+        configured_by=doc_user,
+    )
+
+    alloc = TherapyAllocation.objects.create(
+        patient=pat,
+        therapy_name=therapy.therapy_name,
+        therapy_code=therapy.therapy_code,
+        timeslot=slot,
+        room=room_c12,
+        from_date=tomorrow,
+        to_date=tomorrow,
+        days=1,
+        is_vip=False,
+        allocated_by=doc_user,
+    )
+    bk = Booking.objects.create(
+        allocation=alloc, date=tomorrow, timeslot=slot, room=room_c12, status="draft", is_vip=False
+    )
+
+    # 1. Added after Final Schedule -> bulk_allocate_for_date schedules t1 + fallback
+    bulk_allocate_for_date(tomorrow.strftime("%Y-%m-%d"))
+    bk.refresh_from_db()
+    assert bk.status == "scheduled", f"Expected scheduled after Final Schedule, got {bk.status} ({bk.failure_reason})"
+    codes = {
+        tb.therapist.therapist_code
+        for tb in TherapistBooking.objects.filter(visit=alloc, date=tomorrow, status="BOOKED")
+    }
+    assert len(codes) == 2
+    assert t1.therapist_code in codes
+
+    # 2. If it were failed and rescheduled via allocate_therapy_for_visit, it also succeeds
+    bk.status = "failed"
+    bk.failure_reason = "insufficient_therapists_available"
+    bk.save(update_fields=["status", "failure_reason"])
+    TherapistBooking.objects.filter(visit=alloc, date=tomorrow).delete()
+    BookingAssignment.objects.filter(booking=bk).delete()
+
+    tasks = allocate_therapy_for_visit(alloc.id, tomorrow.strftime("%Y-%m-%d"), create_bookings=True)
+    assert isinstance(tasks, list) and any(t.get("status") == "BOOKED" for t in tasks)
+    bk.refresh_from_db()
+    assert bk.status == "scheduled"
+    codes_resched = {
+        tb.therapist.therapist_code
+        for tb in TherapistBooking.objects.filter(visit=alloc, date=tomorrow, status="BOOKED")
+    }
+    assert len(codes_resched) == 2
+    assert t1.therapist_code in codes_resched
+
+
+@pytest.mark.django_db
+def test_unpreferred_only_roster_and_cross_grade_preferred_therapist_priority(base_setup):
+    """
+    1. If a patient has an active roster with ONLY unpreferred_therapist_codes (empty preferred pool),
+       scheduling & grade-substitution rescheduling must still assign available non-excluded therapists.
+    2. If a therapy asks for Trainee grade and the patient's preferred roster has an available Senior
+       therapist while an outside Trainee is also available, the available preferred Senior must be
+       prioritized over the non-preferred outsider.
+    """
+    from final_allocation import allocate_therapists
+    from reshedule import allocate_therapists_with_grade_substitution
+
+    slot = base_setup["slot"]
+    doc_user = base_setup["doc_user"]
+    t1, t2, t3, t4 = base_setup["therapists"]
+    tomorrow = date.today() + timedelta(days=1)
+
+    # Case 1: Unpreferred-only roster
+    pat_u = PatientSnapshot.objects.create(
+        pat_reg_no="UNPREF_ONLY_PAT",
+        pat_name="Unpreferred Only Patient",
+        pat_sex="Female",
+        pat_age=40,
+        is_vip=False,
+        pat_room_no="NR-20",
+    )
+    al_u = DoctorPatientPreferenceAllowance.objects.create(
+        doctor=doc_user,
+        patient_reg_no=pat_u.pat_reg_no,
+        year=tomorrow.year,
+        month=tomorrow.month,
+        is_active=True,
+        allow_preferred=False,
+        allow_unpreferred=True,
+    )
+    PatientPreferredTherapistRoster.objects.create(
+        patient_reg_no=pat_u.pat_reg_no,
+        patient_name=pat_u.pat_name,
+        allowance=al_u,
+        therapist_codes=[],
+        unpreferred_therapist_codes=[t4.therapist_code],
+        configured_by=doc_user,
+        is_active=True,
+    )
+
+    reqs_2_sr = {"total": 2, "super_senior": 0, "senior": 2, "junior": 0, "trainee": 0, "therapy_name": "Dhanyamala Dhara"}
+    alloc_u = allocate_therapists(
+        tomorrow, slot, reqs_2_sr, needs_bathing=True, patient_gender="Female", patient_id=pat_u.pat_reg_no
+    )
+    assert len(alloc_u) == 2
+    assert t4.therapist_code not in {t.therapist_code for t in alloc_u}
+
+    alloc_u_sub = allocate_therapists_with_grade_substitution(
+        tomorrow, slot, reqs_2_sr, needs_bathing=True, patient_gender="Female", patient_id=pat_u.pat_reg_no
+    )
+    assert len(alloc_u_sub) == 2
+    assert t4.therapist_code not in {t.therapist_code for t in alloc_u_sub}
+
+    # Case 2: Preferred Senior prioritized over outside Trainee when therapy requests Trainee
+    grade_tr, _ = TherapistGrade.objects.get_or_create(
+        name="Trainee Therapist", defaults={"display_order": 4, "is_active": True}
+    )
+    outside_tr, _ = TherapistMaster.objects.get_or_create(
+        therapist_code="THP_OUT_TR",
+        defaults={
+            "therapist_name": "Outside Trainee",
+            "therapist_gender": "Female",
+            "therapist_grade": grade_tr,
+            "is_bathing_therapist": True,
+            "is_active": True,
+        },
+    )
+    pat_cg = PatientSnapshot.objects.create(
+        pat_reg_no="VIP_CROSS_GRADE",
+        pat_name="VIP Cross Grade",
+        pat_sex="Female",
+        pat_age=55,
+        is_vip=True,
+        pat_room_no="CT-20",
+    )
+    DoctorPatientPreferenceAllowance.objects.create(
+        doctor=doc_user,
+        patient_reg_no=pat_cg.pat_reg_no,
+        year=tomorrow.year,
+        month=tomorrow.month,
+        is_active=True,
+    )
+    save_preferred_therapist_roster(
+        patient_reg_no=pat_cg.pat_reg_no,
+        therapist_codes=[t1.therapist_code, t2.therapist_code],
+        primary_bathing_code=t1.therapist_code,
+        secondary_bathing_code=t2.therapist_code,
+        configured_by=doc_user,
+    )
+    reqs_1_tr = {"total": 1, "super_senior": 0, "senior": 0, "junior": 0, "trainee": 1, "therapy_name": "Dhanyamala Dhara"}
+    alloc_cg = allocate_therapists(
+        tomorrow, slot, reqs_1_tr, needs_bathing=True, patient_gender="Female", patient_id=pat_cg.pat_reg_no
+    )
+    assert len(alloc_cg) == 1
+    assert alloc_cg[0].therapist_code == t1.therapist_code
+    assert alloc_cg[0].therapist_code != outside_tr.therapist_code
+
+
+@pytest.mark.django_db
+def test_post_final_schedule_add_preferred_t1_t2_t3_and_treatment_preempts_and_reassigns_others(base_setup):
+    """
+    Exact user scenario:
+    1. Final Schedule has ALREADY been given for tomorrow (`FinalScheduleRun` exists).
+       Another regular patient is already scheduled at `slot1` holding `t1`, `t2`, `t3`.
+    2. User marks Preferred Therapists [t1, t2, t3] for a patient (even with `is_vip=False`!)
+       and adds a treatment for that patient on that day (`therapy_entry`).
+    3. `t1, t2, t3` MUST be assigned to that new treatment at `slot1`, and the already-scheduled
+       patient must be reassigned (either replaced in `slot1` or auto-rescheduled to `slot2`).
+    """
+    from django.test import RequestFactory
+    from Patient.models import RoomBooking
+    from Sheduling.views import therapy_entry
+
+    slot1 = base_setup["slot"]
+    room1 = base_setup["room"]
+    grade_sr = base_setup["grade"]
+    doc_user = base_setup["doc_user"]
+    t1, t2, t3, t4 = base_setup["therapists"]
+
+    slot2, _ = SlotMaster.objects.get_or_create(
+        slot_number=2,
+        defaults={"slot_time": time(14, 30), "slot_name": "Slot 2 (02:30 PM)", "is_active": True},
+    )
+    rn2, _ = RoomName.objects.get_or_create(name="TR-4")
+    room2, _ = TreatmentRoom.objects.get_or_create(
+        room_no="TR-4", defaults={"room_name": rn2, "is_active": True}
+    )
+
+    therapy_3, _ = TherapyMaster.objects.get_or_create(
+        therapy_code="TH_TRIO_PREF",
+        defaults={
+            "therapy_name": "Pizhichil Trio",
+            "therapy_category": "General",
+            "therapy_duration": "45",
+            "bathing_required": "Yes",
+            "treatment_room_required": "Yes",
+            "no_of_senior_therapist": 3,
+            "total_no_of_therapist": 3,
+            "is_active": True,
+        },
+    )
+    therapy_1, _ = TherapyMaster.objects.get_or_create(
+        therapy_code="TH_SOLO_REG",
+        defaults={
+            "therapy_name": "Abhyangam Solo",
+            "therapy_category": "General",
+            "therapy_duration": "45",
+            "bathing_required": "Yes",
+            "treatment_room_required": "Yes",
+            "no_of_senior_therapist": 1,
+            "total_no_of_therapist": 1,
+            "is_active": True,
+        },
+    )
+
+    tomorrow = date.today() + timedelta(days=1)
+    FinalScheduleRun.objects.get_or_create(run_date=tomorrow, defaults={"status": "success"})
+
+    # Other regular patients ALREADY scheduled at slot1 after Final Schedule:
+    # - Reg1 holds t1, Reg2 holds t2, Reg3 holds t3.
+    # - t4 is free at slot1 (can replace 1st displaced patient in slot1);
+    # - Reg2 & Reg3 have no remaining replacement in slot1, so they must be auto-rescheduled to slot2!
+    # Create treatment rooms for regular patients (NR-15..NR-17 -> TR-5, TR-6, TR-7, TR-8)
+    # and preferred patient (NR-10 -> TR-3, TR-4)
+    reg_rooms = []
+    for rno in ("TR-5", "TR-6", "TR-7", "TR-8"):
+        rn_r, _ = RoomName.objects.get_or_create(name=rno)
+        rm_r, _ = TreatmentRoom.objects.get_or_create(room_no=rno, defaults={"room_name": rn_r, "is_active": True})
+        reg_rooms.append(rm_r)
+
+    reg_bookings = []
+    for idx, t_hold in enumerate((t1, t2, t3), start=1):
+        rm_i = reg_rooms[idx - 1]
+        r_pat = PatientSnapshot.objects.create(
+            pat_reg_no=f"REG_POST_FINAL_{idx}",
+            pat_name=f"Regular Patient {idx}",
+            pat_sex="Female",
+            pat_age=40,
+            is_vip=False,
+            pat_room_no=f"NR-{14 + idx}",
+        )
+        r_alloc = TherapyAllocation.objects.create(
+            patient=r_pat,
+            therapy_name=therapy_1.therapy_name,
+            therapy_code=therapy_1.therapy_code,
+            timeslot=slot1,
+            room=rm_i,
+            from_date=tomorrow,
+            to_date=tomorrow,
+            days=1,
+            status="allocated",
+            is_vip=False,
+            allocated_by=doc_user,
+        )
+        r_bk = Booking.objects.create(
+            allocation=r_alloc,
+            date=tomorrow,
+            timeslot=slot1,
+            room=rm_i,
+            status="scheduled",
+            is_vip=False,
+        )
+        TherapistBooking.objects.create(
+            therapist=t_hold,
+            date=tomorrow,
+            time_slot=slot1,
+            therapy_name=therapy_1.therapy_name,
+            patient_id=r_pat.id,
+            visit=r_alloc,
+            is_bathing=True,
+            status="BOOKED",
+        )
+        RoomBooking.objects.create(
+            room=rm_i,
+            date=tomorrow,
+            time_slot=slot1,
+            therapy_name=therapy_1.therapy_name,
+            patient_id=r_pat.id,
+            visit=r_bk,
+            therapy=r_alloc,
+            status="BOOKED",
+        )
+        th_p, _ = Therapist.objects.get_or_create(therapist_code=t_hold.therapist_code)
+        BookingAssignment.objects.create(
+            booking=r_bk,
+            therapist=th_p,
+            status="assigned",
+            booking_date=tomorrow,
+            booking_timeslot=slot1,
+        )
+        reg_bookings.append((r_alloc, r_bk, t_hold))
+
+    # Now add Preferred Therapists [t1, t2, t3] for target patient (with is_vip=False!)
+    pref_pat = PatientSnapshot.objects.create(
+        pat_reg_no="PREF_POST_FINAL_TRIO",
+        pat_name="Preferred Post Final Patient",
+        pat_sex="Female",
+        pat_age=52,
+        is_vip=False,
+        pat_room_no="NR-10",
+    )
+    DoctorPatientPreferenceAllowance.objects.create(
+        doctor=doc_user,
+        patient_reg_no=pref_pat.pat_reg_no,
+        year=tomorrow.year,
+        month=tomorrow.month,
+        is_active=True,
+    )
+    save_preferred_therapist_roster(
+        patient_reg_no=pref_pat.pat_reg_no,
+        therapist_codes=[t1.therapist_code, t2.therapist_code, t3.therapist_code],
+        primary_bathing_code=t1.therapist_code,
+        secondary_bathing_code=t2.therapist_code,
+        configured_by=doc_user,
+    )
+
+    # Now add a 3-therapist treatment for this patient for tomorrow at slot1 via therapy_entry
+    factory = RequestFactory()
+    payload = {
+        "patient_reg_no": pref_pat.pat_reg_no,
+        "patient_name": pref_pat.pat_name,
+        "patient_room_no": pref_pat.pat_room_no,
+        "patient_sex": "Female",
+        "patient_age": 52,
+        "therapy_code": therapy_3.therapy_code,
+        "therapy_name": therapy_3.therapy_name,
+        "timeslot": slot1.slot_time.strftime("%H:%M"),
+        "from_date": tomorrow.isoformat(),
+        "to_date": tomorrow.isoformat(),
+        "is_vip": False,
+    }
+    req = factory.post(
+        "/sheduling/therapy-entry/?action=allocate",
+        data=json.dumps(payload),
+        content_type="application/json",
+    )
+    req.user = doc_user
+    resp = therapy_entry(req)
+    assert resp.status_code == 201, f"Unexpected response: {resp.status_code} {resp.content}"
+
+    pref_alloc = TherapyAllocation.objects.filter(patient=pref_pat, therapy_code=therapy_3.therapy_code).first()
+    assert pref_alloc is not None
+    pref_bk = Booking.objects.get(allocation=pref_alloc, date=tomorrow)
+    assert pref_bk.status == "scheduled", f"Expected scheduled, got {pref_bk.status} ({pref_bk.failure_reason})"
+
+    # Preferred patient MUST get t1, t2, t3 at slot1!
+    pref_codes = {
+        tb.therapist.therapist_code
+        for tb in TherapistBooking.objects.filter(visit=pref_alloc, date=tomorrow, time_slot=slot1, status="BOOKED")
+    }
+    assert pref_codes == {t1.therapist_code, t2.therapist_code, t3.therapist_code}, (
+        f"Expected preferred [t1, t2, t3], got {pref_codes}"
+    )
+
+    # Other patients must NO LONGER hold t1, t2, t3 at slot1, and MUST have been reassigned!
+    for r_alloc, r_bk, orig_t in reg_bookings:
+        r_bk.refresh_from_db()
+        assert r_bk.status == "scheduled", f"Regular patient {r_alloc.id} should be reassigned, got {r_bk.status} ({r_bk.failure_reason})"
+        r_tbs = TherapistBooking.objects.filter(visit=r_alloc, date=tomorrow, status="BOOKED")
+        assert r_tbs.count() == 1
+        assert not TherapistBooking.objects.filter(
+            visit=r_alloc, date=tomorrow, time_slot=slot1, therapist__therapist_code=orig_t.therapist_code, status="BOOKED"
+        ).exists()
+
+
+
+

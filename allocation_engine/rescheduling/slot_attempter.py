@@ -549,6 +549,16 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 last_therapists = last_allocation.get('therapists', [])
                 print(f"[RESCHEDULE PASS2] Using continuity therapists from last_allocation: {last_therapists}")
         
+        # Prefer active preferred roster therapists when no continuity list is present
+        if preferred_roster_info and preferred_roster_info.get('therapist_codes'):
+            pref_codes = list(preferred_roster_info['therapist_codes'])
+            if not last_therapists:
+                last_therapists = pref_codes
+            else:
+                for p_code in pref_codes:
+                    if p_code not in last_therapists:
+                        last_therapists.append(p_code)
+
         # If we have a complete previous therapist group, prioritize them (fallback if no PASS 1 continuity)
         if not last_therapists and previous_therapist_group and len(previous_therapist_group) > 0:
             # Use the complete group as last_therapists
@@ -753,6 +763,14 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                     if getattr(t, 'therapist_code', None)
                 }
                 remaining_last_therapists = [c for c in last_therapists if c not in continuity_codes_to_avoid] if last_therapists else None
+                if preferred_roster_info and preferred_roster_info.get('therapist_codes'):
+                    remaining_last_therapists = [
+                        c for c in preferred_roster_info['therapist_codes']
+                        if c not in continuity_codes_to_avoid
+                    ] + [
+                        c for c in (remaining_last_therapists or [])
+                        if c not in set(preferred_roster_info['therapist_codes'])
+                    ]
                 if remaining_last_therapists:
                     treatment_to_check = remaining_req.get('therapy_code') or remaining_req.get('therapy_name') or therapy_name
                     if treatment_to_check:
@@ -831,9 +849,11 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
         is_patient_vip(getattr(allocation, 'patient', None))
     )
 
-    if is_vip_booking and create_bookings and len(candidate_therapists) < req_total:
-        print(f"[VIP FAIL-SAFE Reschedule] Shortage for VIP booking {booking_id} ({len(candidate_therapists)}/{req_total}). Attempting preemption...")
+    has_preferred_pool = bool(preferred_roster_info and preferred_roster_info.get('therapist_codes_set'))
+    if (is_vip_booking or has_preferred_pool) and create_bookings and len(candidate_therapists) < req_total:
+        print(f"[VIP FAIL-SAFE Reschedule] Shortage for VIP/Preferred booking {booking_id} ({len(candidate_therapists)}/{req_total}). Attempting preemption...")
         try:
+            pref_codes_set = preferred_roster_info.get('therapist_codes_set', set()) if has_preferred_pool else set()
             conf_tbs = TherapistBooking.objects.filter(
                 date=date,
                 time_slot=canonical_slot,
@@ -842,11 +862,15 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
             for c_tb in conf_tbs:
                 if len(candidate_therapists) >= req_total:
                     break
+                c_code = getattr(c_tb.therapist, 'therapist_code', None) if c_tb.therapist else None
+                if not is_vip_booking and c_code not in pref_codes_set:
+                    continue
                 if c_tb.therapist and c_tb.therapist not in candidate_therapists:
                     from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
                     displace_non_vip_therapist_for_slot(
                         c_tb.therapist, date, canonical_slot,
-                        exclude_therapist_codes=[getattr(t, 'therapist_code', '') for t in candidate_therapists]
+                        exclude_therapist_codes=[getattr(t, 'therapist_code', '') for t in candidate_therapists] + list(pref_codes_set),
+                        vip_patient=pat_reg_id,
                     )
 
             candidate_therapists = allocate_therapists(
@@ -860,6 +884,22 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 allow_helping_fallback=True,
                 patient_age=pat_age
             )
+            if len(candidate_therapists) < req_total:
+                candidate_therapists_sub = allocate_therapists_with_grade_substitution(
+                    date,
+                    canonical_slot,
+                    therapy_req,
+                    last_therapists if last_therapists else None,
+                    needs_bath_flag,
+                    patient_gender=pat_sex,
+                    allow_helping_fallback=True,
+                    patient_age=pat_age,
+                    patient_id=patient_reg_no,
+                    create_audit_logs=create_bookings,
+                )
+                if len(candidate_therapists_sub) >= req_total:
+                    candidate_therapists = candidate_therapists_sub
+                    use_grade_substitution = True
         except Exception as e:
             print(f"[VIP FAIL-SAFE Reschedule] Error during preemption/retry: {e}")
 
@@ -1319,10 +1359,30 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                         "therapists": therapists_for_audit
                     }, False, reason)
 
+    # Determine number of bathing therapists required and select in strict priority
+    # (Preferred Primary -> Preferred Secondary -> other bathing-qualified therapists)
+    req_bathing_count = getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0) or 0
+    num_bathing_required = req_bathing_count if req_bathing_count > 0 else (1 if needs_bath_flag else 0)
+    resched_roster_info = None
+    if patient_id and num_bathing_required > 0:
+        try:
+            from Sheduling.preferred_therapist_service import get_active_preferred_roster
+            resched_roster_info = get_active_preferred_roster(patient_id)
+        except Exception:
+            resched_roster_info = None
+    from Sheduling.preferred_therapist_service import select_bathing_therapists_from_assigned
+    bath_assigned_set = select_bathing_therapists_from_assigned(
+        assigned_therapists,
+        num_bathing_required,
+        preferred_roster_info=resched_roster_info,
+        primary_bathing=bath_assigned,
+        excluded_therapist=senior_therapist if (requires_senior_tag and senior_therapist) else None,
+    )
+
     # build therapist audit list - mark senior therapist for special treatments and helping therapist
     therapists_for_audit = []
     for t in assigned_therapists:
-        is_bath = (t == bath_assigned)
+        is_bath = (t in bath_assigned_set)
         # Only mark senior therapist if it's a special treatment AND the therapist is not bathing
         is_senior = (requires_senior_tag and t == senior_therapist and not is_bath)
         is_helping = bool(getattr(t, 'is_helping_therapist', False))
@@ -1507,26 +1567,7 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
             "therapists": therapists_for_audit
         }, False, reason)
 
-    # FINAL SAFETY CHECK: Ensure bath_assigned is actually in assigned_therapists.
-    # Prevents the scenario where PASS 1 set bath_assigned to a therapist that
-    # ended up NOT being in the final assigned list (e.g. cancelled, on leave,
-    # at max sessions), which would cause all bookings to have is_bathing=False.
-    # Determine number of bathing therapists required
-    req_bathing_count = getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0) or 0
-    num_bathing_required = req_bathing_count if req_bathing_count > 0 else (1 if needs_bath_flag else 0)
-    bath_assigned_set = set()
-    if num_bathing_required > 0:
-        if bath_assigned and bath_assigned in assigned_therapists:
-            bath_assigned_set.add(bath_assigned)
-        for t in assigned_therapists:
-            if len(bath_assigned_set) >= num_bathing_required:
-                break
-            if getattr(t, 'is_bathing_therapist', False):
-                bath_assigned_set.add(t)
-        for t in assigned_therapists:
-            if len(bath_assigned_set) >= num_bathing_required:
-                break
-            bath_assigned_set.add(t)
+    # bath_assigned_set already computed above using select_bathing_therapists_from_assigned
 
     # Attempt atomic creation/confirmation
     try:

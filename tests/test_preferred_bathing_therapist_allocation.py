@@ -309,3 +309,130 @@ class PreferredBathingTherapistAllocationTest(TestCase):
         ).exclude(therapist__therapist_code="THP_SEC")
         for tb in other_tbs:
             self.assertFalse(tb.is_bathing)
+
+    def test_wheelchair_two_bathing_assigns_both_primary_and_secondary_first(self):
+        """
+        Wheelchair patient needing 2 bathing therapists with BOTH Primary and Secondary available
+        (even when another bathing-qualified preferred therapist THP_SR1 appears earlier in roster):
+        Primary and Secondary MUST both be assigned with is_bathing=True, and THP_SR1 must have is_bathing=False.
+        """
+        EmergencyLeave.objects.filter(therapist__in=[self.th_primary, self.th_secondary]).delete()
+        # Put THP_SR1 (Senior, bathing=True) first in therapist_codes, and Primary/Secondary later
+        self.roster.therapist_codes = ["THP_SR1", "THP_SR2", "THP_TR3", "THP_TR4", "THP_SS", "THP_PRIM", "THP_SEC"]
+        self.roster.save()
+
+        self.patient.is_wheelchair = True
+        self.patient.save()
+
+        wc_date = date(2026, 11, 18)
+        wc_alloc = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code="THEB017",
+            therapy_name="Dhanyamala Dhara (3)",
+            from_date=wc_date,
+            to_date=wc_date,
+            days=1,
+            timeslot=self.slot3,
+            room=self.room,
+            is_wheelchair=True,
+            bathing_therapists_count=2,
+            items_groups=[],
+        )
+        wc_booking = Booking.objects.create(
+            allocation=wc_alloc,
+            date=wc_date,
+            timeslot=self.slot3,
+            room=self.room,
+            is_wheelchair=True,
+            bathing_therapists_count=2,
+            status='draft',
+        )
+
+        # Direct allocate_therapists check
+        cand = allocate_therapists(
+            wc_date,
+            self.slot3,
+            therapist_requirements(wc_alloc),
+            needs_bathing=True,
+            patient_gender="Female",
+            patient_id=self.patient.pat_reg_no,
+            patient_age="45",
+        )
+        cand_codes = [t.therapist_code for t in cand]
+        self.assertIn("THP_PRIM", cand_codes)
+        self.assertIn("THP_SEC", cand_codes)
+
+        # End-to-end expand_therapies_for_visit (with Pass 0 / Pass 1)
+        p1 = assign_continuity_therapists_pass1(wc_booking, wc_alloc, wc_date, set())
+        self.assertTrue(p1['success'])
+        tasks = expand_therapies_for_visit(
+            wc_alloc.id,
+            wc_date.strftime('%Y-%m-%d'),
+            create_bookings=True,
+            booking_continuity_map={wc_booking.pk: p1},
+        )
+        self.assertEqual(tasks[0]['status'], 'BOOKED')
+
+        tbs = list(TherapistBooking.objects.filter(visit=wc_alloc, date=wc_date, status='BOOKED'))
+        self.assertEqual(len(tbs), 3)
+        bathing_codes = {tb.therapist.therapist_code for tb in tbs if tb.is_bathing}
+        non_bathing_codes = {tb.therapist.therapist_code for tb in tbs if not tb.is_bathing}
+        self.assertEqual(bathing_codes, {"THP_PRIM", "THP_SEC"})
+        self.assertEqual(len(non_bathing_codes), 1)
+        self.assertNotIn("THP_SEC", non_bathing_codes)
+
+    def test_wheelchair_two_bathing_falls_back_to_pool_only_when_secondary_on_leave(self):
+        """
+        Wheelchair patient needing 2 bathing therapists when Primary is available and Secondary is on leave:
+        Primary + another bathing-qualified preferred therapist get is_bathing=True.
+        """
+        EmergencyLeave.objects.create(
+            therapist=self.th_secondary,
+            from_date=date(2026, 11, 19),
+            to_date=date(2026, 11, 19),
+            leave_type="emergency",
+        )
+        self.patient.is_wheelchair = True
+        self.patient.save()
+
+        wc_date = date(2026, 11, 19)
+        wc_alloc = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code="THEB017",
+            therapy_name="Dhanyamala Dhara (3)",
+            from_date=wc_date,
+            to_date=wc_date,
+            days=1,
+            timeslot=self.slot3,
+            room=self.room,
+            is_wheelchair=True,
+            bathing_therapists_count=2,
+            items_groups=[],
+        )
+        wc_booking = Booking.objects.create(
+            allocation=wc_alloc,
+            date=wc_date,
+            timeslot=self.slot3,
+            room=self.room,
+            is_wheelchair=True,
+            bathing_therapists_count=2,
+            status='draft',
+        )
+
+        p1 = assign_continuity_therapists_pass1(wc_booking, wc_alloc, wc_date, set())
+        self.assertTrue(p1['success'])
+        tasks = expand_therapies_for_visit(
+            wc_alloc.id,
+            wc_date.strftime('%Y-%m-%d'),
+            create_bookings=True,
+            booking_continuity_map={wc_booking.pk: p1},
+        )
+        self.assertEqual(tasks[0]['status'], 'BOOKED')
+
+        tbs = list(TherapistBooking.objects.filter(visit=wc_alloc, date=wc_date, status='BOOKED'))
+        bathing_codes = {tb.therapist.therapist_code for tb in tbs if tb.is_bathing}
+        self.assertEqual(len(bathing_codes), 2)
+        self.assertIn("THP_PRIM", bathing_codes)
+        self.assertNotIn("THP_SEC", bathing_codes)
+        for code in bathing_codes:
+            self.assertIn(code, self.pref_codes)

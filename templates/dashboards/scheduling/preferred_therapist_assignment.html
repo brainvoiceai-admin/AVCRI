@@ -49,8 +49,18 @@
             border-radius: 14px;
             border: 1px solid var(--card-border);
             padding: 20px;
+            height: 100%;
             box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.04);
             transition: transform 0.2s;
+        }
+
+        .stat-card-icon {
+            width: 54px;
+            height: 54px;
+            flex-shrink: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
         }
 
         .stat-card:hover {
@@ -139,7 +149,15 @@
 
         /* Clean Simple Modal Form */
         .modal-simple-form {
-            max-width: 720px;
+            max-width: 650px;
+        }
+
+        #rosterModal .modal-content {
+            max-height: 86vh;
+        }
+
+        #rosterModal .modal-body {
+            overflow-y: auto;
         }
 
         .therapist-check-row {
@@ -219,9 +237,9 @@
 
             <!-- Stats Row -->
             <div class="row g-3 mb-4">
-                <div class="col-12 col-md-4">
+                <div class="col-12 col-md-3">
                     <div class="stat-card d-flex align-items-center">
-                        <div class="rounded-circle p-3 bg-primary bg-opacity-10 text-primary me-3 fs-4">
+                        <div class="rounded-circle stat-card-icon bg-primary bg-opacity-10 text-primary me-3 fs-4">
                             <i class="fas fa-user-check"></i>
                         </div>
                         <div>
@@ -230,9 +248,9 @@
                         </div>
                     </div>
                 </div>
-                <div class="col-12 col-md-4">
+                <div class="col-12 col-md-3">
                     <div class="stat-card d-flex align-items-center">
-                        <div class="rounded-circle p-3 bg-success bg-opacity-10 text-success me-3 fs-4">
+                        <div class="rounded-circle stat-card-icon bg-success bg-opacity-10 text-success me-3 fs-4">
                             <i class="fas fa-users-cog"></i>
                         </div>
                         <div>
@@ -241,14 +259,25 @@
                         </div>
                     </div>
                 </div>
-                <div class="col-12 col-md-4">
+                <div class="col-12 col-md-3">
                     <div class="stat-card d-flex align-items-center">
-                        <div class="rounded-circle p-3 bg-warning bg-opacity-10 text-warning me-3 fs-4">
+                        <div class="rounded-circle stat-card-icon bg-warning bg-opacity-10 text-warning me-3 fs-4">
                             <i class="fas fa-clock"></i>
                         </div>
                         <div>
                             <div class="text-muted small text-uppercase fw-semibold">Pending Assignment</div>
                             <div class="fs-3 fw-bold text-warning" id="stat-pending">{{ pending_count }}</div>
+                        </div>
+                    </div>
+                </div>
+                <div class="col-12 col-md-3">
+                    <div class="stat-card d-flex align-items-center">
+                        <div class="rounded-circle stat-card-icon {% if quota.remaining|default:5 <= 0 %}bg-danger bg-opacity-10 text-danger{% else %}bg-info bg-opacity-10 text-info{% endif %} me-3 fs-4" id="stat-quota-icon-wrap">
+                            <i class="fas {% if quota.remaining|default:5 <= 0 %}fa-ban{% else %}fa-ticket-alt{% endif %}" id="stat-quota-icon"></i>
+                        </div>
+                        <div>
+                            <div class="text-muted small text-uppercase fw-semibold">Monthly Quota Left</div>
+                            <div class="fs-3 fw-bold {% if quota.remaining|default:5 <= 0 %}text-danger{% else %}text-info{% endif %}" id="stat-quota-left">{{ quota.remaining|default:5 }} / {{ quota.limit|default:5 }}</div>
                         </div>
                     </div>
                 </div>
@@ -305,12 +334,12 @@
 
     <!-- Configure Preferred Therapists Modal (Simple & Clean Form) -->
     <div class="modal fade" id="rosterModal" tabindex="-1" aria-labelledby="rosterModalLabel" aria-hidden="true">
-        <div class="modal-dialog modal-dialog-centered modal-simple-form">
+        <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable modal-simple-form">
             <div class="modal-content" style="border-radius: 12px; border: 0; box-shadow: 0 15px 35px rgba(0, 0, 0, 0.15);">
                 <!-- Header -->
-                <div class="modal-header py-3 px-4 bg-white border-bottom">
+                <div class="modal-header py-2 px-3 bg-white border-bottom">
                     <div>
-                        <h5 class="modal-title fw-bold text-dark mb-0" id="rosterModalLabel">
+                        <h5 class="modal-title fw-bold text-dark mb-0" id="rosterModalLabel" style="font-size: 1.05rem;">
                             <i class="fas fa-user-cog text-primary me-2"></i>Configure Therapist Preferences & Exclusions
                         </h5>
                         <div class="text-muted small mt-1" id="modal-patient-subtitle">
@@ -323,18 +352,18 @@
                 </div>
 
                 <!-- Form Body -->
-                <div class="modal-body p-4">
+                <div class="modal-body p-3">
                     <!-- Step 1: Preferred Therapists Selection -->
-                    <div class="mb-3">
+                    <div class="mb-2">
                         <div class="d-flex justify-content-between align-items-center mb-1">
-                            <label class="form-label fw-bold mb-0" id="pref-section-label">
+                            <label class="form-label fw-bold mb-0 small" id="pref-section-label">
                                 1. Select Preferred Therapists <span class="text-muted fw-normal">(Maximum {{ max_preferred_therapists|default:7 }})</span>
                             </label>
                             <span class="badge bg-primary" id="selected-count-badge">0 / {{ max_preferred_therapists|default:7 }} Selected</span>
                         </div>
 
                         <!-- Selected Chips Box -->
-                        <div id="selected-chips-box" class="p-2 mb-2 bg-light rounded border d-flex flex-wrap gap-1 align-items-center" style="min-height: 40px;">
+                        <div id="selected-chips-box" class="p-2 mb-2 bg-light rounded border d-flex flex-wrap gap-1 align-items-center" style="min-height: 36px;">
                             <span class="text-muted small">No therapists selected yet. Check therapists below.</span>
                         </div>
 
@@ -345,14 +374,14 @@
                         </div>
 
                         <!-- Therapist Checkbox List -->
-                        <div id="modal-therapist-list" class="border rounded bg-white" style="max-height: 160px; overflow-y: auto;">
-                            <div class="text-center py-4 text-muted small">Loading therapists...</div>
+                        <div id="modal-therapist-list" class="border rounded bg-white" style="max-height: 135px; overflow-y: auto;">
+                            <div class="text-center py-3 text-muted small">Loading therapists...</div>
                         </div>
                     </div>
 
                     <!-- Step 2: Primary & Secondary Bathing Designation -->
-                    <div class="mb-3 p-3 bg-light rounded border">
-                        <label class="form-label fw-bold mb-2">2. Designate Bathing Therapists</label>
+                    <div class="mb-2 p-2 bg-light rounded border">
+                        <label class="form-label fw-bold mb-1 small">2. Designate Bathing Therapists</label>
                         <div class="row g-2">
                             <div class="col-md-6">
                                 <label class="form-label small text-muted mb-1">Primary Bathing Therapist <span class="text-danger">*</span></label>
@@ -373,16 +402,16 @@
                     </div>
 
                     <!-- Step 3: Unpreferred Therapists Selection (Exclude Completely) -->
-                    <div class="mb-3">
+                    <div class="mb-2">
                         <div class="d-flex justify-content-between align-items-center mb-1">
-                            <label class="form-label fw-bold mb-0 text-danger" id="unpref-section-label">
+                            <label class="form-label fw-bold mb-0 small text-danger" id="unpref-section-label">
                                 <i class="fas fa-user-slash me-1"></i>3. Select Unpreferred Therapists <span class="text-muted fw-normal">(Exclude Completely)</span>
                             </label>
                             <span class="badge bg-danger" id="unpref-count-badge">0 Selected</span>
                         </div>
 
                         <!-- Unpreferred Selected Chips Box -->
-                        <div id="unpref-chips-box" class="p-2 mb-2 bg-light rounded border d-flex flex-wrap gap-1 align-items-center" style="min-height: 40px;">
+                        <div id="unpref-chips-box" class="p-2 mb-2 bg-light rounded border d-flex flex-wrap gap-1 align-items-center" style="min-height: 36px;">
                             <span class="text-muted small">No therapists excluded. Check therapists below to exclude completely.</span>
                         </div>
 
@@ -393,8 +422,8 @@
                         </div>
 
                         <!-- Unpreferred Checkbox List -->
-                        <div id="modal-unpref-list" class="border rounded bg-white" style="max-height: 150px; overflow-y: auto;">
-                            <div class="text-center py-4 text-muted small">Loading therapists...</div>
+                        <div id="modal-unpref-list" class="border rounded bg-white" style="max-height: 125px; overflow-y: auto;">
+                            <div class="text-center py-3 text-muted small">Loading therapists...</div>
                         </div>
                     </div>
 
@@ -406,16 +435,45 @@
                 </div>
 
                 <!-- Footer -->
-                <div class="modal-footer py-2 px-4 bg-light border-top d-flex justify-content-between align-items-center">
+                <div class="modal-footer py-2 px-3 bg-light border-top d-flex justify-content-between align-items-center">
                     <div class="small text-muted" id="modal-footer-summary">
                         Select 1 to 7 therapists, then pick Primary & Secondary bathing.
                     </div>
                     <div class="d-flex gap-2">
-                        <button type="button" class="btn btn-secondary btn-sm px-3" data-bs-dismiss="modal">Cancel</button>
+                        <button type="button" class="btn btn-outline-danger btn-sm px-3 d-none" id="btn-revoke-roster" onclick="revokeRoster()">
+                            <i class="fas fa-times me-1"></i>Revoke Preference
+                        </button>
                         <button type="button" class="btn btn-primary btn-sm px-4 fw-semibold" id="btn-save-roster" onclick="saveRoster()">
                             Save Preferences
                         </button>
                     </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Quota Left / Restricted Popup Modal -->
+    <div class="modal fade" id="quotaStatusModal" tabindex="-1" aria-labelledby="quotaStatusModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content border-0 shadow-lg" style="border-radius: 16px; overflow: hidden;">
+                <div class="modal-header text-white py-3 px-4" id="quotaStatusModalHeader" style="background: #16a34a;">
+                    <h5 class="modal-title fw-bold mb-0" id="quotaStatusModalLabel">
+                        <i class="fas fa-check-circle me-2" id="quotaStatusModalHeaderIcon"></i>
+                        <span id="quotaStatusModalTitle">Quota Updated</span>
+                    </h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body p-4 text-center">
+                    <div class="mb-3">
+                        <span class="badge px-4 py-2 fs-6 rounded-pill" id="quotaStatusModalBadge">5 of 5 Quota Left</span>
+                    </div>
+                    <p class="text-dark mb-0" id="quotaStatusModalMessage"></p>
+                </div>
+                <div class="modal-footer bg-light px-4 py-3 border-top justify-content-center gap-2">
+                    <button type="button" class="btn btn-outline-primary d-none" id="quotaStatusModalUnprefBtn">
+                        <i class="fas fa-user-slash me-1"></i>Configure Unpreferred Exclusion Only
+                    </button>
+                    <button type="button" class="btn btn-primary px-4" data-bs-dismiss="modal" id="quotaStatusModalOkBtn">OK</button>
                 </div>
             </div>
         </div>
@@ -443,6 +501,114 @@
         let modalTherapistSearchQuery = '';
         let modalUnprefSearchQuery = '';
         let rosterModalInstance = null;
+        let quotaStatusModalInstance = null;
+        let schedulingQuotaData = {
+            limit: {{ quota.limit|default:5 }},
+            used: {{ quota.used|default:0 }},
+            remaining: {{ quota.remaining|default:5 }}
+        };
+
+        function updateSchedulingQuotaUI(quota) {
+            if (!quota) return;
+            schedulingQuotaData = {
+                limit: Number(quota.limit ?? 5),
+                used: Number(quota.used ?? 0),
+                remaining: Number(quota.remaining ?? 0)
+            };
+            const el = document.getElementById('stat-quota-left');
+            const iconWrap = document.getElementById('stat-quota-icon-wrap');
+            const icon = document.getElementById('stat-quota-icon');
+            if (el) {
+                el.textContent = `${schedulingQuotaData.remaining} / ${schedulingQuotaData.limit}`;
+                el.className = `fs-3 fw-bold ${schedulingQuotaData.remaining <= 0 ? 'text-danger' : 'text-info'}`;
+            }
+            if (iconWrap && icon) {
+                if (schedulingQuotaData.remaining <= 0) {
+                    iconWrap.className = 'rounded-circle stat-card-icon bg-danger bg-opacity-10 text-danger me-3 fs-4';
+                    icon.className = 'fas fa-ban';
+                } else {
+                    iconWrap.className = 'rounded-circle stat-card-icon bg-info bg-opacity-10 text-info me-3 fs-4';
+                    icon.className = 'fas fa-ticket-alt';
+                }
+            }
+        }
+
+        function isPreferredQuotaExhaustedForPatient(pat) {
+            if (!pat || !pat.allow_preferred) return false;
+            const alreadyAssignedPreferred = Boolean(pat.roster && Number(pat.roster.therapist_count || 0) > 0);
+            if (alreadyAssignedPreferred) return false;
+            return Number(schedulingQuotaData.remaining ?? 0) <= 0;
+        }
+
+        function showQuotaPopup({ mode, title, badgeText, message, allowUnpreferredRegNo }) {
+            const modalEl = document.getElementById('quotaStatusModal');
+            if (!modalEl) return;
+            if (!quotaStatusModalInstance) {
+                quotaStatusModalInstance = new bootstrap.Modal(modalEl);
+            }
+            const header = document.getElementById('quotaStatusModalHeader');
+            const headerIcon = document.getElementById('quotaStatusModalHeaderIcon');
+            const titleEl = document.getElementById('quotaStatusModalTitle');
+            const badgeEl = document.getElementById('quotaStatusModalBadge');
+            const msgEl = document.getElementById('quotaStatusModalMessage');
+            const okBtn = document.getElementById('quotaStatusModalOkBtn');
+            const unprefBtn = document.getElementById('quotaStatusModalUnprefBtn');
+
+            if (mode === 'restricted') {
+                header.style.background = '#dc2626';
+                headerIcon.className = 'fas fa-ban me-2';
+                badgeEl.className = 'badge bg-danger bg-opacity-10 text-danger border border-danger px-4 py-2 fs-6 rounded-pill';
+                okBtn.className = 'btn btn-danger px-4';
+            } else {
+                const isZeroLeft = Number(schedulingQuotaData.remaining ?? 0) <= 0;
+                header.style.background = isZeroLeft ? '#d97706' : '#16a34a';
+                headerIcon.className = `fas ${isZeroLeft ? 'fa-exclamation-triangle' : 'fa-check-circle'} me-2`;
+                badgeEl.className = isZeroLeft
+                    ? 'badge bg-warning bg-opacity-10 text-dark border border-warning px-4 py-2 fs-6 rounded-pill'
+                    : 'badge bg-success bg-opacity-10 text-success border border-success px-4 py-2 fs-6 rounded-pill';
+                okBtn.className = 'btn btn-primary px-4';
+            }
+
+            titleEl.textContent = title || 'Quota Status';
+            badgeEl.textContent = badgeText || '';
+            msgEl.textContent = message || '';
+
+            if (allowUnpreferredRegNo) {
+                unprefBtn.classList.remove('d-none');
+                unprefBtn.onclick = () => {
+                    quotaStatusModalInstance.hide();
+                    const pat = allowedPatientsMap[allowUnpreferredRegNo] || {};
+                    openRosterModal(
+                        allowUnpreferredRegNo,
+                        pat.patient_name || '',
+                        pat.gender || '',
+                        pat.age || '',
+                        pat.desired_gender || ''
+                    );
+                };
+            } else {
+                unprefBtn.classList.add('d-none');
+                unprefBtn.onclick = null;
+            }
+
+            quotaStatusModalInstance.show();
+        }
+
+        function handleRestrictedAssignClick(regNo) {
+            const pat = allowedPatientsMap[regNo] || {};
+            const limit = schedulingQuotaData.limit || 5;
+            const msg = `All ${limit} preferred therapist quota slots have been used (${schedulingQuotaData.used}/${limit} used, 0 left). Preferred therapist assignment is restricted until an active patient is discharged or an allowance is revoked.`;
+            showToast(`Restricted: 0 of ${limit} preferred quota left.`, 'danger');
+            showQuotaPopup({
+                mode: 'restricted',
+                title: 'Assign Therapists Restricted',
+                badgeText: `0 of ${limit} Quota Left • Restricted`,
+                message: pat.allow_unpreferred
+                    ? `${msg} You can still configure Unpreferred Therapist Exclusion (Unlimited) for this patient.`
+                    : msg,
+                allowUnpreferredRegNo: pat.allow_unpreferred ? regNo : null,
+            });
+        }
         const MAX_PREF = {{ max_preferred_therapists|default:7 }};
 
         function matchesGender(therapistGender, desiredGender) {
@@ -535,6 +701,10 @@
                 if (data.status !== 'success') {
                     tbody.innerHTML = `<tr><td colspan="7" class="text-center py-4 text-danger">${data.message || 'Error loading allowed patients.'}</td></tr>`;
                     return;
+                }
+
+                if (data.quota) {
+                    updateSchedulingQuotaUI(data.quota);
                 }
 
                 if (data.counts) {
@@ -648,11 +818,18 @@
                     }
 
                     allowedPatientsMap[pat.patient_reg_no] = pat;
-                    const actionBtn = `
-                        <button class="btn btn-sm ${pat.is_configured ? 'btn-outline-primary' : 'btn-primary'}" onclick="openRosterModal('${escapeHtml(pat.patient_reg_no)}', '${escapeHtml(pat.patient_name)}', '${escapeHtml(pat.gender || '')}', '${escapeHtml(pat.age || '')}', '${escapeHtml(pat.desired_gender || '')}')">
-                            <i class="fas ${pat.is_configured ? 'fa-edit' : 'fa-plus'} me-1"></i>${pat.is_configured ? 'Edit Preferences' : 'Assign Therapists'}
-                        </button>
-                    `;
+                    const isRestricted = isPreferredQuotaExhaustedForPatient(pat);
+                    const actionBtn = isRestricted
+                        ? `
+                            <button class="btn btn-sm btn-outline-danger" onclick="handleRestrictedAssignClick('${escapeHtml(pat.patient_reg_no)}')" title="All ${schedulingQuotaData.limit} preferred quota slots finished. Preferred therapist assignment is restricted.">
+                                <i class="fas fa-ban me-1"></i>Assign Therapists (Restricted)
+                            </button>
+                        `
+                        : `
+                            <button class="btn btn-sm ${pat.is_configured ? 'btn-outline-primary' : 'btn-primary'}" onclick="openRosterModal('${escapeHtml(pat.patient_reg_no)}', '${escapeHtml(pat.patient_name)}', '${escapeHtml(pat.gender || '')}', '${escapeHtml(pat.age || '')}', '${escapeHtml(pat.desired_gender || '')}')">
+                                <i class="fas ${pat.is_configured ? 'fa-edit' : 'fa-plus'} me-1"></i>${pat.is_configured ? 'Edit Preferences' : 'Assign Therapists'}
+                            </button>
+                        `;
 
                     tr.innerHTML = `
                         <td>
@@ -778,6 +955,15 @@
                 }
             }
 
+            const revokeBtn = document.getElementById('btn-revoke-roster');
+            if (revokeBtn) {
+                if (existingRoster || patData.is_configured) {
+                    revokeBtn.classList.remove('d-none');
+                } else {
+                    revokeBtn.classList.add('d-none');
+                }
+            }
+
             renderTherapistChecklist();
             renderSelectedChips();
             renderUnprefChecklist();
@@ -796,6 +982,10 @@
             const patData = allowedPatientsMap[currentPatientRegNo] || {};
             if (patData.allow_preferred === false) {
                 listEl.innerHTML = `<div class="p-3 text-muted small"><i class="fas fa-lock me-2 text-warning"></i>Doctor has granted <strong>Unpreferred Therapist Exclusion only</strong>. Preferred therapist selection is disabled for this patient.</div>`;
+                return;
+            }
+            if (isPreferredQuotaExhaustedForPatient(patData)) {
+                listEl.innerHTML = `<div class="p-3 text-danger small bg-danger bg-opacity-10 rounded"><i class="fas fa-ban me-2"></i><strong>Restricted:</strong> All ${schedulingQuotaData.limit} preferred quota slots are finished (${schedulingQuotaData.used}/${schedulingQuotaData.limit} used, 0 left). Preferred therapist assignment is restricted.</div>`;
                 return;
             }
             const searchVal = (modalTherapistSearchQuery || '').trim().toLowerCase();
@@ -1263,13 +1453,34 @@
                 });
 
                 const res = await response.json();
+                if (res.quota) {
+                    updateSchedulingQuotaUI(res.quota);
+                }
                 if (res.status === 'success') {
                     showToast(res.message, 'success');
                     if (rosterModalInstance) rosterModalInstance.hide();
-                    loadAllowedPatients();
+                    await loadAllowedPatients();
                     preloadTherapists();
+                    if (therapistCodes.length > 0 && res.quota) {
+                        const q = res.quota;
+                        const rem = Number(q.remaining ?? 0);
+                        const lim = Number(q.limit ?? 5);
+                        const used = Number(q.used ?? 0);
+                        showQuotaPopup({
+                            mode: 'quota_left',
+                            title: rem === 0 ? 'Therapists Assigned — All Quota Finished' : 'Therapists Assigned — Quota Left',
+                            badgeText: `${rem} of ${lim} Quota Left`,
+                            message: rem === 0
+                                ? `Preferred therapists assigned for ${currentPatientName || currentPatientRegNo}. Used ${used} of ${lim} slots (0 quota left). New preferred therapist assignments are now restricted until an active patient is discharged or revoked.`
+                                : `Preferred therapists assigned for ${currentPatientName || currentPatientRegNo}. ${used} of ${lim} slots used — ${rem} quota slot${rem === 1 ? '' : 's'} left.`,
+                            allowUnpreferredRegNo: null,
+                        });
+                    }
                 } else {
                     showToast(res.message || 'Failed to save preferences.', 'danger');
+                    if (res.quota && Number(res.quota.remaining ?? 0) <= 0) {
+                        loadAllowedPatients();
+                    }
                 }
             } catch (err) {
                 console.error('Save preferences error:', err);
@@ -1277,6 +1488,67 @@
             } finally {
                 btnSave.disabled = false;
                 btnSave.innerHTML = 'Save Preferences';
+            }
+        }
+
+        async function revokeRoster() {
+            if (!currentPatientRegNo) return;
+
+            const btnRevoke = document.getElementById('btn-revoke-roster');
+            const btnSave = document.getElementById('btn-save-roster');
+            if (btnRevoke) {
+                btnRevoke.disabled = true;
+                btnRevoke.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Revoking...';
+            }
+            if (btnSave) btnSave.disabled = true;
+
+            try {
+                const response = await fetch("{% url 'save_patient_preferred_roster_api' %}", {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRFToken': getCookie('csrftoken')
+                    },
+                    body: JSON.stringify({
+                        patient_reg_no: currentPatientRegNo,
+                        action: 'revoke'
+                    })
+                });
+
+                const res = await response.json();
+                if (res.quota) {
+                    updateSchedulingQuotaUI(res.quota);
+                }
+                if (res.status === 'success') {
+                    showToast(res.message || 'Therapist preferences revoked.', 'warning');
+                    if (rosterModalInstance) rosterModalInstance.hide();
+                    await loadAllowedPatients();
+                    preloadTherapists();
+                    if (res.quota) {
+                        const q = res.quota;
+                        const rem = Number(q.remaining ?? 0);
+                        const lim = Number(q.limit ?? 5);
+                        const used = Number(q.used ?? 0);
+                        showQuotaPopup({
+                            mode: 'quota_left',
+                            title: 'Preference Revoked — Quota Left',
+                            badgeText: `${rem} of ${lim} Quota Left`,
+                            message: `Therapist preferences revoked for ${currentPatientName || currentPatientRegNo}. ${used} of ${lim} slots used — ${rem} quota slot${rem === 1 ? '' : 's'} left.`,
+                            allowUnpreferredRegNo: null,
+                        });
+                    }
+                } else {
+                    showToast(res.message || 'Failed to revoke preferences.', 'danger');
+                }
+            } catch (err) {
+                console.error('Revoke preferences error:', err);
+                showToast('Network error while revoking preferences.', 'danger');
+            } finally {
+                if (btnRevoke) {
+                    btnRevoke.disabled = false;
+                    btnRevoke.innerHTML = '<i class="fas fa-times me-1"></i>Revoke Preference';
+                }
+                if (btnSave) btnSave.disabled = false;
             }
         }
 

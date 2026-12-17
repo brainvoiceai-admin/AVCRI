@@ -950,7 +950,14 @@ class DoctorPatientPreferenceAllowance(models.Model):
         return f"{self.doctor_name or self.doctor.username} -> {self.patient_name or self.patient_reg_no} ({self.month}/{self.year}) [{status} - {type_str}]"
 
     @classmethod
-    def get_monthly_quota(cls, doctor_user=None, year=None, month=None):
+    def get_monthly_quota(
+        cls,
+        doctor_user=None,
+        year=None,
+        month=None,
+        active_allowances=None,
+        active_rosters=None,
+    ):
         from django.utils import timezone
         now = timezone.now()
         y = year or now.year
@@ -958,7 +965,13 @@ class DoctorPatientPreferenceAllowance(models.Model):
 
         # Shared Quota for the ENTIRE doctor team:
         # Count only active allowances with allow_preferred=True across all doctors
-        active_prefs = list(cls.objects.filter(year=y, month=m, is_active=True, allow_preferred=True))
+        if active_allowances is not None:
+            active_prefs = [
+                al for al in active_allowances
+                if al.is_active and al.year == y and al.month == m and al.allow_preferred
+            ]
+        else:
+            active_prefs = list(cls.objects.filter(year=y, month=m, is_active=True, allow_preferred=True))
 
         # Check discharge status for each:
         # If patient is discharged (is_patient_active == False), retain/release the quota!
@@ -1001,10 +1014,17 @@ class DoctorPatientPreferenceAllowance(models.Model):
 
             rosters_by_reg = {}
             if candidate_reg_keys:
-                for r in PatientPreferredTherapistRoster.objects.filter(
-                    patient_reg_no__in=candidate_reg_keys,
-                    is_active=True,
-                ):
+                if active_rosters is not None:
+                    roster_iter = (
+                        r for r in active_rosters
+                        if r.is_active and r.patient_reg_no in candidate_reg_keys
+                    )
+                else:
+                    roster_iter = PatientPreferredTherapistRoster.objects.filter(
+                        patient_reg_no__in=candidate_reg_keys,
+                        is_active=True,
+                    )
+                for r in roster_iter:
                     rosters_by_reg[r.patient_reg_no] = r
 
             for al in active_prefs:
@@ -1026,6 +1046,10 @@ class DoctorPatientPreferenceAllowance(models.Model):
                         al.notes = (orig_notes + ' [Discharge Quota Retained]').strip()
                     al.save(update_fields=['is_active', 'notes', 'updated_at'])
                     # Also deactivate linked roster
+                    if active_rosters is not None:
+                        for r in active_rosters:
+                            if r.patient_reg_no == al.patient_reg_no:
+                                r.is_active = False
                     PatientPreferredTherapistRoster.objects.filter(patient_reg_no=al.patient_reg_no).update(is_active=False)
                     continue
 
@@ -1040,16 +1064,17 @@ class DoctorPatientPreferenceAllowance(models.Model):
                     valid_used += 1
 
         try:
-            from masters.models import get_doctor_monthly_quota
-            limit = get_doctor_monthly_quota()
+            from masters.models import TherapistPreferenceConfig
+            limit, max_pref = TherapistPreferenceConfig.get_limits()
         except Exception:
-            limit = 5
+            limit, max_pref = 5, 7
 
         remaining = max(0, limit - valid_used)
         return {
             'used': valid_used,
             'limit': limit,
             'remaining': remaining,
+            'max_preferred_therapists': max_pref,
             'year': y,
             'month': m,
             'scope': 'team'

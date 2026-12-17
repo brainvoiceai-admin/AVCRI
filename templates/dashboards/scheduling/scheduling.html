@@ -1166,30 +1166,30 @@
 
                     <!-- Scheduled Therapies Tab -->
                     <div id="scheduled" class="tab-content">
-                        <div class="card-header">
-                            <div>
+                        <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
+                            <div style="flex: 1 1 240px; min-width: 220px;">
                                 <div class="card-title">Scheduled Therapies</div>
                                 <div class="card-subtitle">Successfully scheduled therapies with therapist and nurse
                                     assignments. Use date filter to view schedules for specific dates.</div>
                             </div>
-                            <div style="display: flex; gap: 12px; align-items: center; flex-wrap: nowrap;">
-                                <button class="btn" id="emergency-reschedule-btn" title="Emergency Therapist Rescheduling"
+                            <div style="display: grid; grid-template-columns: repeat(4, minmax(200px, 1fr)); gap: 10px; align-items: stretch; flex: 0 1 auto;">
+                                <button class="btn" id="emergency-reschedule-btn" title="Therapist Rescheduling"
                                     type="button" onclick="openEmergencyRescheduleModal()"
-                                    style="background: #f59e0b; color: white; font-weight: 600; padding: 10px 18px; display: inline-flex; align-items: center; gap: 8px; border: none; border-radius: 8px; cursor: pointer; box-shadow: 0 2px 6px rgba(245,158,11,0.25); white-space: nowrap; font-size: 14px; height: 42px;">
-                                    <span style="font-size: 16px;">🚨</span> Emergency Rescheduling
+                                    style="background: #f59e0b; color: white; font-weight: 600; padding: 10px 14px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: none; border-radius: 8px; cursor: pointer; box-shadow: 0 2px 6px rgba(245,158,11,0.25); white-space: nowrap; text-align: center; line-height: 1.25; font-size: 13px; width: 100%; min-height: 44px; height: 100%; overflow: visible;">
+                                    <span style="font-size: 15px; flex-shrink: 0;">🚨</span><span>Therapist Rescheduling</span>
                                 </button>
-                                <button class="btn" id="patient-emergency-reschedule-btn" title="Patient Emergency Reschedule"
+                                <button class="btn" id="patient-emergency-reschedule-btn" title="Patient Rescheduling"
                                     type="button" onclick="openPatientEmergencyRescheduleModal()"
-                                    style="background: #e11d48; color: white; font-weight: 600; padding: 10px 18px; display: inline-flex; align-items: center; gap: 8px; border: none; border-radius: 8px; cursor: pointer; box-shadow: 0 2px 6px rgba(225,29,72,0.25); white-space: nowrap; font-size: 14px; height: 42px;">
-                                    <span style="font-size: 16px;">⚠️</span> Patient Emergency Reschedule
+                                    style="background: #e11d48; color: white; font-weight: 600; padding: 10px 14px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: none; border-radius: 8px; cursor: pointer; box-shadow: 0 2px 6px rgba(225,29,72,0.25); white-space: nowrap; text-align: center; line-height: 1.25; font-size: 13px; width: 100%; min-height: 44px; height: 100%; overflow: visible;">
+                                    <span style="font-size: 15px; flex-shrink: 0;">⚠️</span><span>Patient Rescheduling</span>
                                 </button>
                                 <button class="btn btn-primary" id="export-therapy-excel" title="Export to Excel"
-                                    style="background: #10b981; color: white; font-weight: 600; padding: 10px 18px; display: inline-flex; align-items: center; gap: 8px; border: none; border-radius: 8px; cursor: pointer; white-space: nowrap; font-size: 14px; height: 42px;">
-                                    <span style="font-size: 16px;">📊</span> Export to Excel
+                                    style="background: #10b981; color: white; font-weight: 600; padding: 10px 14px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: none; border-radius: 8px; cursor: pointer; white-space: nowrap; text-align: center; line-height: 1.25; font-size: 13px; width: 100%; min-height: 44px; height: 100%; overflow: visible;">
+                                    <span style="font-size: 15px; flex-shrink: 0;">📊</span><span>Export to Excel</span>
                                 </button>
                                 <button class="btn btn-primary" id="print-therapy-pdf" title="Print to PDF"
-                                    style="background: #2ed573; color: white; font-weight: 600; padding: 10px 18px; display: inline-flex; align-items: center; gap: 8px; border: none; border-radius: 8px; cursor: pointer; white-space: nowrap; font-size: 14px; height: 42px;">
-                                    <span style="font-size: 16px;">🖨️</span> Print to PDF
+                                    style="background: #2ed573; color: white; font-weight: 600; padding: 10px 14px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: none; border-radius: 8px; cursor: pointer; white-space: nowrap; text-align: center; line-height: 1.25; font-size: 13px; width: 100%; min-height: 44px; height: 100%; overflow: visible;">
+                                    <span style="font-size: 15px; flex-shrink: 0;">🖨️</span><span>Print to PDF</span>
                                 </button>
                             </div>
                         </div>
@@ -2789,9 +2789,30 @@
         }
         window.getCookie = getCsrfToken;
 
+        function getLocalTodayStr() {
+            const now = new Date();
+            const y = now.getFullYear();
+            const m = String(now.getMonth() + 1).padStart(2, '0');
+            const d = String(now.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        }
+
+        function resolveMinTodayDate(candidateDate) {
+            const todayStr = getLocalTodayStr();
+            if (!candidateDate || candidateDate < todayStr) {
+                return todayStr;
+            }
+            return candidateDate;
+        }
+
         function openEmergencyRescheduleModal() {
-            const scheduledDate = document.getElementById('scheduled-date')?.value || new Date().toISOString().split('T')[0];
-            document.getElementById('emFilterDate').value = scheduledDate;
+            const todayStr = getLocalTodayStr();
+            const scheduledDate = document.getElementById('scheduled-date')?.value || todayStr;
+            const dateInput = document.getElementById('emFilterDate');
+            if (dateInput) {
+                dateInput.min = todayStr;
+                dateInput.value = resolveMinTodayDate(scheduledDate);
+            }
             document.getElementById('emergencyRescheduleModal').style.display = 'flex';
             backToEmergencyTreatments();
             loadEmergencyTreatments();
@@ -2802,8 +2823,13 @@
         }
 
         function resetEmergencyFilters() {
-            const scheduledDate = document.getElementById('scheduled-date')?.value || new Date().toISOString().split('T')[0];
-            document.getElementById('emFilterDate').value = scheduledDate;
+            const todayStr = getLocalTodayStr();
+            const scheduledDate = document.getElementById('scheduled-date')?.value || todayStr;
+            const dateInput = document.getElementById('emFilterDate');
+            if (dateInput) {
+                dateInput.min = todayStr;
+                dateInput.value = resolveMinTodayDate(scheduledDate);
+            }
             document.getElementById('emFilterTherapist').value = '';
             document.getElementById('emFilterPatient').value = '';
             document.getElementById('emFilterRoom').value = '';
@@ -2811,12 +2837,20 @@
         }
 
         function loadEmergencyTreatments() {
-            const date = document.getElementById('emFilterDate').value;
+            const todayStr = getLocalTodayStr();
+            const dateInput = document.getElementById('emFilterDate');
+            if (dateInput) dateInput.min = todayStr;
+            const date = dateInput?.value || todayStr;
             const therapist = document.getElementById('emFilterTherapist').value;
             const patient = document.getElementById('emFilterPatient').value.trim();
             const room = document.getElementById('emFilterRoom').value.trim();
 
             const tbody = document.getElementById('emTreatmentsTableBody');
+            if (date && date < todayStr) {
+                document.getElementById('emTreatmentCountBadge').textContent = '0 treatments found';
+                tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#ef4444; padding:24px; font-weight:600;">Past dates are restricted. Emergency rescheduling is only allowed from today (${todayStr}) onwards.</td></tr>`;
+                return;
+            }
             tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 24px; color: #64748b;"><i class="fas fa-spinner fa-spin"></i> Loading treatments...</td></tr>`;
 
             const url = `/sheduling/scheduling/api/emergency-filter-treatments/?date=${encodeURIComponent(date)}&therapist=${encodeURIComponent(therapist)}&patient=${encodeURIComponent(patient)}&room=${encodeURIComponent(room)}`;
@@ -3635,11 +3669,12 @@
         }
 
         function loadPatientEmergencyTreatments() {
+            const todayStr = (typeof getLocalTodayStr === 'function') ? getLocalTodayStr() : getPemLocalTodayISO();
             const filterDateInput = document.getElementById('pemFilterDate');
             if (filterDateInput && !filterDateInput.min) {
-                filterDateInput.min = getPemLocalTodayISO();
+                filterDateInput.min = todayStr;
             }
-            const date = filterDateInput?.value || '';
+            const date = filterDateInput?.value || todayStr;
             const patient = document.getElementById('pemFilterPatient')?.value || '';
             const room = document.getElementById('pemFilterRoom')?.value || '';
             const onlyMorning = Boolean(document.getElementById('pemOnlyMorningToggle')?.checked);
@@ -3651,6 +3686,14 @@
             }
 
             const tbody = document.getElementById('pemTreatmentsTableBody');
+            if (date && date < todayStr) {
+                const countBadge = document.getElementById('pemTreatmentCountBadge');
+                if (countBadge) countBadge.textContent = '0 treatments found';
+                if (tbody) {
+                    tbody.innerHTML = `<tr><td colspan="6" style="text-align: center; padding: 25px; color: #ef4444; font-weight: 600;">Past dates are restricted. Patient emergency rescheduling is only allowed from today (${todayStr}) onwards.</td></tr>`;
+                }
+                return;
+            }
             if (tbody) {
                 tbody.innerHTML = `
                     <tr>

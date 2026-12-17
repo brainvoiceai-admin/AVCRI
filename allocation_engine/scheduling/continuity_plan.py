@@ -87,18 +87,29 @@ def build_continuity_plan_for_date(target_date):
 
             continuity_rows = []
 
-            # PREFERRED ROSTER: Add all preferred therapists at highest priority (-3000..)
+            # PREFERRED ROSTER: Add all preferred therapists at highest priority (-3000..),
+            # placing Primary Bathing first and Secondary Bathing second.
             if pref_roster and pref_roster.get('therapist_codes'):
-                p_code = pref_roster.get('primary_bathing_code')
-                s_code = pref_roster.get('secondary_bathing_code')
+                p_code = str(pref_roster.get('primary_bathing_code') or '').strip()
+                s_code = str(pref_roster.get('secondary_bathing_code') or '').strip()
                 unpref_set = pref_roster.get('unpreferred_codes_set', set())
+                ordered_codes = []
+                if p_code:
+                    ordered_codes.append(p_code)
+                if s_code and s_code not in ordered_codes:
+                    ordered_codes.append(s_code)
+                for code in pref_roster['therapist_codes']:
+                    c_str = str(code).strip()
+                    if c_str and c_str not in ordered_codes:
+                        ordered_codes.append(c_str)
+
                 roster_added = 0
-                for r_idx, code in enumerate(pref_roster['therapist_codes']):
+                for r_idx, code in enumerate(ordered_codes):
                     if code in unpref_set:
                         continue
                     t_obj = _TM.objects.filter(therapist_code=code, is_active=True).first()
                     if t_obj:
-                        is_bath = (code == p_code) or (code == s_code and not p_code) or bool(getattr(t_obj, 'is_bathing_therapist', False))
+                        is_bath = (code == p_code) or (code == s_code) or bool(getattr(t_obj, 'is_bathing_therapist', False))
                         continuity_rows.append({
                             "therapist": t_obj,
                             "is_bathing": is_bath,
