@@ -86,6 +86,126 @@ def search_patients_api(request):
 
 # In yourappname/views.py
 
+def _format_doctor_display_name(raw_name):
+    """Normalize doctor display name and ensure a Dr./Vaidya prefix when appropriate."""
+    name = (str(raw_name) if raw_name is not None else '').strip()
+    if not name or name.lower() == 'not assigned':
+        return ''
+    if not name.lower().startswith(('dr', 'vaidya')):
+        name = f"Dr. {name}"
+    return name
+
+
+def _lookup_doctor_name_by_code(raw_code):
+    """Look up doctor name in doctor_master across normalized code variants."""
+    code_str = (str(raw_code) if raw_code is not None else '').strip()
+    if not code_str or code_str.lower() in ('none', 'null', 'nan'):
+        return ''
+    try:
+        from Sheduling.hospital_doctor_lookup import doctor_code_string_variants
+        variants = doctor_code_string_variants(code_str)
+    except Exception:
+        clean = code_str.split('.')[0].strip()
+        variants = [code_str, clean]
+        if clean.isdigit():
+            variants.extend([str(int(clean)), clean.zfill(3), clean.zfill(4), clean.zfill(6)])
+        variants = list(dict.fromkeys(v for v in variants if v))
+
+    if not variants:
+        return ''
+
+    clean_code = code_str.split('.')[0].strip()
+    for db_alias in ('therapy_db', 'iptherapy_db'):
+        try:
+            docs = list(doctor_master.objects.using(db_alias).filter(Doct_Code__in=variants))
+            if docs:
+                by_code = {
+                    str(getattr(d, 'Doct_Code', '') or '').strip(): getattr(d, 'Doct_Name', '')
+                    for d in docs
+                }
+                for cand in [code_str, clean_code, *variants]:
+                    if by_code.get(cand):
+                        return _format_doctor_display_name(by_code[cand])
+                for d in docs:
+                    d_name = getattr(d, 'Doct_Name', '')
+                    if d_name:
+                        return _format_doctor_display_name(d_name)
+        except Exception:
+            continue
+    return ''
+
+
+def _resolve_treating_doctor_name_for_patient(pat_reg_no, primary_doc_code=None, check_op_reg_link=False):
+    """
+    Resolve treating doctor's display name for a patient from hospital DB
+    (Registration.doctcode, Treatment.Treat_Doc_Code -> doctor_master) with local fallbacks.
+    """
+    if primary_doc_code:
+        name = _lookup_doctor_name_by_code(primary_doc_code)
+        if name:
+            return name
+
+    reg_str = (str(pat_reg_no) if pat_reg_no is not None else '').strip()
+    digits = ''.join(ch for ch in reg_str if ch.isdigit())
+    reg_variants = [reg_str] if reg_str else []
+    if digits:
+        reg_variants.append(digits)
+        for pad in (4, 5, 6):
+            reg_variants.append(digits.zfill(pad))
+    reg_variants = list(dict.fromkeys(v for v in reg_variants if v))
+
+    # Fallback to Treatment.Treat_Doc_Code (do not exclude rows where DOA is NULL)
+    if reg_variants:
+        for db_alias in ('iptherapy_db', 'therapy_db'):
+            try:
+                treat_row = (
+                    Treatment.objects.using(db_alias)
+                    .filter(Pat_Reg_No__in=reg_variants)
+                    .exclude(Treat_Doc_Code__isnull=True)
+                    .exclude(Treat_Doc_Code='')
+                    .order_by('-DOA')
+                    .values('Treat_Doc_Code')
+                    .first()
+                )
+                if treat_row and str(treat_row.get('Treat_Doc_Code') or '').strip():
+                    name = _lookup_doctor_name_by_code(treat_row['Treat_Doc_Code'])
+                    if name:
+                        return name
+            except Exception:
+                continue
+
+    # For OP patients, check if Registration links pat_op_reg_no -> doctcode
+    if check_op_reg_link and digits:
+        try:
+            reg_row = (
+                Registration.objects.using('therapy_db')
+                .filter(pat_op_reg_no=int(digits))
+                .exclude(doctcode__isnull=True)
+                .exclude(doctcode='')
+                .order_by('-pat_reg_date')
+                .values('doctcode')
+                .first()
+            )
+            if reg_row and str(reg_row.get('doctcode') or '').strip():
+                name = _lookup_doctor_name_by_code(reg_row['doctcode'])
+                if name:
+                    return name
+        except Exception:
+            pass
+
+    # Final fallback: local scheduling/preference doctor assignment
+    try:
+        from Sheduling.preferred_therapist_service import resolve_treating_doctor_for_patient
+        _, _, resolved_name = resolve_treating_doctor_for_patient(reg_str)
+        formatted = _format_doctor_display_name(resolved_name)
+        if formatted:
+            return formatted
+    except Exception:
+        pass
+
+    return ''
+
+
 def get_patient_details_api(request):
     pat_reg_no = request.GET.get('pat_reg_no')
     if not pat_reg_no:
@@ -110,17 +230,11 @@ def get_patient_details_api(request):
             repeated_status = "No"
         
         display_room_no = get_staying_room_display_number(patient.pat_room_no)
-        # Get doctor name from doctor_master table using doctcode
-        doctor_name = ''
-        if patient.doctcode:
-            try:
-                doctor = doctor_master.objects.using('therapy_db').filter(
-                    Doct_Code=patient.doctcode
-                ).first()
-                if doctor:
-                    doctor_name = doctor.Doct_Name or ''
-            except Exception as e:
-                print(f"Error fetching doctor name for IP: {e}")
+        # Get treating doctor name from DB (Registration.doctcode -> doctor_master, with Treatment/local fallbacks)
+        doctor_name = _resolve_treating_doctor_name_for_patient(
+            pat_reg_no,
+            primary_doc_code=getattr(patient, 'doctcode', None),
+        )
                 
         patient_details = {
             'pat_reg_no': patient.pat_reg_no,
@@ -211,6 +325,7 @@ def get_patient_details_api(request):
                 op_doa = ''
                 op_team = ''
                 op_doctor_name = ''
+                primary_treat_doc_code = None
                 try:
                     reg_no_str = str(pat_reg_no)
                     treatment_row = Treatment.objects.using('iptherapy_db').filter(
@@ -229,20 +344,17 @@ def get_patient_details_api(request):
                         if treatment_row.get('DOA'):
                             doa_val = treatment_row['DOA']
                             op_doa = doa_val.strftime('%d/%m/%Y') if hasattr(doa_val, 'strftime') else str(doa_val).split(' ')[0]
-                        if treatment_row.get('Treat_Doc_Code'):
-                            # Fetch doctor name for OP using Treat_Doc_Code
-                            try:
-                                doctor = doctor_master.objects.using('therapy_db').filter(
-                                    Doct_Code=treatment_row['Treat_Doc_Code']
-                                ).first()
-                                if doctor:
-                                    op_doctor_name = doctor.Doct_Name or ''
-                            except Exception as e:
-                                print(f"Error fetching doctor name for OP: {e}")
+                        primary_treat_doc_code = treatment_row.get('Treat_Doc_Code')
                 except Exception as e:
                     print(f"Error fetching treatment details for OP: {e}")
                     import traceback
                     traceback.print_exc()
+
+                op_doctor_name = _resolve_treating_doctor_name_for_patient(
+                    pat_reg_no,
+                    primary_doc_code=primary_treat_doc_code,
+                    check_op_reg_link=True,
+                )
                 
                 patient_details = {
                     'pat_reg_no': op_patient.NPat_Reg_No,

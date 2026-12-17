@@ -690,12 +690,14 @@ $(function () {
     const age = patient.pat_age || '—';
     const gender = patient.pat_sex || '—';
     const type = patient.patient_type || '—';
+    const treatingDoctor = patient.doctor_name || '—';
 
     $('#hdr-pat-reg').html(`<strong style="font-weight: bold; color: var(--primary);">${regNo}</strong>`);
     $('#hdr-pat-room').html(`<strong style="font-weight: bold; color: var(--primary);">${room}</strong>`);
     $('#hdr-pat-age').html(`<strong style="font-weight: bold; color: var(--primary);">${age}</strong>`);
     $('#hdr-pat-gender').html(`<strong style="font-weight: bold; color: var(--primary);">${gender}</strong>`);
     $('#hdr-pat-type').html(`<strong style="font-weight: bold; color: var(--primary);">${type}</strong>`);
+    $('#hdr-pat-doctor').empty().append($('<strong style="font-weight: bold; color: var(--primary);"></strong>').text(treatingDoctor));
   }
 
   function populatePatientInfo(patient) {
@@ -826,6 +828,7 @@ $(function () {
     $('#hdr-pat-age').html('—');
     $('#hdr-pat-gender').html('—');
     $('#hdr-pat-type').html('—');
+    $('#hdr-pat-doctor').html('—');
     therapyActionById = {};
     addedTherapies = [];
     bookings = [];
@@ -1005,7 +1008,12 @@ $(function () {
       transport: function (p, s, f) {
         // Get patient type from selected patient
         const patientType = selectedPatient ? (selectedPatient.patient_type || 'IP') : '';
-        ajax({ action: 'search_therapies', q: p.data.q, patient_type: patientType }).then(s).catch(f);
+        ajax({ action: 'search_therapies', q: p.data.q, patient_type: patientType })
+          .then(s)
+          .catch(function (err) {
+            console.error('Therapy search failed:', err);
+            s([]);
+          });
       },
       processResults: data => ({
         results: (data || []).map(t => ({

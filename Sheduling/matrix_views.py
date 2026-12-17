@@ -703,7 +703,6 @@ def continuity_matrix_api(request):
                     }
                     
                     baseline_set = None
-                    prev_session_set = None
                     prev_session_slot_id = None
                     
                     for d_str in date_cols:
@@ -721,29 +720,32 @@ def continuity_matrix_api(request):
                         reference_set = set()
                         
                         if baseline_set is None:
-                            # DAY 1: Look for prior history before matrix start date
-                            query = None
+                            # Establish baseline strictly from the FIRST day of the treatment (never the previous day)
+                            first_booking = None
                             if isinstance(visit_key, int):
-                                query = TherapistBooking.objects.filter(
+                                base_query = TherapistBooking.objects.filter(
                                     visit_id=visit_key,
                                     date__lt=date_obj
                                 ).exclude(status__icontains='cancel').exclude(status__icontains='fail')
                                 if curr_time_slot_id:
-                                    query = query.filter(time_slot_id=curr_time_slot_id)
+                                    first_booking = base_query.filter(time_slot_id=curr_time_slot_id).order_by('date', 'id').first()
+                                if not first_booking:
+                                    first_booking = base_query.order_by('date', 'id').first()
                             else:
-                                query = TherapistBooking.objects.filter(
+                                base_query = TherapistBooking.objects.filter(
                                     therapy_name=t_name,
                                     date__lt=date_obj
                                 ).exclude(status__icontains='cancel').exclude(status__icontains='fail')
                                 if raw_patient_id is not None:
-                                    query = query.filter(patient_id=raw_patient_id)
+                                    base_query = base_query.filter(patient_id=raw_patient_id)
                                 else:
-                                    query = query.filter(visit__patient__id=pat_key)
+                                    base_query = base_query.filter(visit__patient__id=pat_key)
                                 if curr_time_slot_id:
-                                    query = query.filter(time_slot_id=curr_time_slot_id)
-                            
-                            last_booking = query.order_by('-date').first() if query else None
-                            if last_booking:
+                                    first_booking = base_query.filter(time_slot_id=curr_time_slot_id).order_by('date', 'id').first()
+                                if not first_booking:
+                                    first_booking = base_query.order_by('date', 'id').first()
+
+                            if first_booking:
                                 valid_assignments_sub_prev = BookingAssignment.objects.filter(
                                     booking__allocation_id=OuterRef('visit_id'),
                                     booking__date=OuterRef('date'),
@@ -752,23 +754,23 @@ def continuity_matrix_api(request):
                                     status='assigned'
                                 ).exclude(booking__status__icontains='cancel').exclude(booking__status__icontains='fail')
 
-                                prev_query = TherapistBooking.objects.filter(
-                                    visit_id=last_booking.visit_id,
-                                    date=last_booking.date,
-                                    time_slot_id=last_booking.time_slot_id
+                                first_day_query = TherapistBooking.objects.filter(
+                                    visit_id=first_booking.visit_id,
+                                    date=first_booking.date,
+                                    time_slot_id=first_booking.time_slot_id
                                 ).exclude(status__icontains='cancel').exclude(status__icontains='fail').annotate(
                                     has_valid_assignment=Exists(valid_assignments_sub_prev)
                                 ).filter(has_valid_assignment=True)
                                 
-                                reference_set = set(prev_query.values_list('therapist_id', flat=True))
+                                reference_set = set(first_day_query.values_list('therapist_id', flat=True))
                             
                             if not reference_set:
-                                # First session establish baseline
+                                # Current date is the first session -> establish first-day baseline
                                 reference_set = curr_set
                             
                             baseline_set = reference_set
                         else:
-                            # Day 2+ — compare against baseline continuity reference
+                            # Subsequent days — always compare against first-day baseline (never previous day)
                             reference_set = baseline_set
 
                         missing_set = reference_set - curr_set
@@ -1084,19 +1086,19 @@ def continuity_matrix_api(request):
                                 t_data['sub_reason_title'] = pref_title
                                 t_data['sub_reason_detail'] = pref_detail
                                 t_data['sub_reason_notes'] = pref_notes
-                                t_data['continuity_score'] = "100%" if (t_id in reference_set or (prev_session_set and t_id in prev_session_set)) else "0%"
+                                t_data['continuity_score'] = "100%" if (t_id in reference_set) else "0%"
                                 t_data['previous_therapist_name'] = missing_explanations[0]['m_name'] if missing_explanations else t_name_disp
                                 t_data['all_sub_reasons'] = ALL_SUB_REASONS['blue']
 
-                            elif t_id in reference_set or (prev_session_set and t_id in prev_session_set):
-                                # Continuity Maintained (Green)
+                            elif t_id in reference_set:
+                                # Continuity Maintained (Green - matches first-day therapist)
                                 t_data['status'] = 'green'
                                 t_data['status_label'] = STATUS_LABELS['green']
                                 t_data['core_meaning'] = CORE_MEANINGS['green']
                                 t_data['sub_reason_code'] = 'primary_retained'
                                 t_data['sub_reason_title'] = 'Same Primary Therapist Retained'
-                                t_data['sub_reason_detail'] = "• Same primary therapist retained from previous session.<br>• Continuity score: 100%."
-                                t_data['sub_reason_notes'] = "Same primary therapist retained from previous session. Continuity score: 100%."
+                                t_data['sub_reason_detail'] = "• Same primary therapist retained from first day.<br>• Continuity score: 100%."
+                                t_data['sub_reason_notes'] = "Same primary therapist retained from first day. Continuity score: 100%."
                                 t_data['continuity_score'] = "100%"
                                 t_data['previous_therapist_name'] = t_name_disp
                                 t_data['all_sub_reasons'] = ALL_SUB_REASONS['green']
@@ -1149,7 +1151,6 @@ def continuity_matrix_api(request):
 
                             therapist_list.append(t_data)
 
-                        prev_session_set = curr_set
                         prev_session_slot_id = curr_time_slot_id
 
                         preferred_replaced_therapists = [

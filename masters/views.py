@@ -3938,9 +3938,19 @@ class TherapistMasterForm(forms.ModelForm):
             self.fields['therapist_code'].widget.attrs['readonly'] = True
         if 'therapist_grade' in self.fields:
             self.fields['therapist_grade'].queryset = TherapistGrade.objects.filter(is_active=True).order_by('display_order', 'name')
+            self.fields['therapist_grade'].required = True
+            self.fields['therapist_grade'].empty_label = 'Select Grade'
+            self.fields['therapist_grade'].widget.attrs.update({
+                'class': 'form-select',
+                'required': 'required',
+            })
         if 'therapist_gender' in self.fields:
+            self.fields['therapist_gender'].required = True
             self.fields['therapist_gender'].widget = forms.Select(choices=[('', 'Select Gender'), ('Male', 'Male'), ('Female', 'Female')])
-            self.fields['therapist_gender'].widget.attrs['class'] = 'form-select'
+            self.fields['therapist_gender'].widget.attrs.update({
+                'class': 'form-select',
+                'required': 'required',
+            })
             if not self.instance or not self.instance.pk:
                 self.fields['therapist_gender'].initial = 'Male'
         if 'employee_code' in self.fields:
@@ -3950,6 +3960,20 @@ class TherapistMasterForm(forms.ModelForm):
         cleaned_data = super().clean()
         is_on_call = cleaned_data.get('is_on_call', False)
         employee_code = (cleaned_data.get('employee_code') or '').strip()
+
+        if not cleaned_data.get('therapist_grade'):
+            self.add_error('therapist_grade', 'Therapist grade is required for scheduling.')
+
+        therapist_gender = (cleaned_data.get('therapist_gender') or '').strip()
+        if not therapist_gender:
+            self.add_error('therapist_gender', 'Gender is required.')
+        else:
+            cleaned_data['therapist_gender'] = therapist_gender
+
+        on_call_start = cleaned_data.get('on_call_start_date')
+        on_call_end = cleaned_data.get('on_call_end_date')
+        if is_on_call and on_call_start and on_call_end and on_call_end < on_call_start:
+            self.add_error('on_call_end_date', 'Active To Date cannot be earlier than Active From Date.')
 
         # Regular therapist must provide employee code
         if not is_on_call and not employee_code:
@@ -3996,17 +4020,9 @@ class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
     
     def get_form(self, form_class=None):
         form = super().get_form(form_class)
-        # Make therapist_code read-only/hidden since it's auto-generated
+        # Keep therapist_code read-only since it's auto-generated
         if 'therapist_code' in form.fields:
             form.fields['therapist_code'].widget.attrs['readonly'] = True
-        # Update grade field to use TherapistGrade queryset
-        if 'therapist_grade' in form.fields:
-            form.fields['therapist_grade'].queryset = TherapistGrade.objects.filter(is_active=True).order_by('display_order', 'name')
-        # Customize gender field to use Select widget
-        if 'therapist_gender' in form.fields:
-            form.fields['therapist_gender'].widget = forms.Select(choices=[('', 'Select Gender'), ('Male', 'Male'), ('Female', 'Female')])
-            form.fields['therapist_gender'].widget.attrs['class'] = 'form-select'
-            form.fields['therapist_gender'].initial = 'Male'
         return form
     
     def get_context_data(self, **kwargs):
@@ -4132,6 +4148,7 @@ class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
         instance.on_call_start_date = form.cleaned_data.get('on_call_start_date')
         instance.on_call_end_date = form.cleaned_data.get('on_call_end_date')
         instance.save()
+        self.object = instance
 
         if instance.is_on_call:
             raw_slot_ids = [int(sid) for sid in self.request.POST.getlist('on_call_slot_ids') if sid.isdigit()]
@@ -4222,13 +4239,6 @@ class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         # Make therapist_code read-only since it shouldn't be changed
         if 'therapist_code' in form.fields:
             form.fields['therapist_code'].widget.attrs['readonly'] = True
-        # Update grade field to use TherapistGrade queryset
-        if 'therapist_grade' in form.fields:
-            form.fields['therapist_grade'].queryset = TherapistGrade.objects.filter(is_active=True).order_by('display_order', 'name')
-        # Customize gender field to use Select widget
-        if 'therapist_gender' in form.fields:
-            form.fields['therapist_gender'].widget = forms.Select(choices=[('', 'Select Gender'), ('Male', 'Male'), ('Female', 'Female')])
-            form.fields['therapist_gender'].widget.attrs['class'] = 'form-select'
         return form
     
     def get_context_data(self, **kwargs):
@@ -4303,8 +4313,10 @@ class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         response = super().form_valid(form)
         self.object.refresh_from_db()
 
-        # Sync employee_code and is_bathing_therapist to therapist_profile if exists
+        # Sync grade, employee_code and is_bathing_therapist to therapist_profile if exists
         if self.object.therapist_profile:
+            if self.object.therapist_grade:
+                self.object.therapist_profile.therapist_grade = self.object.therapist_grade.name
             self.object.therapist_profile.employee_code = self.object.employee_code
             self.object.therapist_profile.is_bathing_therapist = self.object.is_bathing_therapist
             self.object.therapist_profile.save()

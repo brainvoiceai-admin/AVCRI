@@ -601,3 +601,88 @@ class ContinuityMatrixDetailedReasonsTest(TestCase):
         self.assertEqual(p2_day2_cell.get('change_color'), 'blue')
         self.assertIn('preferred therapist', t_info['sub_reason_detail'].lower())
         self.assertIn(self.t_red.therapist_name, t_info['sub_reason_detail'])
+
+    def test_continuity_checks_first_day_not_previous_day(self):
+        """
+        Substitute assigned on Day 2 and retained on Day 3 must NOT become green/100%
+        on Day 3 (compared strictly against Day 1 first-day therapist), and when the
+        first-day therapist returns on Day 4 (after Day 3 substitute), Day 4 IS green/100%.
+        Also querying a later window (from_date=day3 to day4) compares against Day 1,
+        not Day 2 (the previous day before from_date).
+        """
+        day1 = date(2026, 11, 1)
+        day2 = date(2026, 11, 2)
+        day3 = date(2026, 11, 3)
+        day4 = date(2026, 11, 4)
+
+        alloc = TherapyAllocation.objects.create(
+            patient=self.patient_normal,
+            therapy_name="Abhyanga",
+            therapy_code="THP01",
+            from_date=day1,
+            to_date=day4,
+            days=4,
+            timeslot=self.slot1,
+            status="scheduled",
+        )
+
+        # Day 1 (first day): t_green
+        # Day 2 & Day 3: substitute t_red
+        # Day 4: first-day therapist t_green returns
+        day_therapists = [
+            (day1, self.t_green),
+            (day2, self.t_red),
+            (day3, self.t_red),
+            (day4, self.t_green),
+        ]
+        for d, th in day_therapists:
+            bk = Booking.objects.create(
+                allocation=alloc, date=d, timeslot=self.slot1, status="scheduled"
+            )
+            BookingAssignment.objects.create(
+                booking=bk, therapist_id=th.therapist_code, status="assigned"
+            )
+            TherapistBooking.objects.create(
+                therapist=th,
+                visit=alloc,
+                date=d,
+                time_slot=self.slot1,
+                therapy_name="Abhyanga",
+                status="BOOKED",
+            )
+
+        view_func = getattr(continuity_matrix_api, '__wrapped__', continuity_matrix_api)
+
+        # Full 4-day window: Day 3 substitute (matching Day 2 only) must NOT be green/100%;
+        # Day 4 returning first-day therapist MUST be green/100%.
+        req_full = self.rf.get(
+            f'/sheduling/scheduling/api/continuity-matrix/?from_date={day1.isoformat()}&to_date={day4.isoformat()}'
+        )
+        res_full = view_func(req_full)
+        self.assertEqual(res_full.status_code, 200)
+        row_full = json.loads(res_full.content)['rows'][0]
+
+        day3_t = row_full['cells'][day3.isoformat()]['therapists'][0]
+        self.assertNotEqual(day3_t['status'], 'green')
+        self.assertEqual(day3_t['continuity_score'], '0%')
+
+        day4_t = row_full['cells'][day4.isoformat()]['therapists'][0]
+        self.assertEqual(day4_t['status'], 'green')
+        self.assertEqual(day4_t['continuity_score'], '100%')
+
+        # Sub-range starting on Day 3: baseline must still come from Day 1 (t_green),
+        # NOT Day 2 (t_red, the previous day).
+        req_sub = self.rf.get(
+            f'/sheduling/scheduling/api/continuity-matrix/?from_date={day3.isoformat()}&to_date={day4.isoformat()}'
+        )
+        res_sub = view_func(req_sub)
+        self.assertEqual(res_sub.status_code, 200)
+        row_sub = json.loads(res_sub.content)['rows'][0]
+
+        sub_day3_t = row_sub['cells'][day3.isoformat()]['therapists'][0]
+        self.assertNotEqual(sub_day3_t['status'], 'green')
+        self.assertEqual(sub_day3_t['continuity_score'], '0%')
+
+        sub_day4_t = row_sub['cells'][day4.isoformat()]['therapists'][0]
+        self.assertEqual(sub_day4_t['status'], 'green')
+        self.assertEqual(sub_day4_t['continuity_score'], '100%')

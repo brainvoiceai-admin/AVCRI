@@ -362,7 +362,7 @@ def assign_continuity_therapists_pass1(
                 print(f"[CONTINUITY PASS1] Error fetching active preferences for patient {pid}: {e}")
 
     preferred_roster_info = None
-    roster_pids = list(filter(None, [patient_id, pat_reg_no])) if config.expand_preferred_roster_therapists else list(filter(None, [patient_id]))
+    roster_pids = list(filter(None, [patient_id, pat_reg_no]))
     for pid in roster_pids:
         try:
             from Sheduling.preferred_therapist_service import get_active_preferred_roster
@@ -372,7 +372,10 @@ def assign_continuity_therapists_pass1(
         except Exception as e:
             print(f"[CONTINUITY PASS1] Error fetching preferred roster for patient {pid}: {e}")
 
-    if preferred_roster_info:
+    has_preferred_pool = bool(preferred_roster_info and preferred_roster_info.get('therapist_codes_set'))
+    allow_preferred_mutation = bool((is_vip or has_preferred_pool) and create_bookings)
+
+    if has_preferred_pool:
         roster_set = preferred_roster_info['therapist_codes_set']
         continuity_therapists = [
             t for t in continuity_therapists if getattr(t, 'therapist_code', None) in roster_set
@@ -391,26 +394,42 @@ def assign_continuity_therapists_pass1(
 
         if needs_bath_flag:
             try:
-                from Sheduling.preferred_therapist_service import pick_bathing_therapist_from_roster
+                from Sheduling.preferred_therapist_service import pick_bathing_therapists_from_roster
+                req_bath_cnt = getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0) or 0
+                num_bath_needed = req_bath_cnt if req_bath_cnt > 0 else 1
                 if config.expand_preferred_roster_therapists:
-                    picked_bath, _ = pick_bathing_therapist_from_roster(
+                    picked_bath_list = pick_bathing_therapists_from_roster(
                         preferred_roster_info,
                         target_date,
                         slot_master,
-                        is_vip=allow_vip_mutation,
+                        count=num_bath_needed,
+                        is_vip=allow_preferred_mutation,
                         therapy_name=current_therapy_name or therapy_code,
                     )
                 else:
-                    picked_bath, _ = pick_bathing_therapist_from_roster(
-                        preferred_roster_info, target_date, slot_master
+                    picked_bath_list = pick_bathing_therapists_from_roster(
+                        preferred_roster_info,
+                        target_date,
+                        slot_master,
+                        count=num_bath_needed,
                     )
-                if picked_bath:
-                    previous_bathing_therapist = picked_bath
-                    if config.expand_preferred_roster_therapists and picked_bath in continuity_therapists:
-                        continuity_therapists.remove(picked_bath)
-                        continuity_therapists.insert(0, picked_bath)
-                    elif picked_bath not in continuity_therapists:
-                        continuity_therapists.insert(0, picked_bath)
+                if picked_bath_list:
+                    previous_bathing_therapist = picked_bath_list[0][0]
+                    insert_pos = 0
+                    for picked_bath, _ in picked_bath_list:
+                        if config.expand_preferred_roster_therapists:
+                            if picked_bath in continuity_therapists:
+                                continuity_therapists.remove(picked_bath)
+                            continuity_therapists.insert(insert_pos, picked_bath)
+                            insert_pos += 1
+                        else:
+                            if picked_bath in continuity_therapists:
+                                continuity_therapists.remove(picked_bath)
+                                continuity_therapists.insert(insert_pos, picked_bath)
+                                insert_pos += 1
+                            elif insert_pos == 0 or num_bath_needed > 1:
+                                continuity_therapists.insert(insert_pos, picked_bath)
+                                insert_pos += 1
             except Exception as e:
                 print(f"[CONTINUITY PASS1] Error resolving roster bathing therapist: {e}")
 
@@ -553,7 +572,7 @@ def assign_continuity_therapists_pass1(
 
     # Exclude Helping Therapists from Pass 1 (scheduling mode)
     if config.exclude_helping_from_continuity and continuity_therapists:
-        if preferred_roster_info:
+        if has_preferred_pool:
             roster_pool = preferred_roster_info.get('therapist_codes_set', set())
             continuity_therapists = [
                 t
@@ -622,8 +641,12 @@ def assign_continuity_therapists_pass1(
         return False
 
     def _try_vip_displace_pass1(target_t) -> bool:
-        if not allow_vip_mutation:
+        if not allow_preferred_mutation:
             return False
+        if not is_vip:
+            t_code = getattr(target_t, 'therapist_code', None)
+            if not (has_preferred_pool and t_code and t_code in preferred_roster_info.get('therapist_codes_set', set())):
+                return False
         from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
         cur_excl = set()
         if preferred_roster_info:
@@ -751,7 +774,7 @@ def assign_continuity_therapists_pass1(
 
     # Assign bathing therapist
     if needs_bath_flag and assigned_continuity:
-        if preferred_roster_info:
+        if has_preferred_pool:
             try:
                 from Sheduling.preferred_therapist_service import pick_bathing_therapist_from_roster
                 pass1_bath_excl = set()
@@ -770,7 +793,7 @@ def assign_continuity_therapists_pass1(
                     preferred_roster_info,
                     target_date,
                     slot_master,
-                    is_vip=allow_vip_mutation,
+                    is_vip=allow_preferred_mutation,
                     exclude_therapist_codes=pass1_bath_excl,
                 )
                 if picked_bath and picked_bath in assigned_continuity:
