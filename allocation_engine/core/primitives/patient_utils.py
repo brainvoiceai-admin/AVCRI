@@ -5,6 +5,8 @@ import time
 
 _THERAPY_DB_FAILED_UNTIL = 0
 _CIRCUIT_BREAKER_SECONDS = 60
+_CACHE_TTL_SECONDS = 60
+_BULK_IN_CHUNK_SIZE = 500
 _PATIENT_ACTIVE_CACHE = {}  # reg_no -> (is_active, expiry_time)
 
 
@@ -63,29 +65,31 @@ def is_patient_active(pat_reg_no):
     try:
         from MySql_Data_pull.models import Registration
         is_mocked = hasattr(Registration.objects.using, 'assert_called') or hasattr(Registration.objects, 'assert_called')
+        if not is_mocked and not pat_reg_no_str.isdigit():
+            # Registration.pat_reg_no is a BigIntegerField; non-numeric strings cannot match
+            # and must not crash or trip the circuit breaker.
+            return True
         if not is_mocked and not _can_connect_to_therapy_db():
             return True
 
-        reg = Registration.objects.using('therapy_db').filter(pat_reg_no=pat_reg_no_str).first()
-        if not reg:
-            try:
-                reg_no_int = int(pat_reg_no_str)
-                reg = Registration.objects.using('therapy_db').filter(pat_reg_no=reg_no_int).first()
-            except (ValueError, TypeError):
-                pass
+        reg = None
+        if pat_reg_no_str.isdigit():
+            reg = Registration.objects.using('therapy_db').filter(pat_reg_no=int(pat_reg_no_str)).first()
+        elif is_mocked:
+            reg = Registration.objects.using('therapy_db').filter(pat_reg_no=pat_reg_no_str).first()
         if reg:
             status = (getattr(reg, 'pat_status', None) or '').strip().upper()
             if status and status != 'Y':
                 print(f"[PATIENT STATUS] Patient {pat_reg_no_str} is INACTIVE (pat_status='{status}')")
                 if not is_mocked:
-                    _PATIENT_ACTIVE_CACHE[pat_reg_no_str] = (False, now + 60)
+                    _PATIENT_ACTIVE_CACHE[pat_reg_no_str] = (False, now + _CACHE_TTL_SECONDS)
                 return False
             if not is_mocked:
-                _PATIENT_ACTIVE_CACHE[pat_reg_no_str] = (True, now + 60)
+                _PATIENT_ACTIVE_CACHE[pat_reg_no_str] = (True, now + _CACHE_TTL_SECONDS)
             return True
         # If not found in Registration table, consider active (fail-open)
         if not is_mocked:
-            _PATIENT_ACTIVE_CACHE[pat_reg_no_str] = (True, now + 60)
+            _PATIENT_ACTIVE_CACHE[pat_reg_no_str] = (True, now + _CACHE_TTL_SECONDS)
         return True
     except Exception as e:
         print(f"[PATIENT STATUS] Error checking IP status for {pat_reg_no_str}: {e}")
@@ -95,11 +99,16 @@ def is_patient_active(pat_reg_no):
     return True
 
 
-def get_active_patient_status_map(pat_reg_nos):
+def get_active_patient_status_map(pat_reg_nos, *, bypass_cache=False, max_cache_age=None, fail_open_default=True):
     """
     Bulk-check active status for an iterable of patient registration numbers.
-    Returns dict[str, bool] mapping stripped reg_no -> True (active) / False (discharged).
-    Uses OP 5-digit rule, in-memory cache, and at most one bulk query to therapy_db.
+    Returns dict[str, bool | None] mapping stripped reg_no -> True (active),
+    False (inactive/discharged), or `fail_open_default` (default True; pass None
+    to distinguish unreachable/unverified lookups from confirmed active rows).
+
+    Uses OP 5-digit rule, in-memory cache (respecting bypass_cache / max_cache_age),
+    and chunked integer-safe queries to therapy_db so non-numeric reg_nos or large
+    batches never crash the query or poison the circuit breaker.
     """
     global _THERAPY_DB_FAILED_UNTIL
     results = {}
@@ -116,10 +125,12 @@ def get_active_patient_status_map(pat_reg_nos):
         if len(digits) == 5:
             results[reg_str] = True
             continue
-        cached = _PATIENT_ACTIVE_CACHE.get(reg_str)
-        if cached and now < cached[1]:
-            results[reg_str] = cached[0]
-            continue
+        if not bypass_cache:
+            cached = _PATIENT_ACTIVE_CACHE.get(reg_str)
+            if cached and now < cached[1]:
+                if max_cache_age is None or (now - (cached[1] - _CACHE_TTL_SECONDS)) <= max_cache_age:
+                    results[reg_str] = cached[0]
+                    continue
         pending.append(reg_str)
 
     if not pending:
@@ -130,37 +141,50 @@ def get_active_patient_status_map(pat_reg_nos):
         is_mocked = hasattr(Registration.objects.using, 'assert_called') or hasattr(Registration.objects, 'assert_called')
         if not is_mocked and not _can_connect_to_therapy_db():
             for reg_str in pending:
-                results[reg_str] = True
+                results[reg_str] = fail_open_default
             return results
 
         lookup_keys = []
+        seen_keys = set()
         for reg_str in pending:
-            lookup_keys.append(reg_str)
             if reg_str.isdigit():
-                lookup_keys.append(int(reg_str))
+                k = int(reg_str)
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    lookup_keys.append(k)
+            elif is_mocked and reg_str not in seen_keys:
+                seen_keys.add(reg_str)
+                lookup_keys.append(reg_str)
 
         status_by_key = {}
-        qs = Registration.objects.using('therapy_db').filter(pat_reg_no__in=lookup_keys)
-        for row in qs.values('pat_reg_no', 'pat_status'):
-            key = str(row.get('pat_reg_no', '')).strip()
-            status = (row.get('pat_status') or '').strip().upper()
-            if key:
-                status_by_key[key] = status
+        for i in range(0, len(lookup_keys), _BULK_IN_CHUNK_SIZE):
+            chunk = lookup_keys[i:i + _BULK_IN_CHUNK_SIZE]
+            qs = Registration.objects.using('therapy_db').filter(pat_reg_no__in=chunk)
+            for row in qs.values('pat_reg_no', 'pat_status'):
+                key = str(row.get('pat_reg_no', '')).strip()
+                status = (row.get('pat_status') or '').strip().upper()
+                if key:
+                    status_by_key[key] = status
 
         for reg_str in pending:
             status = status_by_key.get(reg_str)
             if status is None and reg_str.isdigit():
                 status = status_by_key.get(str(int(reg_str)))
-            is_act = not (status and status != 'Y')
-            results[reg_str] = is_act
-            if not is_mocked:
-                _PATIENT_ACTIVE_CACHE[reg_str] = (is_act, now + 60)
+            if status is None:
+                results[reg_str] = fail_open_default
+                if not is_mocked and fail_open_default is not None:
+                    _PATIENT_ACTIVE_CACHE[reg_str] = (bool(fail_open_default), now + _CACHE_TTL_SECONDS)
+            else:
+                is_act = not (status and status != 'Y')
+                results[reg_str] = is_act
+                if not is_mocked:
+                    _PATIENT_ACTIVE_CACHE[reg_str] = (is_act, now + _CACHE_TTL_SECONDS)
         return results
     except Exception as e:
         print(f"[PATIENT STATUS] Bulk active check error: {e}")
         _THERAPY_DB_FAILED_UNTIL = now + _CIRCUIT_BREAKER_SECONDS
         for reg_str in pending:
-            results[reg_str] = True
+            results[reg_str] = fail_open_default
         return results
 
 

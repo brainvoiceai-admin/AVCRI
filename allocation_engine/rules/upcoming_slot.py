@@ -18,6 +18,10 @@ PAST_SLOT_ERROR_MESSAGE = (
     "Cannot reschedule into an already finished or past time slot. "
     "Please select an upcoming time slot."
 )
+PAST_SOURCE_BOOKING_ERROR_MESSAGE = (
+    "Cannot emergency-reschedule a treatment on a past date or an already-finished time slot. "
+    "Only upcoming treatments can be rescheduled."
+)
 
 
 def get_local_now():

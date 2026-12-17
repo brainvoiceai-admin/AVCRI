@@ -141,9 +141,9 @@
     }
 
     async function fetchTherapistRequiredBySlot(dateIso) {
-      // Dedicated lightweight backend summary covering all active demand for the date:
-      // draft, scheduled, failed (pending reschedule), in_progress, and completed.
-      // Never swallows permission/server errors into fake 0 counts.
+      // Dedicated lightweight backend summary covering unallocated demand for the date:
+      // draft (not yet scheduled) and failed (pending reschedule).
+      // Already-scheduled/completed bookings return 0 required; never swallows errors into fake 0s.
       const url = `/sheduling/therapist-availability/api/required-summary/?date=${encodeURIComponent(dateIso)}`;
       const json = await fetchJsonWithTimeout(url, 30000);
       if (!json || !json.success) {

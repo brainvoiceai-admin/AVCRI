@@ -35,6 +35,7 @@ from Sheduling.models import Booking, BookingAssignment, PatientSnapshot, Therap
 from Sheduling.views import (
     patient_emergency_afternoon_slots_api,
     patient_emergency_confirm_reschedule_api,
+    patient_emergency_filter_treatments_api,
     reschedule_options_api,
     reschedule_therapy_api,
 )
@@ -42,6 +43,7 @@ from Sheduling.views import (
 IST = ZoneInfo("Asia/Kolkata")
 SIM_TODAY = date(2099, 12, 17)
 SIM_NOW_1048 = datetime(2099, 12, 17, 10, 48, 0, tzinfo=IST)
+SIM_NOW_1352 = datetime(2099, 12, 17, 13, 52, 0, tzinfo=IST)
 SIM_TOMORROW = SIM_TODAY + timedelta(days=1)
 SIM_YESTERDAY = SIM_TODAY - timedelta(days=1)
 
@@ -422,3 +424,169 @@ class TestRescheduleUpcomingSlotsOnly(TestCase):
             self.assertIn(self.slot_0630.id, returned_ids)
             self.assertIn(self.slot_0830.id, returned_ids)
             self.assertIn(self.slot_1000.id, returned_ids)
+
+    def _create_scheduled_booking(self, target_date, slot, room):
+        alloc = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=self.therapy.therapy_code,
+            therapy_name=self.therapy.therapy_name,
+            from_date=target_date,
+            to_date=target_date,
+            days=1,
+            timeslot=slot,
+            room=room,
+            status="allocated",
+        )
+        booking = Booking.objects.create(
+            allocation=alloc,
+            date=target_date,
+            timeslot=slot,
+            room=room,
+            status="scheduled",
+        )
+        BookingAssignment.objects.create(
+            booking=booking,
+            therapist=self.th_sr,
+            booking_date=target_date,
+            booking_timeslot=slot,
+            status="assigned",
+        )
+        TherapistBooking.objects.create(
+            therapist=self.tm_sr,
+            date=target_date,
+            time_slot=slot,
+            visit=alloc,
+            status="BOOKED",
+        )
+        RoomBooking.objects.create(
+            room=room,
+            date=target_date,
+            time_slot=slot,
+            patient_id=self.patient.id,
+            visit=booking,
+            status="BOOKED",
+        )
+        return booking
+
+    def test_patient_emergency_disables_and_blocks_finished_source_slots_and_past_dates(self):
+        """
+        Patient Emergency Reschedule must:
+        1. On today at 1:52 PM: mark finished 10:00 AM & 11:30 AM bookings as can_reschedule=False
+           and upcoming 2:30 PM booking as can_reschedule=True (ordered first).
+        2. On a past date (yesterday): return is_past_date=True and mark every booking can_reschedule=False.
+        3. Reject afternoon-slots preview & confirm-reschedule (HTTP 400) for finished source bookings
+           on today AND for any booking on a past date.
+        4. On tomorrow (future date): return is_past_date=False and mark morning 6:30 AM as can_reschedule=True.
+        """
+        bk_finished_1000 = self._create_scheduled_booking(SIM_TODAY, self.slot_1000, self.room1)
+        bk_finished_1130 = self._create_scheduled_booking(SIM_TODAY, self.slot_1130, self.room1)
+        bk_upcoming_1430 = self._create_scheduled_booking(SIM_TODAY, self.slot_1430, self.room1)
+        bk_yesterday_1730 = self._create_scheduled_booking(SIM_YESTERDAY, self.slot_1730, self.room1)
+        bk_tomorrow_0630 = self._create_scheduled_booking(SIM_TOMORROW, self.slot_0630, self.room1)
+
+        with patch("allocation_engine.rules.upcoming_slot.get_local_now", return_value=SIM_NOW_1352):
+            # 1. Filter treatments on today at 1:52 PM
+            req_today = self.rf.get(
+                f"/sheduling/scheduling/api/patient-emergency-filter-treatments/?date={SIM_TODAY.isoformat()}"
+            )
+            req_today.user = self.admin
+            resp_today = patient_emergency_filter_treatments_api(req_today)
+            self.assertEqual(resp_today.status_code, 200)
+            today_data = json.loads(resp_today.content)
+
+            self.assertTrue(today_data["success"])
+            self.assertFalse(today_data["is_past_date"])
+            self.assertEqual(today_data["today"], SIM_TODAY.isoformat())
+            self.assertEqual(today_data["upcoming_count"], 1)
+            self.assertEqual(today_data["finished_count"], 2)
+
+            by_id = {t["booking_id"]: t for t in today_data["treatments"]}
+            self.assertTrue(by_id[bk_upcoming_1430.id]["can_reschedule"])
+            self.assertTrue(by_id[bk_upcoming_1430.id]["is_upcoming"])
+            self.assertEqual(by_id[bk_upcoming_1430.id]["disabled_reason"], "")
+
+            self.assertFalse(by_id[bk_finished_1000.id]["can_reschedule"])
+            self.assertFalse(by_id[bk_finished_1000.id]["is_upcoming"])
+            self.assertIn("finished", by_id[bk_finished_1000.id]["disabled_reason"].lower())
+
+            self.assertFalse(by_id[bk_finished_1130.id]["can_reschedule"])
+            self.assertFalse(by_id[bk_finished_1130.id]["is_upcoming"])
+
+            # Upcoming treatment sorted ahead of finished treatments
+            self.assertEqual(today_data["treatments"][0]["booking_id"], bk_upcoming_1430.id)
+
+            # 2. Filter treatments on past date (yesterday)
+            req_past = self.rf.get(
+                f"/sheduling/scheduling/api/patient-emergency-filter-treatments/?date={SIM_YESTERDAY.isoformat()}"
+            )
+            req_past.user = self.admin
+            resp_past = patient_emergency_filter_treatments_api(req_past)
+            self.assertEqual(resp_past.status_code, 200)
+            past_data = json.loads(resp_past.content)
+
+            self.assertTrue(past_data["is_past_date"])
+            self.assertEqual(past_data["upcoming_count"], 0)
+            self.assertEqual(past_data["finished_count"], 1)
+            self.assertFalse(past_data["treatments"][0]["can_reschedule"])
+            self.assertIn("passed", past_data["treatments"][0]["disabled_reason"].lower())
+
+            # 3a. Preview slots & confirm-reschedule blocked for finished 10:00 AM booking today
+            req_fin_slots = self.rf.get(
+                f"/sheduling/scheduling/api/patient-emergency-afternoon-slots/?booking_id={bk_finished_1000.id}"
+            )
+            req_fin_slots.user = self.admin
+            resp_fin_slots = patient_emergency_afternoon_slots_api(req_fin_slots)
+            self.assertEqual(resp_fin_slots.status_code, 400)
+            self.assertIn("upcoming", json.loads(resp_fin_slots.content).get("error", "").lower())
+
+            req_fin_confirm = self.rf.post(
+                "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+                data=json.dumps({
+                    "booking_id": bk_finished_1000.id,
+                    "target_slot_id": self.slot_1600.id,
+                    "reason": "Late attempt on finished slot",
+                }),
+                content_type="application/json",
+            )
+            req_fin_confirm.user = self.admin
+            resp_fin_confirm = patient_emergency_confirm_reschedule_api(req_fin_confirm)
+            self.assertEqual(resp_fin_confirm.status_code, 400)
+            bk_finished_1000.refresh_from_db()
+            self.assertEqual(bk_finished_1000.timeslot_id, self.slot_1000.id)
+
+            # 3b. Preview slots & confirm-reschedule blocked for past-date (yesterday) booking
+            req_past_slots = self.rf.get(
+                f"/sheduling/scheduling/api/patient-emergency-afternoon-slots/?booking_id={bk_yesterday_1730.id}"
+            )
+            req_past_slots.user = self.admin
+            resp_past_slots = patient_emergency_afternoon_slots_api(req_past_slots)
+            self.assertEqual(resp_past_slots.status_code, 400)
+
+            req_past_confirm = self.rf.post(
+                "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+                data=json.dumps({
+                    "booking_id": bk_yesterday_1730.id,
+                    "target_slot_id": self.slot_1600.id,
+                    "reason": "Attempt on past date",
+                }),
+                content_type="application/json",
+            )
+            req_past_confirm.user = self.admin
+            resp_past_confirm = patient_emergency_confirm_reschedule_api(req_past_confirm)
+            self.assertEqual(resp_past_confirm.status_code, 400)
+            bk_yesterday_1730.refresh_from_db()
+            self.assertEqual(bk_yesterday_1730.timeslot_id, self.slot_1730.id)
+
+            # 4. Future date (tomorrow) allows 6:30 AM booking
+            req_tmrw = self.rf.get(
+                f"/sheduling/scheduling/api/patient-emergency-filter-treatments/?date={SIM_TOMORROW.isoformat()}"
+            )
+            req_tmrw.user = self.admin
+            resp_tmrw = patient_emergency_filter_treatments_api(req_tmrw)
+            self.assertEqual(resp_tmrw.status_code, 200)
+            tmrw_data = json.loads(resp_tmrw.content)
+            self.assertFalse(tmrw_data["is_past_date"])
+            self.assertEqual(tmrw_data["upcoming_count"], 1)
+            self.assertTrue(
+                next(t for t in tmrw_data["treatments"] if t["booking_id"] == bk_tomorrow_0630.id)["can_reschedule"]
+            )
