@@ -20,6 +20,11 @@ from allocation_engine.core.primitives.therapy_catalog import (
     therapy_needs_room,
 )
 from allocation_engine.rescheduling.slot_attempter import attempt_allocate_slot
+from allocation_engine.rules.upcoming_slot import (
+    PAST_SLOT_RESCHEDULE_REASON,
+    filter_upcoming_slot_values,
+    is_slot_upcoming_for_reschedule,
+)
 
 
 def preview_continuity_for_booking(booking, allocation, target_date):
@@ -111,6 +116,7 @@ def compute_reschedule_options_preview(allocation, booking, target_date):
         exclude_allocation_id=getattr(allocation, 'id', None),
         exclude_booking_id=getattr(booking, 'id', None) if booking else None,
     )
+    allowed_slot_values = filter_upcoming_slot_values(target_date, allowed_slot_values)
 
     continuity_codes, p1_res = preview_continuity_for_booking(booking, allocation, target_date)
     registered_context = {
@@ -124,18 +130,25 @@ def compute_reschedule_options_preview(allocation, booking, target_date):
 
     registered_with_helping = None
     if canonical_reg_slot:
-        task, ok, reason = preview_slot_reschedule(
-            allocation,
-            booking,
-            target_date,
-            canonical_reg_slot,
-            therapy_req=therapy_req,
-            needs_room_flag=needs_room_flag,
-            needs_bath_flag=needs_bath_flag,
-            last_allocation=registered_context,
-            allow_helping_fallback=True,
-        )
-        registered_with_helping = {'available': ok, 'task': task, 'reason': reason}
+        if not is_slot_upcoming_for_reschedule(target_date, canonical_reg_slot):
+            registered_with_helping = {
+                'available': False,
+                'task': None,
+                'reason': PAST_SLOT_RESCHEDULE_REASON,
+            }
+        else:
+            task, ok, reason = preview_slot_reschedule(
+                allocation,
+                booking,
+                target_date,
+                canonical_reg_slot,
+                therapy_req=therapy_req,
+                needs_room_flag=needs_room_flag,
+                needs_bath_flag=needs_bath_flag,
+                last_allocation=registered_context,
+                allow_helping_fallback=True,
+            )
+            registered_with_helping = {'available': ok, 'task': task, 'reason': reason}
 
     available_slots = []
     for slot_val in allowed_slot_values:

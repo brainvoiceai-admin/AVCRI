@@ -1590,15 +1590,15 @@
                                     <div style="flex: 1;">
                                         <div class="reschedule-option-title">Select Available Time Slot</div>
                                         <div class="reschedule-option-desc">
-                                            Choose from slots where both room and required therapists are available.
+                                            Choose from upcoming slots where both room and required therapists are available.
                                         </div>
                                         
                                         <!-- Available Slots Dropdown -->
                                         <select id="availableSlotsDropdown" class="form-control" onchange="onAvailableSlotDropdownChange(event)">
-                                            <option value="">-- Select Time Slot --</option>
+                                            <option value="">-- Select Upcoming Time Slot --</option>
                                         </select>
                                         <div id="noAvailableSlotsMsg" style="display: none;">
-                                            No alternate time slots found with both room and therapists available.
+                                            No upcoming alternate time slots found with both room and therapists available.
                                         </div>
                                     </div>
                                 </label>
@@ -1618,7 +1618,7 @@
                                         </div>
 
                                         <div id="noGradeSwapOptionsMsg" style="display: none;">
-                                            No eligible time slots found with a free Senior therapist or a valid multi-Senior swap.
+                                            No upcoming eligible time slots found with a free Senior therapist or a valid multi-Senior swap.
                                         </div>
                                         <div id="gradeSwapSlotDiagnosticBanner" class="grade-swap-info-banner" style="display: none; margin-top: 8px;"></div>
 
@@ -2116,7 +2116,7 @@
                             <div style="font-size: 14px; font-weight: 700; color: #1e293b; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between;">
                                 <div style="display: flex; align-items: center; gap: 8px;">
                                     <i class="fas fa-clock" style="color: #e11d48;"></i>
-                                    <span>Available Remaining Time Slots:</span>
+                                    <span>Available Upcoming Time Slots:</span>
                                 </div>
                                 <span style="font-size: 12px; font-weight: normal; color: #64748b;">
                                     <i class="fas fa-star" style="color: #10b981;"></i> Highlighted slots preserve the maximum number of the patient's original therapists.
@@ -3833,7 +3833,7 @@
             if (!slots.length) {
                 container.innerHTML = `
                     <div style="grid-column: 1/-1; padding: 30px; text-align: center; color: #64748b; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px;">
-                        No eligible remaining slots found in system configuration.
+                        No upcoming eligible time slots remaining for this date.
                     </div>
                 `;
                 return;

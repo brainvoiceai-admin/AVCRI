@@ -298,7 +298,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 })
                 continue
             # No preferred -> use automatic slot allocation immediately (do not fail early)
-            # Prepare allowed slots for this patient (OP/IP aware)
+            # Prepare allowed slots for this patient (OP/IP aware) and restrict to upcoming slots only
+            from allocation_engine.rules.upcoming_slot import filter_upcoming_slot_values
             therapy_req = therapist_requirements(allocation)
             allowed_slot_values = get_allowed_slot_values(
                 patient_type,
@@ -311,6 +312,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 exclude_booking_id=booking_id,
                 exclude_allocation_id=therapy_allocation_id,
             )
+            allowed_slot_values = filter_upcoming_slot_values(target_date, allowed_slot_values)
             allocated_here = False
             
             # TIER 1: Try slots WITH continuity (if continuity exists)
@@ -434,6 +436,20 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         needs_room_flag = therapy_needs_room(allocation)
         needs_bath_flag = therapy_needs_bath(allocation)
 
+        # UPCOMING-SLOT RESTRICTION: Never reschedule into an already-finished or past time slot
+        if canonical_pref:
+            from allocation_engine.rules.upcoming_slot import (
+                PAST_SLOT_RESCHEDULE_REASON,
+                is_slot_upcoming_for_reschedule,
+            )
+            if not is_slot_upcoming_for_reschedule(target_date, canonical_pref):
+                print(
+                    f"[SLOT RESTRICTION] Preferred slot {canonical_pref} on {target_date} has already finished. "
+                    "Rejecting past slot."
+                )
+                canonical_pref = None
+                preferred_rejected_reason = PAST_SLOT_RESCHEDULE_REASON
+
         # HARD TREATMENT RESTRICTION: Check if preferred slot is in a session where patient already has a hard treatment
         if canonical_pref and is_hard_treatment(
             allocation,
@@ -522,6 +538,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 "hard_treatment_same_session_conflict",
                 "lepam_restricted_slot",
                 "lepam_cannot_use_0630_slot",
+                "past_slot_not_allowed",
             }
             # Always try alternate slots if preferred slot failed (unless it's a critical error that won't be fixed by slot change)
             # This ensures we try other slots when room/therapist/patient conflicts occur
@@ -542,7 +559,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 print(f"[DEBUG Reschedule] Preferred slot failed with no reason. Will try alternate slots as fallback.")
             
             if should_try_fallback:
-                # attempt other allowed slots (OP/IP aware)
+                # attempt other allowed slots (OP/IP aware), restricted to upcoming slots only
+                from allocation_engine.rules.upcoming_slot import filter_upcoming_slot_values
                 allowed_slot_values = get_allowed_slot_values(
                     patient_type,
                     therapy_req.get("therapy_category"),
@@ -554,6 +572,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     exclude_booking_id=booking_id,
                     exclude_allocation_id=therapy_allocation_id,
                 )
+                allowed_slot_values = filter_upcoming_slot_values(target_date, allowed_slot_values)
                 print(f"[DEBUG Reschedule] Allowed slot values for patient_type={patient_type}, category={therapy_req.get('therapy_category')}: {allowed_slot_values}")
                 
                 # remove preferred if present
