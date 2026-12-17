@@ -8843,6 +8843,17 @@ def therapy_change_log_api(request):
 # EMERGENCY THERAPIST RESCHEDULING & SCHEDULING AUDIT LOGS
 # =============================================================================
 
+def _validate_emergency_not_past_date(target_date):
+    """Reject emergency rescheduling queries/mutations for dates before local today."""
+    if target_date and target_date < timezone.localdate():
+        return JsonResponse({
+            'success': False,
+            'error': 'Emergency rescheduling is not allowed for past dates. Only today and future dates can be changed.',
+            'treatments': [],
+        }, status=400)
+    return None
+
+
 @csrf_exempt
 @api_access_required
 def emergency_filter_treatments_api(request):
@@ -8873,6 +8884,10 @@ def emergency_filter_treatments_api(request):
                 filter_date = timezone.localdate()
         else:
             filter_date = timezone.localdate()
+
+        past_err = _validate_emergency_not_past_date(filter_date)
+        if past_err:
+            return past_err
 
         therapist_filter = (request.GET.get('therapist') or '').strip().lower()
         patient_filter = (request.GET.get('patient') or '').strip().lower()
@@ -8970,6 +8985,8 @@ def emergency_filter_treatments_api(request):
                 if (room_filter not in (room_no or '').lower()) and (room_filter not in (pat_room or '').lower()):
                     continue
 
+            slot_time_obj = getattr(b.timeslot, 'slot_time', None) if b.timeslot else None
+            slot_number_val = getattr(b.timeslot, 'slot_number', None) if b.timeslot else None
             treatments_list.append({
                 'booking_id': b.id,
                 'allocation_id': alloc.id,
@@ -8981,14 +8998,19 @@ def emergency_filter_treatments_api(request):
                 'therapy_name': alloc.therapy_name,
                 'therapy_code': alloc.therapy_code or '',
                 'date': b.date.isoformat(),
-                'timeslot': b.timeslot.slot_time.strftime('%I:%M %p') if b.timeslot else '—',
+                'timeslot': slot_time_obj.strftime('%I:%M %p') if slot_time_obj else '—',
                 'timeslot_id': b.timeslot_id,
+                '_sort_time': slot_time_obj.strftime('%H:%M:%S') if slot_time_obj else '99:99:99',
+                '_sort_slot_no': slot_number_val if slot_number_val is not None else 9999,
                 'room_no': room_no or '—',
                 'therapists': assigned_list,
             })
 
-        # Sort chronologically by timeslot, then patient name
-        treatments_list.sort(key=lambda x: (x.get('timeslot', ''), x.get('patient_name', '')))
+        # Sort chronologically from earliest slot (e.g., 06:30 AM) onward, then patient name
+        treatments_list.sort(key=lambda x: (x.get('_sort_time', '99:99:99'), x.get('_sort_slot_no', 9999), (x.get('patient_name') or '').lower()))
+        for item in treatments_list:
+            item.pop('_sort_time', None)
+            item.pop('_sort_slot_no', None)
 
         return JsonResponse({
             'success': True,
@@ -9081,6 +9103,13 @@ def emergency_available_therapists_api(request):
             booking = Booking.objects.select_related('allocation', 'allocation__patient', 'timeslot', 'room').get(id=booking_id)
         except Booking.DoesNotExist:
             return JsonResponse({'error': 'Booking not found'}, status=404)
+
+        past_err = _validate_emergency_not_past_date(booking.date)
+        if past_err:
+            return past_err
+
+        if not booking.timeslot:
+            return JsonResponse({'error': 'Booking does not have an assigned time slot'}, status=400)
 
         alloc = booking.allocation
         pat = alloc.patient if alloc else None
@@ -9263,6 +9292,10 @@ def emergency_replace_therapist_api(request):
                 ).get(id=booking_id)
             except Booking.DoesNotExist:
                 return JsonResponse({'error': 'Booking not found'}, status=404)
+
+            past_err = _validate_emergency_not_past_date(booking.date)
+            if past_err:
+                return past_err
 
             alloc = booking.allocation
             pat = alloc.patient if alloc else None
@@ -10052,6 +10085,10 @@ def patient_emergency_filter_treatments_api(request):
         else:
             filter_date = timezone.localdate()
 
+        past_err = _validate_emergency_not_past_date(filter_date)
+        if past_err:
+            return past_err
+
         patient_filter = (request.GET.get('patient') or '').strip().lower()
         room_filter = (request.GET.get('room') or '').strip().lower()
         only_morning = request.GET.get('only_morning', 'false').lower() in ['true', '1', 'yes']
@@ -10144,6 +10181,8 @@ def patient_emergency_filter_treatments_api(request):
                 except Exception:
                     slot_str = str(b.timeslot.slot_time)
 
+            slot_time_obj = b.timeslot.slot_time if b.timeslot else None
+            slot_number_val = getattr(b.timeslot, 'slot_number', None) if b.timeslot else None
             treatments_list.append({
                 'booking_id': b.id,
                 'allocation_id': alloc.id,
@@ -10154,6 +10193,8 @@ def patient_emergency_filter_treatments_api(request):
                 'therapy_code': alloc.therapy_code or '',
                 'slot_time': slot_str,
                 'slot_id': b.timeslot.id if b.timeslot else None,
+                '_sort_time': slot_time_obj.strftime('%H:%M:%S') if slot_time_obj else '99:99:99',
+                '_sort_slot_no': slot_number_val if slot_number_val is not None else 9999,
                 'is_morning': is_morning,
                 'session_name': 'Morning' if is_morning else 'Afternoon',
                 'treatment_room': t_room_no or '—',
@@ -10161,6 +10202,11 @@ def patient_emergency_filter_treatments_api(request):
                 'bathing_count': getattr(b, 'bathing_therapists_count', 0) or getattr(alloc, 'bathing_therapists_count', 0) or 0,
                 'is_wheelchair': getattr(b, 'is_wheelchair', False) or getattr(alloc, 'is_wheelchair', False),
             })
+
+        treatments_list.sort(key=lambda x: (x.get('_sort_time', '99:99:99'), x.get('_sort_slot_no', 9999), (x.get('patient_name') or '').lower()))
+        for item in treatments_list:
+            item.pop('_sort_time', None)
+            item.pop('_sort_slot_no', None)
 
         return JsonResponse({
             'success': True,
@@ -10211,6 +10257,10 @@ def patient_emergency_afternoon_slots_api(request):
 
         if not booking:
             return JsonResponse({'error': 'Booking not found'}, status=404)
+
+        past_err = _validate_emergency_not_past_date(booking.date)
+        if past_err:
+            return past_err
 
         if not booking.timeslot:
             return JsonResponse({'error': 'Booking does not have an assigned time slot'}, status=400)
@@ -10534,6 +10584,10 @@ def patient_emergency_confirm_reschedule_api(request):
 
         if not booking:
             return JsonResponse({'error': 'Booking not found'}, status=404)
+
+        past_err = _validate_emergency_not_past_date(booking.date)
+        if past_err:
+            return past_err
 
         if not booking.timeslot:
             return JsonResponse({'error': 'Booking does not have an original timeslot'}, status=400)

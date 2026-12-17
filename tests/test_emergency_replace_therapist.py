@@ -16,7 +16,14 @@ from django.contrib.auth import get_user_model
 from masters.models import SlotMaster, TherapistGrade, TherapistMaster, TherapyMaster
 from Patient.models import TreatmentRoom, RoomName, TherapistBooking, Therapist as PatientTherapist
 from Sheduling.models import PatientSnapshot, TherapyAllocation, Booking, BookingAssignment, SchedulingAuditLog
-from Sheduling.views import emergency_replace_therapist_api
+from Sheduling.views import (
+    emergency_available_therapists_api,
+    emergency_filter_treatments_api,
+    emergency_replace_therapist_api,
+    patient_emergency_afternoon_slots_api,
+    patient_emergency_confirm_reschedule_api,
+    patient_emergency_filter_treatments_api,
+)
 
 User = get_user_model()
 TEST_DATE = date(2099, 12, 2)
@@ -203,3 +210,127 @@ class EmergencyReplaceTherapistTests(TestCase):
                 therapist=self.th_a, date=TEST_DATE, time_slot=self.slot_0830, status="BOOKED"
             ).exists()
         )
+
+    def test_emergency_filter_treatments_orders_slots_from_0630_chronologically(self):
+        slot_0630, _ = SlotMaster.objects.get_or_create(
+            slot_number=11, slot_time=time(6, 30), defaults={"is_active": True}
+        )
+        slot_1430, _ = SlotMaster.objects.get_or_create(
+            slot_number=12, slot_time=time(14, 30), defaults={"is_active": True}
+        )
+        alloc_early = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=self.therapy.therapy_code,
+            therapy_name=self.therapy.therapy_name,
+            from_date=TEST_DATE,
+            to_date=TEST_DATE,
+            days=1,
+            timeslot=slot_0630,
+            status="allocated",
+        )
+        bk_0630 = Booking.objects.create(
+            allocation=alloc_early,
+            date=TEST_DATE,
+            timeslot=slot_0630,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy.therapy_name,
+        )
+        BookingAssignment.objects.create(
+            booking=bk_0630, therapist_id=self.th_a.therapist_code, role="Senior Therapist", status="assigned"
+        )
+        alloc_pm = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=self.therapy.therapy_code,
+            therapy_name=self.therapy.therapy_name,
+            from_date=TEST_DATE,
+            to_date=TEST_DATE,
+            days=1,
+            timeslot=slot_1430,
+            status="allocated",
+        )
+        bk_1430 = Booking.objects.create(
+            allocation=alloc_pm,
+            date=TEST_DATE,
+            timeslot=slot_1430,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy.therapy_name,
+        )
+        BookingAssignment.objects.create(
+            booking=bk_1430, therapist_id=self.th_b.therapist_code, role="Senior Therapist", status="assigned"
+        )
+
+        req = self.rf.get(f"/sheduling/scheduling/api/emergency-filter-treatments/?date={TEST_DATE.isoformat()}")
+        req.user = self.user
+        resp = emergency_filter_treatments_api(req)
+        self.assertEqual(resp.status_code, 200)
+        slots = [t["timeslot"] for t in json.loads(resp.content)["treatments"]]
+        self.assertEqual(slots, ["06:30 AM", "08:30 AM", "02:30 PM"])
+
+    def test_emergency_rescheduling_rejects_past_dates(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        yesterday = timezone.localdate() - timedelta(days=1)
+        past_alloc = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=self.therapy.therapy_code,
+            therapy_name=self.therapy.therapy_name,
+            from_date=yesterday,
+            to_date=yesterday,
+            days=1,
+            timeslot=self.slot_0830,
+            status="allocated",
+        )
+        past_bk = Booking.objects.create(
+            allocation=past_alloc,
+            date=yesterday,
+            timeslot=self.slot_0830,
+            status="scheduled",
+            snapshot_therapy_name=self.therapy.therapy_name,
+        )
+        BookingAssignment.objects.create(
+            booking=past_bk, therapist_id=self.th_a.therapist_code, role="Senior Therapist", status="assigned"
+        )
+
+        for view_fn, req in (
+            (emergency_filter_treatments_api, self.rf.get(f"/sheduling/scheduling/api/emergency-filter-treatments/?date={yesterday.isoformat()}")),
+            (emergency_available_therapists_api, self.rf.get(f"/sheduling/scheduling/api/emergency-available-therapists/?booking_id={past_bk.id}")),
+            (
+                emergency_replace_therapist_api,
+                self.rf.post(
+                    "/sheduling/scheduling/api/emergency-replace-therapist/",
+                    data=json.dumps({
+                        "action_type": "replace",
+                        "booking_id": past_bk.id,
+                        "replaced_therapist_code": self.th_a.therapist_code,
+                        "replacement_therapist_code": self.th_c.therapist_code,
+                        "reason": "Past test",
+                    }),
+                    content_type="application/json",
+                ),
+            ),
+            (patient_emergency_filter_treatments_api, self.rf.get(f"/sheduling/scheduling/api/patient-emergency-filter-treatments/?date={yesterday.isoformat()}")),
+            (patient_emergency_afternoon_slots_api, self.rf.get(f"/sheduling/scheduling/api/patient-emergency-afternoon-slots/?booking_id={past_bk.id}")),
+            (
+                patient_emergency_confirm_reschedule_api,
+                self.rf.post(
+                    "/sheduling/scheduling/api/patient-emergency-confirm/",
+                    data=json.dumps({"booking_id": past_bk.id, "target_slot_id": self.slot_0830.id}),
+                    content_type="application/json",
+                ),
+            ),
+        ):
+            req.user = self.user
+            res = view_fn(req)
+            self.assertEqual(res.status_code, 400, f"{view_fn.__name__} did not reject past date")
+            self.assertIn("past dates", json.loads(res.content).get("error", "").lower())
+
+    def test_scheduled_header_has_equal_sized_four_action_buttons(self):
+        from pathlib import Path
+
+        html = Path("templates/dashboards/scheduling/scheduling.html").read_text(encoding="utf-8")
+        self.assertIn("grid-template-columns: repeat(4, minmax(200px, 1fr))", html)
+        self.assertIn("Therapist Rescheduling", html)
+        self.assertIn("Patient Rescheduling", html)
+        self.assertIn("Export to Excel", html)
+        self.assertIn("Print to PDF", html)

@@ -524,3 +524,137 @@ class MasterFiltersAndPaginationStateTests(TestCase):
             list(therapist.on_call_slots.values_list("id", flat=True)),
             [slot_0630.id],
         )
+
+    def test_on_call_therapist_requires_grade_and_gender_and_enters_scheduling(self):
+        from datetime import date, time
+        from masters.models import SlotMaster, TherapistGrade, TherapistMaster, TherapyMaster
+        from Patient.models import RoomName, TreatmentRoom
+        from Sheduling.models import Booking, BookingAssignment, PatientSnapshot, TherapyAllocation
+        from allocation_engine.scheduling.bulk_allocator import bulk_allocate_for_date
+
+        grade_senior = TherapistGrade.objects.create(
+            name="Senior Therapist", display_order=1, is_active=True
+        )
+
+        # GET on-call creation form must enforce HTML required on grade and gender
+        import re
+        get_resp = self.client.get(reverse("therapist_master_add") + "?on_call=1")
+        self.assertEqual(get_resp.status_code, 200)
+        form_html = get_resp.content.decode("utf-8")
+        grade_tag = re.search(r'<select[^>]*id="id_therapist_grade"[^>]*>', form_html)
+        gender_tag = re.search(r'<select[^>]*id="id_therapist_gender"[^>]*>', form_html)
+        self.assertIsNotNone(grade_tag)
+        self.assertIsNotNone(gender_tag)
+        self.assertIn("required", grade_tag.group(0))
+        self.assertIn("required", gender_tag.group(0))
+
+        # POST without therapist_grade must fail validation and NOT create TherapistMaster
+        missing_grade_resp = self.client.post(
+            reverse("therapist_master_add") + "?on_call=1",
+            {
+                "therapist_name": "On Call Missing Grade",
+                "therapist_grade": "",
+                "therapist_gender": "Female",
+                "employee_code": "",
+                "is_on_call": "on",
+                "on_call_status": "on",
+                "is_active": "on",
+            },
+        )
+        self.assertEqual(missing_grade_resp.status_code, 200)
+        self.assertFalse(
+            TherapistMaster.objects.filter(therapist_name="On Call Missing Grade").exists()
+        )
+        self.assertIn("Therapist grade is required for scheduling.", missing_grade_resp.content.decode("utf-8"))
+
+        # POST without therapist_gender must also fail validation
+        missing_gender_resp = self.client.post(
+            reverse("therapist_master_add") + "?on_call=1",
+            {
+                "therapist_name": "On Call Missing Gender",
+                "therapist_grade": str(grade_senior.pk),
+                "therapist_gender": "",
+                "employee_code": "",
+                "is_on_call": "on",
+                "on_call_status": "on",
+                "is_active": "on",
+            },
+        )
+        self.assertEqual(missing_gender_resp.status_code, 200)
+        self.assertFalse(
+            TherapistMaster.objects.filter(therapist_name="On Call Missing Gender").exists()
+        )
+
+        # POST with grade and gender (and optional blank employee_code) creates on-call therapist & gets scheduled
+        target_date = date(2099, 12, 20)
+        valid_resp = self.client.post(
+            reverse("therapist_master_add") + "?on_call=1",
+            {
+                "therapist_name": "On Call Valid Graded",
+                "therapist_grade": str(grade_senior.pk),
+                "therapist_gender": "Female",
+                "employee_code": "",
+                "is_on_call": "on",
+                "on_call_status": "on",
+                "on_call_start_date": target_date.isoformat(),
+                "is_active": "on",
+            },
+        )
+        self.assertEqual(valid_resp.status_code, 302)
+        created_th = TherapistMaster.objects.get(therapist_name="On Call Valid Graded")
+        self.assertEqual(created_th.therapist_grade_id, grade_senior.pk)
+        self.assertTrue(created_th.is_on_call)
+        self.assertIsNone(created_th.employee_code)
+
+        # Verify the newly created on-call therapist is picked up by scheduling
+        slot_0830, _ = SlotMaster.objects.get_or_create(
+            slot_number=2, slot_time=time(8, 30), defaults={"is_active": True}
+        )
+        rn, _ = RoomName.objects.get_or_create(name="TR-OC-1", defaults={"is_active": True})
+        TreatmentRoom.objects.get_or_create(
+            room_no="TR-1", defaults={"room_name": rn, "is_active": True}
+        )
+        TherapyMaster.objects.get_or_create(
+            therapy_code="TH_OC_1",
+            defaults={
+                "therapy_name": "OnCall Therapy",
+                "therapy_category": "Medium",
+                "therapy_duration": "45",
+                "bathing_required": "No",
+                "treatment_room_required": "Yes",
+                "total_no_of_therapist": 1,
+                "no_of_senior_therapist": 1,
+                "patient_type": "IP",
+                "is_active": True,
+            },
+        )
+        patient = PatientSnapshot.objects.create(
+            pat_reg_no="OC9001", pat_name="OC Patient", pat_age="40", pat_sex="female", pat_room_no="DS-1"
+        )
+        alloc = TherapyAllocation.objects.create(
+            patient=patient,
+            therapy_code="TH_OC_1",
+            therapy_name="OnCall Therapy",
+            from_date=target_date,
+            to_date=target_date,
+            days=1,
+            timeslot=slot_0830,
+            status="draft",
+        )
+        bk = Booking.objects.create(
+            allocation=alloc,
+            date=target_date,
+            timeslot=slot_0830,
+            status="draft",
+            snapshot_therapy_name="OnCall Therapy",
+        )
+
+        bulk_allocate_for_date(target_date.isoformat())
+        bk.refresh_from_db()
+        self.assertEqual(bk.status, "scheduled", f"Expected scheduled, got {bk.status} ({bk.failure_reason})")
+        assigned_codes = list(
+            BookingAssignment.objects.filter(booking=bk, status="assigned").values_list(
+                "therapist__therapist_code", flat=True
+            )
+        )
+        self.assertIn(created_th.therapist_code, assigned_codes)
