@@ -923,7 +923,7 @@ window.toggleUserStatus = toggleUserStatus;
 
       if (statusEl) {
         statusEl.textContent = catalog.online
-          ? doctors.length + ' hospital doctors loaded from Doctor_Master_New. Click above to search by name or code.'
+          ? doctors.length + ' active hospital doctors loaded from Doctor_Master_New. Click above to search by name or code.'
           : 'Hospital SQL Server is offline; you can enter the Hospital Doctor Code manually below.';
       }
       updateTriggerDisplay();

@@ -3770,13 +3770,13 @@ function showTherapyChangeLog(allocationId, bookingId, date) {
 
     // Show loading state
     const modalHtml = `
-        <div id="changeLogModal" class="modal" style="display: block;">
-            <div class="modal-content" style="max-width: 800px; width: 90%;">
-                <div class="modal-header">
-                    <h3 class="modal-title">Therapy Change Log</h3>
+        <div id="changeLogModal" class="modal" style="display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; z-index: 10000;">
+            <div class="modal-content" style="margin: 0; max-width: 820px; width: 92%; max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; padding: 0;">
+                <div class="modal-header" style="padding: 18px 24px; margin-bottom: 0; flex-shrink: 0;">
+                    <h3 class="modal-title" style="margin: 0;">Therapy Change Log</h3>
                     <span class="close" onclick="closeChangeLogModal()">&times;</span>
                 </div>
-                <div class="modal-body">
+                <div class="modal-body" style="padding: 20px 24px; margin-bottom: 0; overflow-y: auto; flex: 1;">
                     <div style="text-align: center; padding: 40px;">
                         <div class="loading-spinner"></div>
                         <p>Loading change log...</p>
@@ -3855,12 +3855,18 @@ function displayChangeLog(data) {
     // Build change log table
     let changeLogHtml = `
         <div style="overflow-x: auto; margin-top: 20px;">
-            <div style="font-size: 14px; font-weight: 600; color: ##111827; margin-bottom: 12px;">
+            <div style="font-size: 14px; font-weight: 600; color: #111827; margin-bottom: 12px;">
                 Change History ${data.has_history_records ? '(Audit Records)' : '(Current vs Original)'}
             </div>
     `;
 
     data.change_log.forEach((log, index) => {
+        const reasonBanner = log.reason
+            ? `<div style="margin-top: 10px; padding: 8px 12px; background: #f8fafc; border-left: 3px solid #3b82f6; border-radius: 4px; font-size: 12.5px; color: #334155;">
+                   <strong style="color: #1e293b;">Reason:</strong> ${escapeHtml(log.reason)}
+               </div>`
+            : '';
+
         changeLogHtml += `
             <div style="border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; margin-bottom: 16px; background: white;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding-bottom: 8px; border-bottom: 1px solid #f3f4f6;">
@@ -3879,7 +3885,7 @@ function displayChangeLog(data) {
                         <tr style="background: #f9fafb;">
                             <th style="padding: 10px; text-align: left; font-size: 12px; font-weight: 600; color: #374151; border-bottom: 2px solid #e5e7eb;">Field</th>
                             <th style="padding: 10px; text-align: left; font-size: 12px; font-weight: 600; color: #374151; border-bottom: 2px solid #e5e7eb;">Before (Original Entry)</th>
-                            <th style="padding: 10px; text-align: left; font-size: 12px; font-weight: 600; color: #374151; border-bottom: 2px solid #e5e7eb;">After (Rescheduled)</th>
+                            <th style="padding: 10px; text-align: left; font-size: 12px; font-weight: 600; color: #374151; border-bottom: 2px solid #e5e7eb;">After (Updated)</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -3909,6 +3915,7 @@ function displayChangeLog(data) {
         changeLogHtml += `
                     </tbody>
                 </table>
+                ${reasonBanner}
             </div>
         `;
     });

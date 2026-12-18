@@ -8821,15 +8821,52 @@ def therapy_change_log_api(request):
                     'changed': room_changed
                 })
             
-            # Therapists change (only include when therapists were actually replaced/changed)
-            therapists_changed = bool(record.before_therapists and record.after_therapists and record.before_therapists != record.after_therapists)
+            # Therapists & Bathing Therapist change
+            def _fmt_therapist_entry(t):
+                label = (t.get('name') or t.get('code') or '').strip()
+                if t.get('is_bathing'):
+                    return f"*{label} (Bathing)"
+                return label
+
+            before_th_list = record.before_therapists or []
+            after_th_list = record.after_therapists or []
+            before_codes = sorted(str(t.get('code') or t.get('name') or '').strip() for t in before_th_list)
+            after_codes = sorted(str(t.get('code') or t.get('name') or '').strip() for t in after_th_list)
+            before_bath_codes = sorted(
+                str(t.get('code') or t.get('name') or '').strip() for t in before_th_list if t.get('is_bathing')
+            )
+            after_bath_codes = sorted(
+                str(t.get('code') or t.get('name') or '').strip() for t in after_th_list if t.get('is_bathing')
+            )
+
+            members_changed = bool(before_th_list and after_th_list and before_codes != after_codes)
+            bathing_changed = bool(before_th_list and after_th_list and before_bath_codes != after_bath_codes)
+            therapists_changed = bool(
+                before_th_list and after_th_list
+                and (members_changed or bathing_changed or before_th_list != after_th_list)
+            )
             if therapists_changed:
-                before_therapists_str = ', '.join([t.get('name', t.get('code', '')) for t in record.before_therapists])
-                after_therapists_str = ', '.join([t.get('name', t.get('code', '')) for t in record.after_therapists])
+                before_therapists_str = ', '.join([_fmt_therapist_entry(t) for t in before_th_list])
+                after_therapists_str = ', '.join([_fmt_therapist_entry(t) for t in after_th_list])
                 changes.append({
                     'field': 'Therapist(s)',
                     'before': before_therapists_str,
                     'after': after_therapists_str,
+                    'changed': bool(members_changed or not bathing_changed)
+                })
+            if bathing_changed:
+                before_bath_names = [
+                    (t.get('name') or t.get('code') or '').strip()
+                    for t in before_th_list if t.get('is_bathing')
+                ]
+                after_bath_names = [
+                    (t.get('name') or t.get('code') or '').strip()
+                    for t in after_th_list if t.get('is_bathing')
+                ]
+                changes.append({
+                    'field': 'Bathing Therapist',
+                    'before': ', '.join(before_bath_names) if before_bath_names else 'None',
+                    'after': ', '.join(after_bath_names) if after_bath_names else 'None',
                     'changed': True
                 })
             
@@ -9327,8 +9364,8 @@ def emergency_replace_therapist_api(request):
             # Handle Bathing Role Reassignment Only (Within same assigned group, no external replacement)
             if action_type == 'bathing_only':
                 before_therapists = []
-                old_bathing_therapist = None
-                old_bathing_code = None
+                old_bathing_names = []
+                old_bathing_codes = []
                 for asgn in booking.assignments.filter(status='assigned'):
                     tc = asgn.therapist.therapist_code
                     tm = TherapistMaster.objects.filter(therapist_code=tc).select_related('therapist_grade').first()
@@ -9341,14 +9378,16 @@ def emergency_replace_therapist_api(request):
                     ).first()
                     is_bath = tb.is_bathing if tb else False
                     if is_bath:
-                        old_bathing_therapist = tm.therapist_name if tm else asgn.therapist.therapist_name
-                        old_bathing_code = tc
+                        old_bathing_names.append(tm.therapist_name if tm else asgn.therapist.therapist_name)
+                        old_bathing_codes.append(tc)
                     before_therapists.append({
                         'code': tc,
                         'name': tm.therapist_name if tm else asgn.therapist.therapist_name,
                         'grade': tm.therapist_grade.name if (tm and tm.therapist_grade) else getattr(asgn.therapist, 'therapist_grade', ''),
                         'is_bathing': is_bath,
                     })
+                old_bathing_therapist = ', '.join(old_bathing_names) if old_bathing_names else None
+                old_bathing_code = ', '.join(old_bathing_codes) if old_bathing_codes else None
 
                 assigned_codes = [t['code'] for t in before_therapists]
                 if bathing_therapist_code and bathing_therapist_code not in assigned_codes:
