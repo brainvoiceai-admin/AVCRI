@@ -6520,13 +6520,24 @@ def _is_booking_rescheduled(booking):
                 # A slot change is only a reschedule if an existing slot was changed
                 if rec.before_slot_id and rec.after_slot_id and rec.before_slot_id != rec.after_slot_id:
                     return True
-                # If therapists changed (e.g. emergency therapist replacement)
+                # If therapists changed (e.g. emergency therapist replacement / bathing swap)
                 if rec.before_therapists and rec.after_therapists and rec.before_therapists != rec.after_therapists:
                     return True
                 # Date change
                 if rec.before_date and rec.after_date and rec.before_date != rec.after_date:
                     return True
             return False
+    except Exception:
+        pass
+
+    # 1b. Retroactive support for patient emergency reschedules logged only in SchedulingAuditLog
+    try:
+        from .models import SchedulingAuditLog
+        if SchedulingAuditLog.objects.filter(
+            booking_id=booking.id,
+            change_type__in=('patient_emergency_reschedule', 'emergency_replacement', 'bathing_reassignment'),
+        ).exists():
+            return True
     except Exception:
         pass
 
@@ -6577,7 +6588,7 @@ def _batch_compute_booking_rescheduled_map(bookings):
     Bulk-compute _is_booking_rescheduled(booking) for a list of Booking objects
     using at most 4 small queries instead of 3-4 queries per booking.
     """
-    from .models import AllocationChange, AuditLog, BookingRescheduleHistory
+    from .models import AllocationChange, AuditLog, BookingRescheduleHistory, SchedulingAuditLog
     from masters.models import SlotMaster
     from django.utils.dateparse import parse_date
     import re
@@ -6613,6 +6624,23 @@ def _batch_compute_booking_rescheduled_map(bookings):
             result[b.id] = flagged
         else:
             pending_fallback.append(b)
+
+    if pending_fallback:
+        pending_ids = [b.id for b in pending_fallback]
+        audit_flagged_ids = set(
+            SchedulingAuditLog.objects.filter(
+                booking_id__in=pending_ids,
+                change_type__in=('patient_emergency_reschedule', 'emergency_replacement', 'bathing_reassignment'),
+            ).values_list('booking_id', flat=True)
+        )
+        if audit_flagged_ids:
+            remaining_fallback = []
+            for b in pending_fallback:
+                if b.id in audit_flagged_ids:
+                    result[b.id] = True
+                else:
+                    remaining_fallback.append(b)
+            pending_fallback = remaining_fallback
 
     if not pending_fallback:
         return result
@@ -8677,8 +8705,114 @@ def therapy_change_log_api(request):
             except:
                 pass
         
-        # If no history records exist, construct from current data vs allocation preferences
+        # If no history records exist, check SchedulingAuditLog first (covers any patient emergency
+        # reschedules created prior to BookingRescheduleHistory logging), then fall back to diffing
         if not history_records.exists():
+            from .models import SchedulingAuditLog
+            audit_qs = SchedulingAuditLog.objects.filter(
+                allocation=allocation,
+                change_type__in=('patient_emergency_reschedule', 'emergency_replacement', 'bathing_reassignment'),
+            ).select_related('changed_by').order_by('-created_at')
+            if booking_id:
+                audit_qs = audit_qs.filter(booking_id=booking_id)
+            if date_filter:
+                try:
+                    audit_date = parse_date(date_filter)
+                    if audit_date:
+                        audit_qs = audit_qs.filter(schedule_date=audit_date)
+                except Exception:
+                    pass
+
+            if audit_qs.exists():
+                def _fmt_audit_th(t):
+                    label = (t.get('name') or t.get('code') or '').strip()
+                    if t.get('is_bathing'):
+                        return f"*{label} (Bathing)"
+                    return label
+
+                def _norm_slot_label(lbl):
+                    s = str(lbl or '').strip()
+                    if not s or s == '—':
+                        return '—'
+                    try:
+                        return datetime.strptime(s, '%I:%M %p').strftime('%I:%M %p')
+                    except Exception:
+                        return s
+
+                audit_change_log = []
+                for alog in audit_qs:
+                    b_state = alog.before_state if isinstance(alog.before_state, dict) else {}
+                    a_state = alog.after_state if isinstance(alog.after_state, dict) else {}
+                    a_changes = []
+
+                    b_slot = _norm_slot_label(b_state.get('slot'))
+                    a_slot = _norm_slot_label(a_state.get('slot'))
+                    slot_changed = bool(b_slot != '—' and a_slot != '—' and b_slot != a_slot)
+                    if b_slot != '—' or a_slot != '—':
+                        a_changes.append({
+                            'field': 'Slot / Time',
+                            'before': b_slot,
+                            'after': a_slot,
+                            'changed': slot_changed,
+                        })
+
+                    b_room = str(b_state.get('room') or '—').strip() or '—'
+                    a_room = str(a_state.get('room') or alog.room_number or '—').strip() or '—'
+                    room_changed = bool(slot_changed and b_room != '—' and a_room != '—' and b_room != a_room)
+                    if b_room != '—' or a_room != '—':
+                        a_changes.append({
+                            'field': 'Room',
+                            'before': b_room,
+                            'after': a_room,
+                            'changed': room_changed,
+                        })
+
+                    b_th = b_state.get('therapists') or []
+                    a_th = a_state.get('therapists') or []
+                    b_codes = sorted(str(t.get('code') or t.get('name') or '').strip() for t in b_th)
+                    a_codes = sorted(str(t.get('code') or t.get('name') or '').strip() for t in a_th)
+                    b_bath_codes = sorted(str(t.get('code') or t.get('name') or '').strip() for t in b_th if t.get('is_bathing'))
+                    a_bath_codes = sorted(str(t.get('code') or t.get('name') or '').strip() for t in a_th if t.get('is_bathing'))
+                    m_changed = bool(b_th and a_th and b_codes != a_codes)
+                    bath_changed = bool(b_th and a_th and b_bath_codes != a_bath_codes)
+                    if b_th and a_th and (m_changed or bath_changed or b_th != a_th):
+                        a_changes.append({
+                            'field': 'Therapist(s)',
+                            'before': ', '.join(_fmt_audit_th(t) for t in b_th),
+                            'after': ', '.join(_fmt_audit_th(t) for t in a_th),
+                            'changed': bool(m_changed or not bath_changed),
+                        })
+                    if bath_changed:
+                        b_bath_names = [(t.get('name') or t.get('code') or '').strip() for t in b_th if t.get('is_bathing')]
+                        a_bath_names = [(t.get('name') or t.get('code') or '').strip() for t in a_th if t.get('is_bathing')]
+                        a_changes.append({
+                            'field': 'Bathing Therapist',
+                            'before': ', '.join(b_bath_names) if b_bath_names else 'None',
+                            'after': ', '.join(a_bath_names) if a_bath_names else 'None',
+                            'changed': True,
+                        })
+
+                    if any(c.get('changed') for c in a_changes):
+                        audit_change_log.append({
+                            'booking_id': alog.booking_id,
+                            'date': alog.schedule_date.strftime('%d/%m/%Y') if alog.schedule_date else '—',
+                            'changes': a_changes,
+                            'rescheduled_at': alog.created_at.isoformat() if alog.created_at else None,
+                            'rescheduled_by': alog.changed_by_name or (alog.changed_by.username if alog.changed_by else 'System'),
+                            'reason': alog.reason or '',
+                            'is_from_history': True,
+                        })
+
+                if audit_change_log:
+                    return JsonResponse({
+                        'allocation_id': allocation.id,
+                        'patient_name': allocation.patient.pat_name,
+                        'patient_reg_no': allocation.patient.pat_reg_no,
+                        'therapy_name': allocation.therapy_name,
+                        'change_log': audit_change_log,
+                        'has_history_records': True,
+                    })
+
             # Get booking for this allocation
             bookings = Booking.objects.filter(allocation=allocation).select_related(
                 'timeslot', 'room'
@@ -10672,7 +10806,7 @@ def patient_emergency_confirm_reschedule_api(request):
     try:
         from datetime import time
         from django.db import models, transaction
-        from .models import Booking, BookingAssignment, SchedulingAuditLog
+        from .models import Booking, BookingAssignment, BookingRescheduleHistory, SchedulingAuditLog
         from masters.models import SlotMaster, TherapistMaster, TherapistLeaveMaster
         from masters.models import is_therapist_on_emergency_leave, is_therapist_deputed, is_therapist_omitted_for_treatment, TherapyMaster
         from Patient.models import TherapistBooking, Therapist, TreatmentRoom, RoomBooking
@@ -10725,6 +10859,8 @@ def patient_emergency_confirm_reschedule_api(request):
             return JsonResponse({'error': PAST_SLOT_ERROR_MESSAGE}, status=400)
 
         # Capture BEFORE state
+        before_slot_obj = booking.timeslot
+        before_room_obj = booking.room
         before_slot_label = booking.timeslot.slot_time.strftime('%I:%M %p').lstrip('0')
         before_room_label = booking.room.room_no if booking.room else '—'
         before_therapists = []
@@ -10779,7 +10915,8 @@ def patient_emergency_confirm_reschedule_api(request):
                 }, status=400)
         total_required = int(req.get('total', len(before_therapists)) or len(before_therapists) or 1)
         needs_room = therapy_needs_room(alloc)
-        needs_bath = therapy_needs_bath(alloc)
+        needs_bath = therapy_needs_bath(booking)
+        orig_bathing_count = sum(1 for bt in before_therapists if bt.get('is_bathing'))
         req_bathing_count = getattr(booking, 'bathing_therapists_count', 0) or getattr(alloc, 'bathing_therapists_count', 0) or (1 if needs_bath else 0)
 
         desired_gender = resolve_desired_gender(
@@ -10814,7 +10951,9 @@ def patient_emergency_confirm_reschedule_api(request):
                 'code': tc,
                 'name': tm.therapist_name or tc,
                 'grade': tm.therapist_grade.name if tm.therapist_grade else '',
-                'is_bathing': bt['is_bathing']
+                'was_bathing': bool(bt['is_bathing']),
+                'is_retained': True,
+                'is_bathing': False,
             })
 
         # Identify replacement therapists if needed
@@ -10829,6 +10968,14 @@ def patient_emergency_confirm_reschedule_api(request):
 
             if desired_gender:
                 rep_candidates = rep_candidates.filter(therapist_gender__istartswith=desired_gender[0])
+
+            retained_bathing_capable = sum(
+                1 for t in retained_therapists
+                if t['was_bathing'] or getattr(t['tm'], 'is_bathing_therapist', False)
+            )
+            if req_bathing_count > retained_bathing_capable:
+                # Prefer bathing-qualified replacements when retained crew cannot satisfy bathing count
+                rep_candidates = rep_candidates.order_by('-is_bathing_therapist', 'id')
 
             for tm in rep_candidates:
                 if len(replacement_therapists) >= shortage:
@@ -10851,7 +10998,9 @@ def patient_emergency_confirm_reschedule_api(request):
                     'code': tm.therapist_code,
                     'name': tm.therapist_name or tm.therapist_code,
                     'grade': tm.therapist_grade.name if tm.therapist_grade else '',
-                    'is_bathing': tm.is_bathing_therapist
+                    'was_bathing': False,
+                    'is_retained': False,
+                    'is_bathing': False,
                 })
 
         final_assigned = retained_therapists + replacement_therapists
@@ -11003,16 +11152,36 @@ def patient_emergency_confirm_reschedule_api(request):
                     print(f"[ERROR RoomBooking emergency fever resched]: {rb_err}")
 
             # 4. Create new assignments & TherapistBookings
-            # Ensure proper number of bathing therapists
-            current_bathing_assigned = sum(1 for t in final_assigned if t['is_bathing'])
-            if current_bathing_assigned < req_bathing_count and req_bathing_count > 0:
-                # Designate additional therapist as bathing if qualified
-                for t in final_assigned:
-                    if not t['is_bathing'] and getattr(t['tm'], 'is_bathing_therapist', False):
-                        t['is_bathing'] = True
-                        current_bathing_assigned += 1
-                        if current_bathing_assigned >= req_bathing_count:
+            # Assign bathing role strictly up to effective bathing count with retained-first priority:
+            #   Tier 1: Retained therapists who already held the bathing role in the original slot
+            #   Tier 2: Other retained therapists who are bathing-qualified (e.g., Selvi retained from 2:30 PM)
+            #   Tier 3: Replacement therapists who are bathing-qualified
+            #   Tier 4: Fallback to any retained therapist (then replacement) if treatment requires bathing
+            effective_bathing_count = req_bathing_count
+            if effective_bathing_count == 0 and orig_bathing_count > 0 and therapy_obj is None:
+                effective_bathing_count = orig_bathing_count
+
+            for t in final_assigned:
+                t['is_bathing'] = False
+
+            if effective_bathing_count > 0:
+                bathing_assigned = 0
+                bathing_tiers = (
+                    lambda t: t.get('is_retained') and t.get('was_bathing'),
+                    lambda t: t.get('is_retained') and getattr(t['tm'], 'is_bathing_therapist', False),
+                    lambda t: (not t.get('is_retained')) and getattr(t['tm'], 'is_bathing_therapist', False),
+                    lambda t: t.get('is_retained'),
+                    lambda t: True,
+                )
+                for predicate in bathing_tiers:
+                    if bathing_assigned >= effective_bathing_count:
+                        break
+                    for t in final_assigned:
+                        if bathing_assigned >= effective_bathing_count:
                             break
+                        if not t['is_bathing'] and predicate(t):
+                            t['is_bathing'] = True
+                            bathing_assigned += 1
 
             after_therapists = []
             for t_info in final_assigned:
@@ -11092,6 +11261,26 @@ def patient_emergency_confirm_reschedule_api(request):
                 changed_by=request.user if request.user.is_authenticated else None,
                 changed_by_name=request.user.username if request.user.is_authenticated else 'Scheduling Team'
             )
+
+            # 5. Record to BookingRescheduleHistory so Patient Therapy Change Log shows slot, room,
+            #    therapist, bathing therapist, and reason changes accurately
+            try:
+                BookingRescheduleHistory.objects.create(
+                    booking=booking,
+                    allocation=alloc,
+                    before_date=target_date,
+                    before_slot=before_slot_obj,
+                    before_room=before_room_obj,
+                    before_therapists=before_therapists,
+                    after_date=target_date,
+                    after_slot=target_slot,
+                    after_room=booking.room,
+                    after_therapists=after_therapists,
+                    rescheduled_by=request.user if request.user.is_authenticated else None,
+                    reason=final_reason,
+                )
+            except Exception as hist_err:
+                print(f"[Warning BookingRescheduleHistory patient_emergency]: {hist_err}")
 
         pat_name = pat.pat_name if pat else 'Patient'
         return JsonResponse({
