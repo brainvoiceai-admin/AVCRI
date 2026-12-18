@@ -1935,6 +1935,12 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     reason = f"no_room_available: All Vamanam treatment rooms ({', '.join(v_rooms)}) are not available"
                 else:
                     reason = "no_room_available: No Vamanam treatment rooms configured in Room Master"
+            elif is_dhara_pizhichil_treatment(therapy_name=therapy_name, therapy_code=alloc_therapy_code):
+                prev_room = get_dhara_pizhichil_assigned_room(patient_id=patient_id, patient=getattr(allocation, 'patient', None))
+                if prev_room:
+                    reason = f"previous_room_unavailable: Original Dhara & Pizhichil room {prev_room.room_no} is unavailable at this slot"
+                else:
+                    reason = "no_room_available: No suitable room available for Dhara & Pizhichil treatment"
             elif patient_staying_room:
                 staying_room_upper = str(patient_staying_room).strip().upper()
                 # Check if it's an OP- prefix (not a real staying room)
@@ -1998,12 +2004,6 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                             reason = "no_room_available: No treatment room available for OP patient (TR-1 to TR-16)"
                 except Exception:
                     pass
-            elif is_dhara_pizhichil_treatment(therapy_name=therapy_name):
-                prev_room = get_dhara_pizhichil_assigned_room(patient_id=patient_id, patient=getattr(allocation, 'patient', None))
-                if prev_room:
-                    reason = f"previous_room_unavailable: Original Dhara & Pizhichil room {prev_room.room_no} is unavailable at this slot"
-                else:
-                    reason = "no_room_available: No suitable room available for Dhara & Pizhichil treatment"
             # Update booking status to failed
             try:
                 try:

@@ -986,7 +986,7 @@ def seed_r4_dhara_strict_room_preservation(day1=None):
     - Day 3 (`D3`): `TR-1` is genuinely occupied by another active scheduled booking
       (`Booking` + `RoomBooking` + `TherapistBooking` + `BookingAssignment`) while `TR-2`
       and a therapist remain free. Patient DP must NOT switch to `TR-2` and must fail with
-      room unavailability (`no_room_available` referencing `TR-1`).
+      original room unavailability (`previous_room_unavailable` referencing `TR-1`).
     """
     if day1 is None:
         day1 = get_safe_future_schedule_date(days_ahead=3)
