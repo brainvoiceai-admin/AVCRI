@@ -143,6 +143,29 @@ def bulk_allocate_for_date(target_date_str):
             return len(digits) == 5
         return False
 
+    def _has_preferred_therapist(pat, pid_hint=None):
+        """Return True if patient has an active preferred therapist roster or preference request."""
+        candidate_pids = []
+        for val in (pid_hint, getattr(pat, 'id', None) if pat else None, getattr(pat, 'pat_reg_no', None) if pat else None):
+            if val and val not in candidate_pids:
+                candidate_pids.append(val)
+        for pid_check in candidate_pids:
+            try:
+                from Sheduling.preferred_therapist_service import get_active_preferred_roster
+                pref_roster = get_active_preferred_roster(pid_check)
+                if pref_roster and pref_roster.get('therapist_codes'):
+                    return True
+            except Exception:
+                pass
+            try:
+                from Sheduling.preference_views import get_active_patient_therapist_preferences
+                pref_p, _ = get_active_patient_therapist_preferences(pid_check)
+                if pref_p:
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _booking_priority_sort_key(item):
         bookings = item[1]
         first_bk = bookings[0] if bookings else None
@@ -152,28 +175,16 @@ def bulk_allocate_for_date(target_date_str):
         from Sheduling.vip_service import is_patient_vip
         is_vip = is_patient_vip(pat) or getattr(first_bk, 'is_vip', False) or getattr(alloc, 'is_vip', False)
         is_op = _is_patient_op(pat)
-
-        pref_roster = None
-        for pid_check in [getattr(pat, 'id', None), getattr(pat, 'pat_reg_no', None)]:
-            if pid_check:
-                try:
-                    from Sheduling.preferred_therapist_service import get_active_preferred_roster
-                    pref_roster = get_active_preferred_roster(pid_check)
-                    if pref_roster:
-                        break
-                except Exception:
-                    pass
-        has_roster = bool(pref_roster)
+        has_roster = _has_preferred_therapist(pat)
 
         # Priority order:
-        # 0. Category tier: Wheelchair (0) -> Dhara & Pizhichil (1) -> Normal (2)
-        # 1. VIP patients FIRST (priority 0)
-        # 2. Patients with active preferred roster (priority 1)
-        # 3. Non-VIP IP patients (priority 2, 0)
-        # 4. Non-VIP OP patients (priority 2, 1)
+        # 1. VIP patients FIRST (pat_rank=0)
+        # 2. Patients with active preferred therapist (pat_rank=1)
+        # 3. After VIP & Preferred: Category tier (Wheelchair=0 -> Dhara & Pizhichil=1 -> Normal=2)
+        # 4. IP patients (0) before OP patients (1)
         cat_rank = get_patient_category_priority(pat, allocation=alloc, bookings=bookings)
         pat_rank = 0 if is_vip else (1 if has_roster else 2)
-        return (cat_rank, pat_rank, 1 if is_op else 0)
+        return (pat_rank, cat_rank, 1 if is_op else 0)
 
     ordered_bookings = []
     sorted_by_patient = sorted(
@@ -285,7 +296,8 @@ def bulk_allocate_for_date(target_date_str):
             print(f"[CONTINUITY PRIORITY] Error computing priority for patient {patient_id}, therapy='{current_therapy_name}': {e}")
             return (3, None)  # Error case: treat as no continuity
     
-    # Compute priority for each allocation once (Checklist: VIP prioritized over non-VIP, Preferred Roster, IP over OP)
+    # Compute priority for each allocation once:
+    # VIP (vip_rank=0) -> Preferred Therapist (roster_rank=0) -> Wheelchair (cat_rank=0) -> Dhara & Pizhichil (1) -> Normal (2), IP over OP
     from Sheduling.vip_service import is_patient_vip
     allocation_priorities = []
     for allocation in draft_allocations:
@@ -293,28 +305,18 @@ def bulk_allocate_for_date(target_date_str):
         cat_rank = get_patient_category_priority(patient_obj, allocation=allocation)
         is_vip = is_patient_vip(patient_obj) or getattr(allocation, 'is_vip', False)
         vip_rank = 0 if is_vip else 1
-
-        pref_roster = None
-        for pid_check in [getattr(patient_obj, 'id', None), getattr(patient_obj, 'pat_reg_no', None)]:
-            if pid_check:
-                try:
-                    from Sheduling.preferred_therapist_service import get_active_preferred_roster
-                    pref_roster = get_active_preferred_roster(pid_check)
-                    if pref_roster:
-                        break
-                except Exception:
-                    pass
-        roster_rank = 0 if pref_roster else 1
+        roster_rank = 0 if _has_preferred_therapist(patient_obj) else 1
 
         priority_score, most_recent_date = get_continuity_priority(allocation)
         # Use date ordinal for sorting (more recent = larger ordinal = higher priority)
         # We negate it so that larger dates come first in ascending sort
         date_ordinal = -most_recent_date.toordinal() if most_recent_date else 0
         op_rank = 1 if _is_patient_op(patient_obj) else 0  # 0=IP (strict priority), 1=OP
-        allocation_priorities.append((allocation, cat_rank, vip_rank, roster_rank, op_rank, priority_score, date_ordinal))
+        allocation_priorities.append((allocation, vip_rank, roster_rank, cat_rank, op_rank, priority_score, date_ordinal))
     
-    # Sort: Wheelchair first (cat_rank=0), then Dhara Pizhichil (cat_rank=1), then Normal (cat_rank=2),
-    # sub-sorted by VIP (vip_rank=0), preferred roster (roster_rank=0), IP (op_rank=0), priority score, most recent date
+    # Sort: VIP first (vip_rank=0), then Preferred Therapist (roster_rank=0),
+    # then Wheelchair (cat_rank=0), then Dhara Pizhichil (cat_rank=1), then Normal (cat_rank=2),
+    # sub-sorted by IP (op_rank=0), priority score, most recent date
     sorted_allocations = [a for a, _, _, _, _, _, _ in sorted(allocation_priorities, key=lambda x: (x[1], x[2], x[3], x[4], x[5], x[6]))]
     
     # Count statistics
@@ -358,8 +360,8 @@ def bulk_allocate_for_date(target_date_str):
             # Bookings without patient - process separately
             patient_bookings_map[None].append(booking)
     
-    # Sort patients by priority (same as allocations: cat_rank, vip_rank, roster_rank, op_rank, priority, date_ordinal)
-    allocation_id_to_priority = {alloc.id: (cat_r, vip_r, ros_r, op_r, p, d) for alloc, cat_r, vip_r, ros_r, op_r, p, d in allocation_priorities}
+    # Sort patients by priority (same as allocations: vip_rank, roster_rank, cat_rank, op_rank, priority, date_ordinal)
+    allocation_id_to_priority = {alloc.id: (vip_r, ros_r, cat_r, op_r, p, d) for alloc, vip_r, ros_r, cat_r, op_r, p, d in allocation_priorities}
     
     # Tie-breaker: earliest "from start" date in continuity plan (priority < 0).
     # Patients whose therapy started earliest get processed first so their first-day therapists (e.g. Latha) are locked for them, not for a patient who had that therapist only on a later date.
@@ -375,14 +377,14 @@ def bulk_allocate_for_date(target_date_str):
         plan_earliest = {}
     
     def get_patient_priority(patient_id):
-        """Get (cat_rank, vip_rank, roster_rank, op_rank, priority_score, date_ordinal, earliest_from_start_ordinal) for sorting.
-        Category rank: 0=Wheelchair, 1=Dhara & Pizhichil, 2=Normal.
-        VIP patients (vip_rank=0) strictly prioritized over non-VIP (vip_rank=1).
-        Patients with active preferred roster (roster_rank=0) strictly prioritized.
+        """Get (vip_rank, roster_rank, cat_rank, op_rank, priority_score, date_ordinal, earliest_from_start_ordinal) for sorting.
+        VIP patients (vip_rank=0) strictly prioritized first.
+        Patients with active preferred therapist (roster_rank=0) prioritized second.
+        After VIP & Preferred: Category rank (0=Wheelchair, 1=Dhara & Pizhichil, 2=Normal).
         IP patients (op_rank=0) strictly prioritized over OP (op_rank=1).
         Patients with earlier 'from start' date get processed first so first-day therapists are assigned to them."""
         if patient_id is None:
-            return (2, 1, 1, 1, 3, 0, 999999)
+            return (1, 1, 2, 1, 3, 0, 999999)
         first_pat = patient_bookings_map[patient_id][0].allocation.patient if patient_bookings_map[patient_id] else None
         cat_rank = get_patient_category_priority(first_pat, bookings=patient_bookings_map[patient_id])
         
@@ -391,30 +393,19 @@ def bulk_allocate_for_date(target_date_str):
         if not is_vip and patient_bookings_map[patient_id]:
             is_vip = any(getattr(b, 'is_vip', False) or getattr(b.allocation, 'is_vip', False) for b in patient_bookings_map[patient_id])
         vip_rank = 0 if is_vip else 1
-
-        pref_roster = None
-        for pid_check in [patient_id, getattr(first_pat, 'pat_reg_no', None) if first_pat else None]:
-            if pid_check:
-                try:
-                    from Sheduling.preferred_therapist_service import get_active_preferred_roster
-                    pref_roster = get_active_preferred_roster(pid_check)
-                    if pref_roster:
-                        break
-                except Exception:
-                    pass
-        roster_rank = 0 if pref_roster else 1
+        roster_rank = 0 if _has_preferred_therapist(first_pat, pid_hint=patient_id) else 1
 
         op_rank = 1 if _is_patient_op(first_pat) else 0
         min_priority = (3, 0)
         for booking in patient_bookings_map[patient_id]:
             alloc_id = booking.allocation_id
-            p_tuple = allocation_id_to_priority.get(alloc_id, (cat_rank, vip_rank, roster_rank, op_rank, 3, 0))
+            p_tuple = allocation_id_to_priority.get(alloc_id, (vip_rank, roster_rank, cat_rank, op_rank, 3, 0))
             priority = (p_tuple[4], p_tuple[5])
             if priority[0] < min_priority[0] or (priority[0] == min_priority[0] and priority[1] > min_priority[1]):
                 min_priority = priority
         earliest_sd = plan_earliest.get(patient_id)
         earliest_ord = earliest_sd.toordinal() if earliest_sd else 999999
-        return (cat_rank, vip_rank, roster_rank, op_rank, min_priority[0], min_priority[1], earliest_ord)
+        return (vip_rank, roster_rank, cat_rank, op_rank, min_priority[0], min_priority[1], earliest_ord)
     
     # Sort patients by priority, then by earliest from-start date (therapy started first = process first)
     sorted_patient_ids = sorted(
@@ -440,7 +431,7 @@ def bulk_allocate_for_date(target_date_str):
         # create competing PASS 1 TherapistBooking locks.
         patient_bookings.sort(
             key=lambda bk: allocation_id_to_priority.get(
-                bk.allocation_id, (2, 1, 1, 1, 3, 0)
+                bk.allocation_id, (1, 1, 2, 1, 3, 0)
             ) + (getattr(bk.allocation, 'from_date', target_date), bk.allocation_id or 0)
         )
         claimed_slots_for_patient = set()
@@ -659,10 +650,11 @@ def bulk_allocate_for_date(target_date_str):
                                     cleanup_failed_booking_resources(booking, failure_reason=fail_msg)
                                     task['status'] = 'FAILED'
                                     task['reason'] = fail_msg
-                            elif task.get('status') == 'FAILED' and booking.status == 'draft':
-                                booking.status = 'failed'
-                                booking.failure_reason = (str(task.get('reason') or ''))[:512]
-                                booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+                            elif task.get('status') == 'FAILED':
+                                cleanup_failed_booking_resources(
+                                    booking,
+                                    failure_reason=(str(task.get('reason') or booking.failure_reason or '')),
+                                )
                         except Booking.DoesNotExist:
                             pass
                         except Exception as e:

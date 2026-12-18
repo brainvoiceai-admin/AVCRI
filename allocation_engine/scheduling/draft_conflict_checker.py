@@ -225,7 +225,17 @@ def _booking_priority_key(ctx):
             try:
                 from Sheduling.preferred_therapist_service import get_active_preferred_roster
 
-                if get_active_preferred_roster(pid_check):
+                pref_roster = get_active_preferred_roster(pid_check)
+                if pref_roster and pref_roster.get("therapist_codes"):
+                    has_roster = True
+                    break
+            except Exception:
+                pass
+            try:
+                from Sheduling.preference_views import get_active_patient_therapist_preferences
+
+                pref_p, _ = get_active_patient_therapist_preferences(pid_check)
+                if pref_p:
                     has_roster = True
                     break
             except Exception:
@@ -233,7 +243,7 @@ def _booking_priority_key(ctx):
     roster_rank = 0 if has_roster else 1
     op_rank = 1 if ctx["is_op"] else 0
     from_date = getattr(alloc, "from_date", None) or booking.date
-    return (cat_rank, vip_rank, roster_rank, op_rank, from_date, booking.id)
+    return (vip_rank, roster_rank, cat_rank, op_rank, from_date, booking.id)
 
 
 def _get_candidate_room_pool(ctx, room_map):
@@ -842,7 +852,7 @@ def check_draft_schedule_conflicts(target_date):
             )
 
     # 2b. Vamanam slot exclusivity & capacity check
-    # Regular therapies CAN use 06:30 AM if NO Vamanam treatment is scheduled/drafted in that slot on target_date.
+    # Regular therapies CAN run in 06:30 AM alongside Vamanam (Vamanam uses dedicated Vamanam rooms / early timings).
     # Exclusive early timings (05:00, 05:30) are always reserved for Vamanam.
     vamanam_slots = set(get_vamanam_slots())
     exclusive_early_vamanam_slots = {"05:00", "05:30"}
@@ -904,26 +914,6 @@ def check_draft_schedule_conflicts(target_date):
             )
             continue
 
-        if is_vam_slot and sk in vamanam_active_slots:
-            slot_blocked_booking_ids.add(ctx["booking_id"])
-            vam_peers = vamanam_active_slots[sk]
-            msg = (
-                f"Vamanam conflict at {ctx['eff_slot_display']}: A Vamanam treatment ({vam_peers[0]['patient_name']}) "
-                f"is active in this slot on {date_iso}, so regular therapy '{ctx['therapy_name']}' cannot be scheduled here."
-            )
-            _emit_conflict(
-                conflict_id=f"slot_vam_excl_{ctx['booking_id']}",
-                category="slot_conflict",
-                severity="error",
-                code="slot_policy_violation",
-                title="Vamanam Slot Conflict",
-                message=msg,
-                recommendation="Change the time slot to another slot because Vamanam is scheduled in 6:30 AM on this date.",
-                ctx=ctx,
-                conflicting_with=vam_peers[:3],
-                actions=["change_slot", "remove_draft"],
-            )
-            continue
 
         # Hard / Special treatment restriction: 11:30 AM and 5:30 PM (17:30) are not allowed
         if (ctx["is_hard"] or ctx["is_special"]) and sk in ("11:30", "17:30"):
@@ -1433,7 +1423,6 @@ def get_slot_options_for_draft_booking(booking_id):
     patient_busy_slots = set()
     patient_hard_sessions = set()
     occupied_rooms_by_slot = defaultdict(set)
-    vamanam_active_slots_on_date = set()
 
     for ob in other_bookings:
         ob_alloc = ob.allocation
@@ -1442,8 +1431,6 @@ def get_slot_options_for_draft_booking(booking_id):
         sk = _slot_key(ob.timeslot)
         if not sk:
             continue
-        if is_vamanam_treatment(getattr(ob_alloc, "therapy_name", None) or ob.snapshot_therapy_name, getattr(ob_alloc, "therapy_code", None)):
-            vamanam_active_slots_on_date.add(sk)
         if ob.room and ob.status in ("scheduled", "BOOKED"):
             occupied_rooms_by_slot[sk].add(ob.room.room_no)
         if ob_pkey == pat_key:
@@ -1540,9 +1527,6 @@ def get_slot_options_for_draft_booking(booking_id):
                 disallow_reason = "Restricted: OP patients use 11:30 AM / 5:30 PM"
             else:
                 disallow_reason = "Not allowed by slot policy"
-        elif not is_vam and is_vam_slot and sk in vamanam_active_slots_on_date:
-            allowed = False
-            disallow_reason = "Vamanam active in this slot"
 
         patient_busy = sk in patient_busy_slots
         sess = get_slot_session(sm)

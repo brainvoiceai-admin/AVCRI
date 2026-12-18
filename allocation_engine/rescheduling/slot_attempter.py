@@ -113,7 +113,7 @@ def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, 
     )
 
 
-def allocate_therapists(date, time_slot, therapy_requirements, last_therapists=None, needs_bathing=False, patient_gender=None, patient_id=None, allow_helping_fallback=False, patient_age=None, *, create_bookings=True):
+def allocate_therapists(date, time_slot, therapy_requirements, last_therapists=None, needs_bathing=False, patient_gender=None, patient_id=None, allow_helping_fallback=False, patient_age=None, exclude_therapist_ids=None, *, create_bookings=True):
     cfg = RESCHEDULING_THERAPIST_CONFIG if create_bookings else make_readonly_therapist_config(RESCHEDULING_THERAPIST_CONFIG)
     return _allocate_therapists_core(
         date=date,
@@ -125,6 +125,7 @@ def allocate_therapists(date, time_slot, therapy_requirements, last_therapists=N
         patient_id=patient_id,
         allow_helping_fallback=allow_helping_fallback,
         patient_age=patient_age,
+        exclude_therapist_ids=exclude_therapist_ids,
         config=cfg,
     )
 
@@ -776,6 +777,11 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                     if treatment_to_check:
                         from masters.models import is_therapist_omitted_for_treatment
                         remaining_last_therapists = [c for c in remaining_last_therapists if not is_therapist_omitted_for_treatment(c, treatment_to_check)]
+                pass1_ids_to_avoid = {
+                    getattr(t, 'id', None)
+                    for t in pass1_continuity_objects
+                    if getattr(t, 'id', None)
+                }
                 additional = allocate_therapists(
                     date,
                     canonical_slot,
@@ -786,6 +792,7 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                     patient_id=patient_reg_no,
                     allow_helping_fallback=allow_helping_fallback,
                     patient_age=pat_age,
+                    exclude_therapist_ids=pass1_ids_to_avoid,
                     create_bookings=create_bookings,
                 )
                 candidate_therapists.extend(additional)
@@ -834,6 +841,8 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 use_grade_substitution = True
                 print(f"[RESCHEDULE FALLBACK] [OK] Grade substitution successful: found {len(candidate_therapists)}/{req_total} therapists")
             else:
+                if len(candidate_therapists_fallback) > len(candidate_therapists):
+                    candidate_therapists = candidate_therapists_fallback
                 print(f"[RESCHEDULE FALLBACK] [FAIL] Grade substitution also failed: found {len(candidate_therapists_fallback)}/{req_total} therapists")
         except Exception as e:
             print(f"[RESCHEDULE FALLBACK] Error in grade substitution fallback: {e}")
@@ -905,29 +914,43 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
 
     if len(candidate_therapists) < req_total:
         other_vip_conflict_exists = False
-        if is_vip_booking and preferred_roster_info:
-            pref_codes = preferred_roster_info.get('therapist_codes', [])
-            conf_tbs = TherapistBooking.objects.filter(
-                date=date,
-                time_slot=canonical_slot,
-                therapist__therapist_code__in=pref_codes,
-                status='BOOKED'
-            ).exclude(visit=allocation)
-            if patient_reg_no:
-                if str(patient_reg_no).isdigit():
-                    conf_tbs = conf_tbs.exclude(patient_id=int(patient_reg_no))
-                conf_tbs = conf_tbs.exclude(visit__patient__pat_reg_no=str(patient_reg_no))
-            for c_tb in conf_tbs:
-                c_pat = getattr(getattr(c_tb, 'visit', None), 'patient', None)
-                if patient_reg_no and (getattr(c_pat, 'pat_reg_no', None) == str(patient_reg_no) or str(c_tb.patient_id) == str(patient_reg_no)):
-                    continue
-                from Sheduling.vip_service import is_patient_vip
-                if is_patient_vip(c_pat) or is_patient_vip(c_tb.patient_id):
-                    other_vip_conflict_exists = True
-                    break
+        preferred_not_on_leave_conflict = False
+        if has_preferred_pool and preferred_roster_info:
+            from allocation_engine.core.allocators.therapist_allocator import (
+                _can_fallback_outside_preferred_pool,
+                _get_same_patient_booked_therapist_ids,
+                _has_other_vip_preferred_conflict,
+            )
+            from allocation_engine.core.allocators.therapist_availability import TherapistAvailabilityContext
 
+            if _has_other_vip_preferred_conflict(preferred_roster_info, date, canonical_slot, pat_reg_id):
+                other_vip_conflict_exists = True
+            else:
+                avail_ctx_chk = TherapistAvailabilityContext(date, canonical_slot, therapy_req)
+                same_pat_ids = _get_same_patient_booked_therapist_ids(pat_reg_id, date, canonical_slot)
+                desired_g = resolve_desired_gender(pat_sex, pat_age)
+                bath_req_cnt = therapy_req.get("bathing_therapists_count", 0) or (1 if needs_bath_flag else 0)
+                if not _can_fallback_outside_preferred_pool(
+                    preferred_roster_info,
+                    candidate_therapists,
+                    avail_ctx_chk,
+                    date,
+                    canonical_slot,
+                    pat_reg_id,
+                    desired_gender=desired_g,
+                    total_required=req_total,
+                    num_bathing_needed=bath_req_cnt,
+                    same_patient_booked_ids=same_pat_ids,
+                ):
+                    preferred_not_on_leave_conflict = True
+
+        has_specific_pref_reason = False
         if other_vip_conflict_exists:
             reason = "Preferred therapist is assigned to another VIP patient at this slot. Change slot to reschedule."
+            has_specific_pref_reason = True
+        elif preferred_not_on_leave_conflict:
+            reason = "Preferred therapist is not on leave and is unavailable at this slot. Change slot to reschedule."
+            has_specific_pref_reason = True
         else:
             reason = "insufficient_therapists_available"
         # Gender availability insight (non-blocking, for debugging/UX)
@@ -967,13 +990,39 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                         available += 1
                     grade_availability[grade] = available
             gender_info = {"required_gender": desired_gender, "available_matching_gender": match_count, "grade_availability": grade_availability}
-            # Append a concise summary into the reason so it's visible in UI
-            try:
-                reason = f"insufficient_therapists_available (required={req_total}, found={len(candidate_therapists)}, gender={desired_gender or 'n/a'})"
-            except Exception:
-                pass
+            # Append a concise summary into the reason so it's visible in UI (preserve specific preferred-therapist reason)
+            if not has_specific_pref_reason:
+                try:
+                    reason = f"insufficient_therapists_available (required={req_total}, found={len(candidate_therapists)}, gender={desired_gender or 'n/a'})"
+                except Exception:
+                    pass
         except Exception:
             gender_info = {}
+        if needs_room_flag and not has_specific_pref_reason:
+            try:
+                _pat_obj = allocation.patient if allocation and hasattr(allocation, 'patient') else None
+                _pat_stay = getattr(_pat_obj, 'pat_room_no', None) if _pat_obj else None
+                _is_wc = bool(
+                    getattr(allocation, 'is_wheelchair', False)
+                    or (booking and getattr(booking, 'is_wheelchair', False))
+                )
+                _alloc_code = getattr(allocation, 'therapy_code', None)
+                _probe_room = allocate_treatment_room(
+                    date,
+                    canonical_slot,
+                    last_allocation.get("last_t_room") if last_allocation else None,
+                    therapy_name=therapy_name,
+                    patient_id=patient_id,
+                    patient_staying_room=_pat_stay,
+                    patient=_pat_obj,
+                    booking_id=booking_id,
+                    is_wheelchair=_is_wc,
+                    therapy_code=_alloc_code,
+                )
+                if not _probe_room:
+                    reason = f"{reason} & no_room_available: Treatment room is also not available"
+            except Exception:
+                pass
         therapists_for_audit = [{"therapist_code": getattr(t,'therapist_code',str(t)), "is_bathing": False, "is_helping": bool(getattr(t, 'is_helping_therapist', False))} for t in candidate_therapists]
         if AllocationAttempt:
             try:

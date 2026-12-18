@@ -1317,26 +1317,25 @@ def can_request_deputation(user) -> bool:
 def can_approve_deputation(user) -> bool:
     """
     Check if a user is authorized to approve or reject a therapist deputation.
-    Rule: Approval only given by Admin (Administrative GM / Management) and HR (not Super Admin).
+    Rule: Approval given by Admin (Administrative GM / Management), HR, and Super Admin.
     """
-    if not user or not user.is_authenticated:
+    if not user or not getattr(user, 'is_authenticated', False):
         return False
 
     role = (getattr(user, 'role', '') or '').lower()
-    if role in ['admin', 'hr']:
+    if role in ['admin', 'hr', 'super_admin']:
         return True
 
-    # Custom role checks for Admin / GM / HR
+    # Custom role checks for Admin / GM / HR / Super Admin
     custom_role = getattr(user, 'custom_role', None)
     if custom_role:
         c_name = (getattr(custom_role, 'name', '') or '').lower()
         c_disp = (getattr(custom_role, 'display_name', '') or '').lower()
-        if any(term in c_name or term in c_disp for term in ['hr', 'human resource', 'admin', 'gm', 'general manager']):
-            if 'super' not in c_name and 'super' not in c_disp:
-                return True
+        if any(term in c_name or term in c_disp for term in ['hr', 'human resource', 'admin', 'gm', 'general manager', 'super_admin', 'super admin']):
+            return True
 
     admin_profile = getattr(user, 'admin_profile', None)
-    if admin_profile and role != 'super_admin':
+    if admin_profile:
         return True
 
     return False
@@ -1691,7 +1690,7 @@ def get_omitted_therapist_codes_for_treatment(treatment) -> set:
 def can_approve_treatment_omission(user) -> bool:
     """
     Check if a user is authorized to approve or reject a therapist treatment omission.
-    Rule: Approval only given by Admin (Administrative GM / Management) and HR.
+    Rule: Approval given by Admin (Administrative GM / Management), HR, and Super Admin.
     """
     return can_approve_deputation(user)
 

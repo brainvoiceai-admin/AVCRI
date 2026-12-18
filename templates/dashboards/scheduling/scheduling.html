@@ -224,7 +224,6 @@
             font-size: 13px !important;
             font-weight: 600 !important;
             margin-top: 8px !important;
-            display: inline-block !important;
         }
 
         #availableSlotsDropdown {
@@ -1576,6 +1575,8 @@
                                         <div class="reschedule-option-desc">
                                             Book treatment in already registered time slot with the help of a Helping Therapist.
                                         </div>
+                                        <div id="availableHelpingList" style="display: none; margin-top: 8px; padding: 8px 10px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; font-size: 12px; color: #166534;">
+                                        </div>
                                         <div id="helpingNotAvailableMsg" style="display: none;">
                                             Helping therapist not available in registered slot
                                         </div>
@@ -2758,7 +2759,7 @@
             });
         });
     </script>
-    <script src="{% static 'js/scheduling.js' %}"></script>
+    <script src="{% static 'js/scheduling.js' %}?v=20261218b"></script>
     <script src="{% static 'js/dashboards_nav.js' %}"></script>
 
     <!-- Emergency Rescheduling Logic -->
@@ -3254,6 +3255,7 @@
                 }
 
                 const bathBadge = isBathing ? '<span class="em-opt-bathing">★ Bathing</span>' : '';
+                const helpingBadge = t.is_helping_therapist ? '<span style="font-size: 10px; background: #16a34a; color: #fff; padding: 1px 5px; border-radius: 4px; font-weight: 600;">Helping</span>' : '';
                 const selectedClass = isSelected ? 'selected' : '';
 
                 return `
@@ -3264,6 +3266,7 @@
                             <span style="font-size: 11px; background: #f1f5f9; color: #475569; padding: 1px 6px; border-radius: 4px; font-weight: 600;">
                                 ${escapeHtml(t.therapist_code)}
                             </span>
+                            ${helpingBadge}
                             ${t.is_on_call ? '<span style="font-size: 10px; background: #6f42c1; color: #fff; padding: 1px 5px; border-radius: 4px; font-weight: 600;"><i class="fas fa-phone-volume me-1"></i>On-Call</span>' : '<span style="font-size: 10px; background: #f1f5f9; color: #64748b; padding: 1px 5px; border-radius: 4px; border: 1px solid #cbd5e1;">Regular</span>'}
                         </div>
                         <div style="display: flex; align-items: center; gap: 6px;">
@@ -3329,11 +3332,13 @@
                 }
 
                 const bathBadge = isBathing ? '<span class="em-opt-bathing">★ Bathing Capable</span>' : '';
+                const helpingBadge = t.is_helping_therapist ? '<span style="font-size: 10px; background: #16a34a; color: #fff; padding: 1px 5px; border-radius: 4px; font-weight: 600;">Helping</span>' : '';
 
                 display.innerHTML = `
                     <span style="font-weight: 700; color: #1e293b; font-size: 13.5px;">${escapeHtml(t.therapist_name)}</span>
                     <span style="font-size: 11px; background: #e2e8f0; color: #334155; padding: 1px 6px; border-radius: 4px; font-weight: 600;">${escapeHtml(t.therapist_code)}</span>
                     <span class="${gradeClass}">${escapeHtml(gradeName)}</span>
+                    ${helpingBadge}
                     ${t.is_on_call ? '<span style="font-size: 10px; background: #6f42c1; color: #fff; padding: 1px 5px; border-radius: 4px; font-weight: 600;"><i class="fas fa-phone-volume me-1"></i>On-Call</span>' : ''}
                     ${bathBadge}
                 `;

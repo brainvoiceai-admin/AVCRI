@@ -745,4 +745,144 @@ class TestTherapistTreatmentOmission(TestCase):
         # Both omissions in the batch must be deleted
         self.assertEqual(TherapistTreatmentOmission.objects.filter(batch_id=batch_id).count(), 0)
 
+    def test_super_admin_can_access_and_approve_or_reject_treatment_omission(self):
+        """Super Admin can access Treatment Omission Approvals and Deputation Approvals in nav and approve/reject omissions"""
+        from django.contrib.auth import get_user_model
+        from django.test import Client
+        from django.urls import reverse
+        from masters.models import can_approve_deputation, can_approve_treatment_omission
+
+        User = get_user_model()
+        super_admin_user = User.objects.create_user(
+            username="super_admin_omission_test",
+            password="testpassword123",
+            role="super_admin",
+        )
+
+        # Permission helpers: both omission and deputation are allowed for super_admin
+        self.assertTrue(can_approve_treatment_omission(super_admin_user))
+        self.assertTrue(can_approve_deputation(super_admin_user))
+
+        client = Client()
+        client.force_login(super_admin_user)
+
+        # Approvals page loads for super_admin and nav exposes both omission and deputation approvals
+        resp = client.get(reverse('therapist_treatment_omission_approvals'))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn(reverse('therapist_treatment_omission_approvals'), html)
+        self.assertIn(reverse('therapist_deputation_approvals'), html)
+
+        # Batch approve by super_admin
+        app_batch = "TOR-SA-APPROVE-001"
+        om_app = TherapistTreatmentOmission.objects.create(
+            therapist=self.therapist_1,
+            treatment=self.therapy_a,
+            status='pending',
+            batch_id=app_batch,
+        )
+        resp_approve = client.post(
+            reverse('therapist_treatment_omission_batch_approve', args=[app_batch]),
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_approve.status_code, 200)
+        om_app.refresh_from_db()
+        self.assertEqual(om_app.status, 'approved')
+        self.assertTrue(om_app.is_active)
+        self.assertEqual(om_app.approved_by, super_admin_user)
+
+        # Batch reject by super_admin
+        rej_batch = "TOR-SA-REJECT-001"
+        om_rej = TherapistTreatmentOmission.objects.create(
+            therapist=self.therapist_1,
+            treatment=self.therapy_b,
+            status='pending',
+            batch_id=rej_batch,
+        )
+        resp_reject = client.post(
+            reverse('therapist_treatment_omission_batch_reject', args=[rej_batch]),
+            data={'approval_remarks': 'Denied by Super Admin'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_reject.status_code, 200)
+        om_rej.refresh_from_db()
+        self.assertEqual(om_rej.status, 'rejected')
+        self.assertEqual(om_rej.approved_by, super_admin_user)
+        self.assertEqual(om_rej.approval_remarks, 'Denied by Super Admin')
+        self.assertFalse(is_therapist_omitted_for_treatment(self.therapist_1, self.therapy_b))
+
+    def test_super_admin_can_access_and_approve_or_reject_deputation(self):
+        """Super Admin can view Therapist Deputation Approvals and approve/reject deputation requests."""
+        import datetime
+        from django.contrib.auth import get_user_model
+        from django.test import Client
+        from django.urls import reverse
+        from masters.models import TherapistDeputation, can_approve_deputation
+
+        User = get_user_model()
+        super_admin_user = User.objects.create_user(
+            username="super_admin_deputation_test",
+            password="testpassword123",
+            role="super_admin",
+        )
+        self.assertTrue(can_approve_deputation(super_admin_user))
+
+        client = Client()
+        client.force_login(super_admin_user)
+
+        today = datetime.date.today()
+        dep_approve = TherapistDeputation.objects.create(
+            therapist=self.therapist_1,
+            destination="External Camp A",
+            start_date=today,
+            duration_days=2,
+            end_date=today + datetime.timedelta(days=1),
+            status="pending",
+        )
+        dep_reject = TherapistDeputation.objects.create(
+            therapist=self.therapist_2,
+            destination="External Camp B",
+            start_date=today,
+            duration_days=2,
+            end_date=today + datetime.timedelta(days=1),
+            status="pending",
+        )
+
+        # Deputation approvals page loads and lists pending requests for super_admin
+        resp = client.get(reverse('therapist_deputation_approvals'))
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode('utf-8')
+        self.assertIn("Therapist Deputation Approvals", html)
+        self.assertIn("External Camp A", html)
+        self.assertIn("External Camp B", html)
+
+        # Approve via API as super_admin
+        resp_app = client.post(
+            reverse('therapist_deputation_approve', args=[dep_approve.pk]),
+            data={'approval_remarks': 'Approved by Super Admin'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_app.status_code, 200)
+        dep_approve.refresh_from_db()
+        self.therapist_1.refresh_from_db()
+        self.assertEqual(dep_approve.status, 'approved')
+        self.assertEqual(dep_approve.approved_by, super_admin_user)
+        self.assertTrue(self.therapist_1.is_deputed)
+
+        # Reject via API as super_admin
+        resp_rej = client.post(
+            reverse('therapist_deputation_reject', args=[dep_reject.pk]),
+            data={'approval_remarks': 'Rejected by Super Admin'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_rej.status_code, 200)
+        dep_reject.refresh_from_db()
+        self.therapist_2.refresh_from_db()
+        self.assertEqual(dep_reject.status, 'rejected')
+        self.assertEqual(dep_reject.approved_by, super_admin_user)
+        self.assertEqual(dep_reject.approval_remarks, 'Rejected by Super Admin')
+        self.assertFalse(self.therapist_2.is_deputed)
+
+
+
 

@@ -1178,6 +1178,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                 if last_therapists:
                                     for c in last_therapists:
                                         avoid_for_slot.discard(c)
+                                if preferred_roster_info and preferred_roster_info.get('therapist_codes_set'):
+                                    avoid_for_slot -= set(preferred_roster_info['therapist_codes_set'])
                                 if not avoid_for_slot:
                                     avoid_for_slot = None
                     except Exception as e:
@@ -1232,46 +1234,84 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                             vip_patient=pat_reg_id,
                         )
 
-                candidate_therapists = allocate_therapists(
-                    target_date,
-                    allocate_slot,
-                    therapy_req,
-                    last_therapists,
-                    needs_bath_flag,
-                    patient_gender=pat_sex,
-                    avoid_therapists=None,
-                    patient_id=pat_reg_id,
-                    patient_age=pat_age,
-                    allow_helping_fallback=True
-                )
+                if continuity_assigned and isinstance(continuity_assigned, dict) and continuity_assigned.get('assigned_therapists'):
+                    retry_req = dict(remaining_req) if 'remaining_req' in locals() else dict(therapy_req)
+                    retry_last = locals().get('last_therapists_for_remaining')
+                    retry_avoid = locals().get('continuity_codes_to_avoid')
+                    retry_bath = bool(needs_bath_flag and not continuity_assigned.get('bath_assigned'))
+                    extra_cands = allocate_therapists(
+                        target_date,
+                        allocate_slot,
+                        retry_req,
+                        retry_last,
+                        retry_bath,
+                        patient_gender=pat_sex,
+                        avoid_therapists=retry_avoid,
+                        patient_id=pat_reg_id,
+                        patient_age=pat_age,
+                        allow_helping_fallback=True,
+                    )
+                    existing_ids = {getattr(t, 'id', None) for t in candidate_therapists}
+                    for c_t in extra_cands:
+                        if getattr(c_t, 'id', None) not in existing_ids:
+                            candidate_therapists.append(c_t)
+                            existing_ids.add(getattr(c_t, 'id', None))
+                else:
+                    retry_last = locals().get('last_therapists')
+                    candidate_therapists = allocate_therapists(
+                        target_date,
+                        allocate_slot,
+                        therapy_req,
+                        retry_last,
+                        needs_bath_flag,
+                        patient_gender=pat_sex,
+                        avoid_therapists=None,
+                        patient_id=pat_reg_id,
+                        patient_age=pat_age,
+                        allow_helping_fallback=True,
+                    )
             except Exception as e:
                 print(f"[VIP FAIL-SAFE] Error during preemption/retry: {e}")
 
         if len(candidate_therapists) < req_total:
             other_vip_conflict_exists = False
-            if is_vip_booking and preferred_roster_info:
-                pref_codes = preferred_roster_info.get('therapist_codes', [])
-                conf_tbs = TherapistBooking.objects.filter(
-                    date=target_date,
-                    time_slot=allocate_slot,
-                    therapist__therapist_code__in=pref_codes,
-                    status='BOOKED'
-                ).exclude(visit=allocation)
-                if pat_reg_id:
-                    if str(pat_reg_id).isdigit():
-                        conf_tbs = conf_tbs.exclude(patient_id=int(pat_reg_id))
-                    conf_tbs = conf_tbs.exclude(visit__patient__pat_reg_no=str(pat_reg_id))
-                for c_tb in conf_tbs:
-                    c_pat = getattr(getattr(c_tb, 'visit', None), 'patient', None)
-                    if pat_reg_id and (getattr(c_pat, 'pat_reg_no', None) == str(pat_reg_id) or str(c_tb.patient_id) == str(pat_reg_id)):
-                        continue
-                    from Sheduling.vip_service import is_patient_vip
-                    if is_patient_vip(c_pat) or is_patient_vip(c_tb.patient_id):
-                        other_vip_conflict_exists = True
-                        break
+            preferred_not_on_leave_conflict = False
+            if has_preferred_pool and preferred_roster_info:
+                from allocation_engine.core.allocators.therapist_allocator import (
+                    _can_fallback_outside_preferred_pool,
+                    _get_same_patient_booked_therapist_ids,
+                    _has_other_vip_preferred_conflict,
+                )
+                from allocation_engine.core.allocators.therapist_availability import TherapistAvailabilityContext
 
+                if _has_other_vip_preferred_conflict(preferred_roster_info, target_date, allocate_slot, pat_reg_id):
+                    other_vip_conflict_exists = True
+                else:
+                    avail_ctx_chk = TherapistAvailabilityContext(target_date, allocate_slot, therapy_req)
+                    same_pat_ids = _get_same_patient_booked_therapist_ids(pat_reg_id, target_date, allocate_slot)
+                    desired_g = resolve_desired_gender(pat_sex, pat_age)
+                    bath_req_cnt = therapy_req.get("bathing_therapists_count", 0) or (1 if needs_bath_flag else 0)
+                    if not _can_fallback_outside_preferred_pool(
+                        preferred_roster_info,
+                        candidate_therapists,
+                        avail_ctx_chk,
+                        target_date,
+                        allocate_slot,
+                        pat_reg_id,
+                        desired_gender=desired_g,
+                        total_required=req_total,
+                        num_bathing_needed=bath_req_cnt,
+                        same_patient_booked_ids=same_pat_ids,
+                    ):
+                        preferred_not_on_leave_conflict = True
+
+            has_specific_pref_reason = False
             if other_vip_conflict_exists:
                 reason = "Preferred therapist is assigned to another VIP patient at this slot. Change slot to reschedule."
+                has_specific_pref_reason = True
+            elif preferred_not_on_leave_conflict:
+                reason = "Preferred therapist is not on leave and is unavailable at this slot. Change slot to reschedule."
+                has_specific_pref_reason = True
             else:
                 reason = "insufficient_therapists_available"
             
@@ -1344,23 +1384,28 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                             available += 1
                         grade_availability[grade_key] = available
                 gender_info = {"required_gender": desired_gender, "available_matching_gender": match_count, "grade_availability": grade_availability}
-                # Append concise summary into reason for UI visibility
-                try:
-                    reason = f"insufficient_therapists_available (required={req_total}, found={len(candidate_therapists)}, gender={desired_gender or 'n/a'})"
-                except Exception:
-                    pass
+                # Append concise summary into reason for UI visibility (preserve specific preferred-therapist reason)
+                if not has_specific_pref_reason:
+                    try:
+                        reason = f"insufficient_therapists_available (required={req_total}, found={len(candidate_therapists)}, gender={desired_gender or 'n/a'})"
+                    except Exception:
+                        pass
             except Exception:
                 gender_info = {}
             therapists_for_audit = [therapist_entry(t, False) for t in candidate_therapists]
-            # Update booking status to failed
+            # Update booking status to failed and clean up any partial Pass-1 locks when persisting
             try:
                 try:
                     fail_reason = reason
                 except NameError:
                     fail_reason = 'insufficient_therapists_available'
-                booking.status = 'failed'
-                booking.failure_reason = (str(fail_reason) or '')[:512]
-                booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
+                if create_bookings:
+                    from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
+                    cleanup_failed_booking_resources(booking, failure_reason=fail_reason)
+                else:
+                    booking.status = 'failed'
+                    booking.failure_reason = (str(fail_reason) or '')[:512]
+                    booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
             except Exception as e:
                 print(f"Error updating booking {booking_id} to failed: {e}")
             
@@ -1445,31 +1490,35 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 pat_age = getattr(getattr(allocation, 'patient', None), 'pat_age', None)
                 desired_gender = resolve_desired_gender(pat_sex, pat_age) if (pat_sex or pat_age) else 'n/a'
                 reason = f"insufficient_therapists_available (required={req_total}, found={unique_count}, gender={desired_gender})"
-                print(f"[CONTINUITY PASS2] ❌ Not enough unique therapists after de-duplication: required={req_total}, unique={unique_count}")
-                try:
+            print(f"[CONTINUITY PASS2] ❌ Not enough unique therapists after de-duplication: required={req_total}, unique={unique_count}")
+            try:
+                if create_bookings:
+                    from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
+                    cleanup_failed_booking_resources(booking, failure_reason=reason)
+                else:
                     booking.status = 'failed'
                     booking.failure_reason = (reason or '')[:512]
                     booking.save(update_fields=['status', 'failure_reason', 'updated_at'])
-                    print(f"[CONTINUITY PASS2] Booking {booking_id} marked as failed (user message): {reason}")
-                except Exception as e:
-                    print(f"[CONTINUITY PASS2] Could not update booking status: {e}")
-                if AllocationAttempt:
-                    try:
-                        AllocationAttempt.objects.create(
-                            visit=None, therapy=None, date=target_date,
-                            requested_time_slot=canonical_slot, requested_time_slot_value=requested_slot_value or '',
-                            status='FAILED', reason=reason,
-                            extra={"booking_id": booking_id, "therapists": [therapist_entry(t, False) for t in assigned_therapists]}
-                        )
-                    except Exception:
-                        pass
-                tasks.append({
-                    "booking_id": booking_id, "allocation_id": therapy_allocation_id, "date": target_date.isoformat(),
-                    "therapy_name": therapy_name, "slot": requested_slot_value, "status": "FAILED", "reason": reason,
-                    "room_no": getattr(booking.room, 'room_no', None) if getattr(booking, 'room', None) else None,
-                    "therapists": [therapist_entry(t, False) for t in assigned_therapists]
-                })
-                continue
+                print(f"[CONTINUITY PASS2] Booking {booking_id} marked as failed (user message): {reason}")
+            except Exception as e:
+                print(f"[CONTINUITY PASS2] Could not update booking status: {e}")
+            if AllocationAttempt:
+                try:
+                    AllocationAttempt.objects.create(
+                        visit=None, therapy=None, date=target_date,
+                        requested_time_slot=canonical_slot, requested_time_slot_value=requested_slot_value or '',
+                        status='FAILED', reason=reason,
+                        extra={"booking_id": booking_id, "therapists": [therapist_entry(t, False) for t in assigned_therapists]}
+                    )
+                except Exception:
+                    pass
+            tasks.append({
+                "booking_id": booking_id, "allocation_id": therapy_allocation_id, "date": target_date.isoformat(),
+                "therapy_name": therapy_name, "slot": requested_slot_value, "status": "FAILED", "reason": reason,
+                "room_no": getattr(booking.room, 'room_no', None) if getattr(booking, 'room', None) else None,
+                "therapists": [therapist_entry(t, False) for t in assigned_therapists]
+            })
+            continue
 
         bath_assigned = None
         

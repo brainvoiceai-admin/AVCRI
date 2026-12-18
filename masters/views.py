@@ -3989,19 +3989,112 @@ class TherapistMasterForm(forms.ModelForm):
             if master_qs.exists():
                 self.add_error('employee_code', f'Employee code "{employee_code}" is already in use by another therapist.')
 
-            # Check uniqueness against TherapistProfile
-            from authentication.models import TherapistProfile
-            profile_qs = TherapistProfile.objects.filter(employee_code__iexact=employee_code)
-            if self.instance and self.instance.pk and self.instance.therapist_profile_id:
-                profile_qs = profile_qs.exclude(pk=self.instance.therapist_profile_id)
-            elif self.instance and self.instance.pk and self.instance.therapist_code:
-                profile_qs = profile_qs.exclude(therapist_code=self.instance.therapist_code)
-            if profile_qs.exists():
+            # Check uniqueness against active TherapistProfile records still linked to another TherapistMaster
+            if _find_conflicting_therapist_profiles(employee_code, instance=self.instance):
                 self.add_error('employee_code', f'Employee code "{employee_code}" is already in use by an existing therapist profile.')
         else:
             cleaned_data['employee_code'] = None
 
         return cleaned_data
+
+
+def _find_conflicting_therapist_profiles(employee_code, instance=None):
+    """Return TherapistProfile rows with matching employee_code still linked to another TherapistMaster."""
+    if not employee_code:
+        return []
+    from authentication.models import TherapistProfile
+    profile_qs = TherapistProfile.objects.filter(employee_code__iexact=employee_code)
+    if instance and instance.pk:
+        if getattr(instance, 'therapist_profile_id', None):
+            profile_qs = profile_qs.exclude(pk=instance.therapist_profile_id)
+        if getattr(instance, 'therapist_code', None):
+            profile_qs = profile_qs.exclude(therapist_code=instance.therapist_code)
+    conflicts = []
+    for prof in profile_qs:
+        has_master = TherapistMaster.objects.filter(
+            db_models.Q(therapist_profile=prof) | db_models.Q(therapist_code=prof.therapist_code)
+        ).exists()
+        if has_master:
+            conflicts.append(prof)
+    return conflicts
+
+
+def _release_orphaned_therapist_profile_employee_code(employee_code, keep_profile_id=None):
+    """Clear employee_code on any orphaned TherapistProfile (no TherapistMaster) so unique constraint won't block reuse."""
+    if not employee_code:
+        return
+    from authentication.models import TherapistProfile
+    qs = TherapistProfile.objects.filter(employee_code__iexact=employee_code)
+    if keep_profile_id:
+        qs = qs.exclude(pk=keep_profile_id)
+    for prof in qs:
+        has_master = TherapistMaster.objects.filter(
+            db_models.Q(therapist_profile=prof) | db_models.Q(therapist_code=prof.therapist_code)
+        ).exists()
+        if not has_master:
+            prof.employee_code = None
+            prof.save(update_fields=['employee_code'])
+
+
+def _release_deleted_therapist_profile(therapist):
+    """Release employee_code and deactivate user on profile(s) linked to a deleted TherapistMaster."""
+    if not therapist:
+        return
+    from authentication.models import TherapistProfile
+    profile_ids = set()
+    if getattr(therapist, 'therapist_profile_id', None):
+        profile_ids.add(therapist.therapist_profile_id)
+    profiles = list(
+        TherapistProfile.objects.filter(
+            db_models.Q(pk__in=profile_ids) | db_models.Q(therapist_code=therapist.therapist_code)
+        ).select_related('user')
+    )
+    for prof in profiles:
+        if prof.employee_code is not None:
+            prof.employee_code = None
+            prof.save(update_fields=['employee_code'])
+        if getattr(prof, 'user', None) and prof.user.is_active:
+            prof.user.is_active = False
+            prof.user.save(update_fields=['is_active'])
+    if getattr(therapist, 'user', None) and therapist.user.is_active:
+        therapist.user.is_active = False
+        therapist.user.save(update_fields=['is_active'])
+
+def _sync_patient_therapist(therapist_master):
+    """Ensure Patient.models.Therapist stays in sync with TherapistMaster on create/update."""
+    if not therapist_master or not getattr(therapist_master, 'therapist_code', None):
+        return None
+    from Patient.models import Therapist as PatientTherapist
+    grade_name = (
+        therapist_master.therapist_grade.name
+        if getattr(therapist_master, 'therapist_grade', None)
+        else 'Junior'
+    )
+    pt, created = PatientTherapist.objects.get_or_create(
+        therapist_code=therapist_master.therapist_code,
+        defaults={
+            'therapist_name': therapist_master.therapist_name or therapist_master.therapist_code,
+            'therapist_grade': grade_name,
+            'is_bathing_therapist': bool(getattr(therapist_master, 'is_bathing_therapist', True)),
+        },
+    )
+    if not created:
+        changed = False
+        new_name = therapist_master.therapist_name or therapist_master.therapist_code
+        new_bath = bool(getattr(therapist_master, 'is_bathing_therapist', True))
+        if pt.therapist_name != new_name:
+            pt.therapist_name = new_name
+            changed = True
+        if pt.therapist_grade != grade_name:
+            pt.therapist_grade = grade_name
+            changed = True
+        if pt.is_bathing_therapist != new_bath:
+            pt.is_bathing_therapist = new_bath
+            changed = True
+        if changed:
+            pt.save()
+    return pt
+
 
 @method_decorator(login_required, name='dispatch')
 @method_decorator(_master_module_access('therapist_master_manage'), name='dispatch')
@@ -4131,6 +4224,7 @@ class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
         from authentication.models import TherapistProfile
         # Get grade name for profile (if grade is a ForeignKey)
         grade_name = therapist_grade.name if therapist_grade else 'Junior'
+        _release_orphaned_therapist_profile_employee_code(employee_code)
         therapist_profile = TherapistProfile.objects.create(
             user=user,
             therapist_code=therapist_code,
@@ -4143,11 +4237,15 @@ class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
         instance.user = user
         instance.therapist_profile = therapist_profile
         instance.employee_code = employee_code or None
+        instance.is_bathing_therapist = bool(form.cleaned_data.get('is_bathing_therapist', True))
+        instance.is_helping_therapist = bool(form.cleaned_data.get('is_helping_therapist', False))
+        instance.is_active = bool(form.cleaned_data.get('is_active', True))
         instance.is_on_call = form.cleaned_data.get('is_on_call', False)
         instance.on_call_status = form.cleaned_data.get('on_call_status', True)
         instance.on_call_start_date = form.cleaned_data.get('on_call_start_date')
         instance.on_call_end_date = form.cleaned_data.get('on_call_end_date')
         instance.save()
+        _sync_patient_therapist(instance)
         self.object = instance
 
         if instance.is_on_call:
@@ -4315,11 +4413,16 @@ class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
 
         # Sync grade, employee_code and is_bathing_therapist to therapist_profile if exists
         if self.object.therapist_profile:
+            _release_orphaned_therapist_profile_employee_code(
+                self.object.employee_code,
+                keep_profile_id=self.object.therapist_profile.pk,
+            )
             if self.object.therapist_grade:
                 self.object.therapist_profile.therapist_grade = self.object.therapist_grade.name
             self.object.therapist_profile.employee_code = self.object.employee_code
             self.object.therapist_profile.is_bathing_therapist = self.object.is_bathing_therapist
             self.object.therapist_profile.save()
+        _sync_patient_therapist(self.object)
 
         # Save on-call slots if on-call
         if self.object.is_on_call:
@@ -4582,11 +4685,11 @@ def mark_therapist_deputed_api(request):
 def approve_therapist_deputation_api(request, pk):
     """
     Approve a therapist deputation request.
-    Approval only given by Admin (GM) and HR (not Super Admin).
+    Approval given by Admin (GM), HR, and Super Admin.
     Once approved, the therapist will not come under scheduling for the duration.
     """
     if not can_approve_deputation(request.user):
-        msg = "Permission denied: Deputation approval can only be given by Admin (GM) and HR (not Super Admin)."
+        msg = "Permission denied: Deputation approval can only be given by Admin (GM), HR, and Super Admin."
         if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
             return JsonResponse({'error': msg}, status=403)
         messages.error(request, msg)
@@ -4642,10 +4745,10 @@ def approve_therapist_deputation_api(request, pk):
 def reject_therapist_deputation_api(request, pk):
     """
     Reject a therapist deputation request.
-    Approval only given by Admin (GM) and HR (not Super Admin).
+    Approval given by Admin (GM), HR, and Super Admin.
     """
     if not can_approve_deputation(request.user):
-        msg = "Permission denied: Deputation rejection can only be given by Admin (GM) and HR (not Super Admin)."
+        msg = "Permission denied: Deputation rejection can only be given by Admin (GM), HR, and Super Admin."
         if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
             return JsonResponse({'error': msg}, status=403)
         messages.error(request, msg)
@@ -4698,10 +4801,10 @@ def reject_therapist_deputation_api(request, pk):
 @login_required
 def therapist_deputation_approvals_view(request):
     """
-    Dedicated dashboard view for Admin (GM) and HR to view, approve, and manage deputations.
+    Dedicated dashboard view for Admin (GM), HR, and Super Admin to view, approve, and manage deputations.
     """
     if not can_approve_deputation(request.user):
-        messages.error(request, "Permission denied: Deputation approvals can only be accessed by Admin (GM) and HR.")
+        messages.error(request, "Permission denied: Deputation approvals can only be accessed by Admin (GM), HR, and Super Admin.")
         return redirect('therapist_master_manage')
 
     import datetime
@@ -4874,7 +4977,7 @@ def approve_therapist_treatment_omission_api(request, pk):
     Once approved, the therapist will NOT be scheduled for this treatment.
     """
     if not can_approve_treatment_omission(request.user):
-        msg = "Permission denied: Treatment omission approval can only be given by Admin (GM) and HR."
+        msg = "Permission denied: Treatment omission approval can only be given by Admin (GM), HR, and Super Admin."
         if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
             return JsonResponse({'success': False, 'message': msg}, status=403)
         try:
@@ -4938,7 +5041,7 @@ def reject_therapist_treatment_omission_api(request, pk):
     Strictly Admin (GM) and HR.
     """
     if not can_approve_treatment_omission(request.user):
-        msg = "Permission denied: Treatment omission rejection can only be given by Admin (GM) and HR."
+        msg = "Permission denied: Treatment omission rejection can only be given by Admin (GM), HR, and Super Admin."
         if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
             return JsonResponse({'success': False, 'message': msg}, status=403)
         try:
@@ -5041,7 +5144,7 @@ def approve_therapist_treatment_omission_batch_api(request, batch_id):
     Strictly Admin (GM) and HR.
     """
     if not can_approve_treatment_omission(request.user):
-        msg = "Permission denied: Treatment omission approval can only be given by Admin (GM) and HR."
+        msg = "Permission denied: Treatment omission approval can only be given by Admin (GM), HR, and Super Admin."
         if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
             return JsonResponse({'success': False, 'message': msg}, status=403)
         messages.error(request, msg)
@@ -5114,7 +5217,7 @@ def reject_therapist_treatment_omission_batch_api(request, batch_id):
     Strictly Admin (GM) and HR.
     """
     if not can_approve_treatment_omission(request.user):
-        msg = "Permission denied: Treatment omission rejection can only be given by Admin (GM) and HR."
+        msg = "Permission denied: Treatment omission rejection can only be given by Admin (GM), HR, and Super Admin."
         if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
             return JsonResponse({'success': False, 'message': msg}, status=403)
         try:
@@ -5315,7 +5418,7 @@ def therapist_treatment_omission_approvals_view(request):
     Considers all treatments requested together for a therapist as a single request.
     """
     if not can_approve_treatment_omission(request.user):
-        messages.error(request, "Permission denied: Treatment omission approvals can only be accessed by Admin (GM) and HR.")
+        messages.error(request, "Permission denied: Treatment omission approvals can only be accessed by Admin (GM), HR, and Super Admin.")
         return redirect('therapist_master_manage')
 
     pending_list = TherapistTreatmentOmission.objects.filter(status='pending', is_active=True).select_related(
@@ -6284,6 +6387,7 @@ def bulk_upload_master(request):
                         
                         is_active = _parse_boolean(row.get('is_active', True))
                         is_bathing = _parse_boolean(row.get('is_bathing_therapist', False))
+                        is_helping = _parse_boolean(row.get('is_helping_therapist', False))
                         therapist_gender = str(row.get('therapist_gender', '')).strip() or None
                         employee_code = str(row.get('employee_code', '')).strip() or None
                         
@@ -6296,6 +6400,7 @@ def bulk_upload_master(request):
                                 'employee_code': employee_code,
                                 'therapist_gender': therapist_gender,
                                 'is_bathing_therapist': is_bathing,
+                                'is_helping_therapist': is_helping,
                                 'is_active': is_active,
                             }
                         )
@@ -6305,10 +6410,13 @@ def bulk_upload_master(request):
                             therapist.employee_code = employee_code
                             therapist.therapist_gender = therapist_gender
                             therapist.is_bathing_therapist = is_bathing
+                            therapist.is_helping_therapist = is_helping
                             therapist.is_active = is_active
                             therapist.save()
+                            _sync_patient_therapist(therapist)
                             updated_count += 1
                         else:
+                            _sync_patient_therapist(therapist)
                             created_count += 1
                     except Exception as e:
                         error_count += 1
@@ -6377,6 +6485,7 @@ def therapist_master_delete(request, pk):
     therapist = get_object_or_404(TherapistMaster, pk=pk)
     therapist_name = therapist.therapist_name
     therapist_code = therapist.therapist_code
+    _release_deleted_therapist_profile(therapist)
     therapist.delete()
     _log_master_audit(request, 'delete', 'TherapistMaster', str(pk), f'Deleted TherapistMaster: {therapist_name} ({therapist_code})')
     messages.success(request, f'Therapist "{therapist_name}" ({therapist_code}) deleted successfully.')
@@ -6705,6 +6814,7 @@ def delete_therapist(request, therapist_id):
     try:
         therapist = get_object_or_404(TherapistMaster, id=therapist_id)
         name, code = therapist.therapist_name, therapist.therapist_code
+        _release_deleted_therapist_profile(therapist)
         therapist.delete()
         _log_master_audit(request, 'delete', 'TherapistMaster', str(therapist_id), f'Deleted TherapistMaster (API): {name} ({code})')
         return JsonResponse({'success': True})

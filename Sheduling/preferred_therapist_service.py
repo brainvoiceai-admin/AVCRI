@@ -1127,8 +1127,9 @@ def toggle_doctor_patient_allowance(
             month=month
         ).first()
 
-        # 1. ENFORCE: Only the particular treating doctor can give access!
-        if not is_user_patient_treating_doctor(doctor_user, reg_str):
+        # 1. ENFORCE: Only the particular treating doctor (or super_admin) can give access!
+        is_super_admin = getattr(doctor_user, 'role', '') == 'super_admin'
+        if not is_super_admin and not is_user_patient_treating_doctor(doctor_user, reg_str):
             _, treating_code, treating_name = resolve_treating_doctor_for_patient(reg_str)
             doc_label = treating_name or (f"Dr. {treating_code}" if treating_code else "the assigned treating doctor")
             quota = DoctorPatientPreferenceAllowance.get_monthly_quota(doctor_user, year, month)
@@ -1189,7 +1190,8 @@ def toggle_doctor_patient_allowance(
         if hasattr(doctor_user, 'doctor_profile') and doctor_user.doctor_profile:
             doc_code = doctor_user.doctor_profile.doctor_id or ''
         doc_name = doctor_user.get_full_name() or doctor_user.username
-        if not doc_name.lower().startswith('dr'):
+        is_real_doc = getattr(doctor_user, 'role', '') == 'doctor' or bool(doc_code)
+        if is_real_doc and not doc_name.lower().startswith('dr'):
             doc_name = f"Dr. {doc_name}"
 
         if not patient_name:
@@ -2330,30 +2332,50 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
                 allocated_therapists.append(cand)
                 remaining_needed -= 1
 
-        # Check if any preferred therapist is assigned to ANOTHER VIP patient at this slot (blocks fallback only for VIP)
+        # Check if any preferred therapist is unavailable without being on leave
+        # (e.g. assigned to another VIP/preferred patient, session-capped, or shift-blocked).
+        # Outside fallback is ONLY allowed when unassigned preferred therapists are genuinely on leave/omitted/deputed.
         other_vip_conflict_exists = False
-        if is_vip_booking:
-            for c in roster_codes:
-                conf_tb_qs = TherapistBooking.objects.filter(
-                    date=b_date,
-                    time_slot=slot,
-                    therapist__therapist_code=c,
-                    status='BOOKED'
-                ).exclude(visit=allocation)
-                if patient_ids:
-                    conf_tb_qs = conf_tb_qs.exclude(patient_id__in=patient_ids)
-                for conf_tb in conf_tb_qs:
-                    c_pat = getattr(getattr(conf_tb, 'visit', None), 'patient', None)
-                    if getattr(c_pat, 'pat_reg_no', None) in candidate_keys:
-                        continue
-                    if is_patient_vip(c_pat) or is_patient_vip(conf_tb.patient_id):
-                        other_vip_conflict_exists = True
-                        break
-                if other_vip_conflict_exists:
+        for c in roster_codes:
+            conf_tb_qs = TherapistBooking.objects.filter(
+                date=b_date,
+                time_slot=slot,
+                therapist__therapist_code=c,
+                status='BOOKED'
+            ).exclude(visit=allocation)
+            if patient_ids:
+                conf_tb_qs = conf_tb_qs.exclude(patient_id__in=patient_ids)
+            for conf_tb in conf_tb_qs:
+                c_pat = getattr(getattr(conf_tb, 'visit', None), 'patient', None)
+                if getattr(c_pat, 'pat_reg_no', None) in candidate_keys:
+                    continue
+                if is_patient_vip(c_pat) or is_patient_vip(conf_tb.patient_id):
+                    other_vip_conflict_exists = True
                     break
+            if other_vip_conflict_exists:
+                break
 
-        # Step 3b: Fallback when remaining_needed > 0 and not blocked by another VIP conflict
+        can_fallback_outside = False
         if remaining_needed > 0 and not other_vip_conflict_exists:
+            from allocation_engine.core.allocators.therapist_allocator import _can_fallback_outside_preferred_pool
+            from allocation_engine.core.allocators.therapist_availability import TherapistAvailabilityContext
+
+            avail_ctx_re = TherapistAvailabilityContext(b_date, slot, reqs)
+            can_fallback_outside = _can_fallback_outside_preferred_pool(
+                pref_roster,
+                allocated_therapists,
+                avail_ctx_re,
+                b_date,
+                slot,
+                reg_str,
+                unpreferred_codes=unpref_set,
+                desired_gender=desired_gender,
+                total_required=needed_total,
+                num_bathing_needed=req_bath_cnt,
+            )
+
+        # Step 3b: Fallback ONLY when remaining_needed > 0 and unassigned preferred therapists are on leave
+        if remaining_needed > 0 and can_fallback_outside:
             from masters.models import (
                 is_therapist_on_emergency_leave,
                 is_therapist_deputed,
@@ -2484,7 +2506,7 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
                 reassigned_count += 1
                 continue
         else:
-            if other_vip_conflict_exists:
+            if other_vip_conflict_exists and is_vip_booking:
                 booking.status = 'failed'
                 booking.failure_reason = 'Preferred therapist is assigned to another VIP patient at this slot. Change slot to reschedule.'
                 booking.save(update_fields=['status', 'failure_reason'])

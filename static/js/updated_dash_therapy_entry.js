@@ -300,16 +300,23 @@ $(function () {
       });
   }
 
-  // From date: allow today or future (no past dates)
+  // From date: allow today or future (no past dates), default to tomorrow
   function _todayStr() {
     const d = new Date();
     return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
   }
+  function _tomorrowStr() {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
   function _defaultFromDate() {
-    return _todayStr();
+    return _tomorrowStr();
   }
   (function setFromDateMin() {
-    $fromDate.attr('min', _todayStr());
+    const today = _todayStr();
+    $fromDate.attr('min', today);
+    $toDate.attr('min', today);
   })();
   const $therapyUsageInput = $('#therapy-usage-input');
   const $procuredSelect = $('#procured-select');
@@ -1582,6 +1589,9 @@ $(function () {
 
   // Auto-calculate To Date when From Date or Days changes
   $fromDate.on('change', function () {
+    const fVal = $fromDate.val();
+    const today = _todayStr();
+    $toDate.attr('min', (fVal && fVal >= today) ? fVal : today);
     calcDays(); // Calculate days if To Date is set
     if ($daysInput.val()) {
       calcToDate(); // Auto-calculate To Date if Days is set
@@ -1619,6 +1629,11 @@ $(function () {
     if (!therapy) { alert('Select a therapy'); return; }
     const from = $fromDate.val(), to = $toDate.val();
     if (!from || !to) { alert('Please set From and To dates'); return; }
+    if (from < _todayStr() || to < _todayStr()) {
+      alert('Previous dates cannot be selected. Please choose today or a future date.');
+      $fromDate.focus();
+      return;
+    }
     if (from > to) { alert('From must be <= To'); return; }
 
     const isInternal = isInternalTreatment();

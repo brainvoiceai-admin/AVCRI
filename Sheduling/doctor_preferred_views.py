@@ -49,7 +49,7 @@ from .hospital_doctor_lookup import (
 
 
 @login_required
-@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin', 'super_admin'))
 def doctor_patients_vip_repeated_view(request):
     """
     Page in Doctor's Profile / Doctor Area:
@@ -76,7 +76,7 @@ def doctor_patients_vip_repeated_view(request):
 
 
 @login_required
-@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin', 'super_admin'))
 @require_http_methods(["GET"])
 def get_doctor_patients_vip_repeated_api(request):
     """
@@ -434,7 +434,9 @@ def get_doctor_patients_vip_repeated_api(request):
         if (not room or str(room).strip().upper() in ['N/A', 'NONE', '0', '']) and not has_alloc and not is_my_doc_pat:
             continue
 
-        if is_doctor and not is_admin:
+        if getattr(request.user, 'role', '') == 'super_admin':
+            is_treating_doctor = True
+        elif is_doctor and not is_admin:
             dc_val = h_row.get('doctcode') if h_row else None
             if not patient_belongs_to_doctor(reg_no, dc_val, local_doc_map=local_doc_map):
                 continue
@@ -595,7 +597,7 @@ def get_doctor_patients_vip_repeated_api(request):
 
 
 @login_required
-@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin', 'super_admin'))
 @require_http_methods(["POST"])
 def toggle_doctor_patient_allowance_api(request):
     """

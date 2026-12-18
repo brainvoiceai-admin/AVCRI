@@ -828,5 +828,106 @@ class DoctorQuotaAndPreferredTherapistTests(TestCase):
         self.assertEqual(data['status'], 'error')
         self.assertIn("already selected", data['message'])
 
+    def test_super_admin_can_allow_preferred_and_unpreferred_and_approve_requests(self):
+        """Super Admin can allow preferred/unpreferred therapist allowances for any patient and approve/reject preference requests."""
+        from django.contrib.auth import get_user_model
+        from Sheduling.models import TherapistPreferenceRequest
+        from Sheduling.preferred_therapist_service import is_user_patient_treating_doctor
+
+        User = get_user_model()
+        super_admin_user = User.objects.create_user(
+            username="super_admin_pref_test",
+            password="testpassword123",
+            role="super_admin",
+        )
+
+        # super_admin is not marked as the treating doctor in isolation, keeping non-doctor helper strict
+        self.assertFalse(is_user_patient_treating_doctor(super_admin_user, self.vip_reg))
+
+        # 1. Service-level toggle by super_admin grants both preferred and unpreferred allowances
+        res = toggle_doctor_patient_allowance(
+            doctor_user=super_admin_user,
+            patient_reg_no=self.vip_reg,
+            patient_name="Test VIP Patient",
+            allow_preferred=True,
+            allow_unpreferred=True,
+        )
+        self.assertEqual(res['status'], 'allowed')
+        self.assertTrue(res['is_allowed'])
+        self.assertTrue(res['allow_preferred'])
+        self.assertTrue(res['allow_unpreferred'])
+
+        # 2. HTTP API toggle_doctor_patient_allowance_api succeeds for super_admin
+        client = Client()
+        client.force_login(super_admin_user)
+        resp = client.post(
+            reverse('toggle_doctor_patient_allowance_api'),
+            data=json.dumps({
+                'patient_reg_no': self.vip_reg,
+                'patient_name': "Test VIP Patient",
+                'allow_preferred': False,
+                'allow_unpreferred': True,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['status'], 'success')
+        self.assertFalse(body['allow_preferred'])
+        self.assertTrue(body['allow_unpreferred'])
+
+        allowance = DoctorPatientPreferenceAllowance.objects.get(patient_reg_no=self.vip_reg)
+        self.assertFalse(allowance.allow_preferred)
+        self.assertTrue(allowance.allow_unpreferred)
+
+        # 3. Super Admin can inspect pending requests (can_approve=True) and approve/reject them
+        pref_req = TherapistPreferenceRequest.objects.create(
+            patient_id=self.vip_reg,
+            patient_name="Test VIP Patient",
+            preferred_therapist_codes=["PREF_T1"],
+            preferred_therapist_names=["Preferred Therapist 1"],
+            treating_doctor_code="DOC_01",
+            treating_doctor_name="Dr. Doc",
+            requested_by=self.staff_user,
+            status="PENDING",
+        )
+        unpref_req = TherapistPreferenceRequest.objects.create(
+            patient_id=self.vip_reg,
+            patient_name="Test VIP Patient",
+            unpreferred_therapist_codes=["PREF_T2"],
+            unpreferred_therapist_names=["Preferred Therapist 2"],
+            treating_doctor_code="DOC_01",
+            treating_doctor_name="Dr. Doc",
+            requested_by=self.staff_user,
+            status="PENDING",
+        )
+
+        list_resp = client.get(reverse('get_pending_preference_requests_api'))
+        self.assertEqual(list_resp.status_code, 200)
+        reqs_by_id = {r['id']: r for r in list_resp.json()['requests']}
+        self.assertTrue(reqs_by_id[pref_req.id]['can_approve'])
+        self.assertTrue(reqs_by_id[unpref_req.id]['can_approve'])
+
+        app_resp = client.post(
+            reverse('doctor_approve_therapist_preference_api', args=[pref_req.id]),
+            data=json.dumps({}),
+            content_type='application/json',
+        )
+        self.assertEqual(app_resp.status_code, 200)
+        pref_req.refresh_from_db()
+        self.assertEqual(pref_req.status, 'APPROVED')
+        self.assertEqual(pref_req.approved_by, super_admin_user)
+
+        rej_resp = client.post(
+            reverse('doctor_reject_therapist_preference_api', args=[unpref_req.id]),
+            data=json.dumps({'reason': 'Rejected by Super Admin'}),
+            content_type='application/json',
+        )
+        self.assertEqual(rej_resp.status_code, 200)
+        unpref_req.refresh_from_db()
+        self.assertEqual(unpref_req.status, 'REJECTED')
+        self.assertEqual(unpref_req.approved_by, super_admin_user)
+
+
 
 
