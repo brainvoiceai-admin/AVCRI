@@ -2291,7 +2291,14 @@ $(function () {
     const p = addedPrescriptions[index];
     if (!p) return;
 
-    let infoText = `Prescription: ${p.prescription_name} — Allowed cancel range: ${formatDate(p.from_date) || '—'} → ${formatDate(p.to_date) || '—'}`;
+    const todayStr = localTodayStr();
+    const allowedStart = (p.from_date && p.from_date > todayStr) ? p.from_date : todayStr;
+    const hasEditableRange = !p.to_date || allowedStart <= p.to_date;
+    const allowedRangeText = (p.from_date && p.to_date)
+      ? (hasEditableRange ? `${formatDate(allowedStart)} → ${formatDate(p.to_date)}` : `Locked (can cancel from ${formatDate(todayStr)} onwards)`)
+      : `${formatDate(p.from_date) || '—'} → ${formatDate(p.to_date) || '—'}`;
+
+    let infoText = `Prescription: ${p.prescription_name} — Allowed cancel range: ${allowedRangeText}`;
 
     // Set initial info text (will be updated with cancelled dates if available)
     $('#cancel-modal-info').html(infoText.replace(/\n/g, '<br>'));
@@ -2306,7 +2313,7 @@ $(function () {
       const actuallyCancelledDates = cancelledRangeDates.filter(date => !resumedDates.has(date));
 
       // Update info text with individual cancelled dates
-      let updatedInfoText = `Prescription: ${p.prescription_name} — Allowed cancel range: ${formatDate(p.from_date) || '—'} → ${formatDate(p.to_date) || '—'}`;
+      let updatedInfoText = `Prescription: ${p.prescription_name} — Allowed cancel range: ${allowedRangeText}`;
       if (actuallyCancelledDates.length > 0) {
         // Show individual cancelled dates
         const datesList = actuallyCancelledDates.map(d => formatDate(d)).join(', ');
@@ -2315,31 +2322,25 @@ $(function () {
       $('#cancel-modal-info').html(updatedInfoText);
     }
 
-    // ALWAYS reset and set the date inputs to the current prescription's date range
+    // ALWAYS reset and set the date inputs to the current prescription's cancellable date range (>= today)
     // Clear any previous values first
     $cancelFrom.val('');
     $cancelTo.val('');
 
-    // Set min/max based on prescription date range
-    if (p.from_date) {
-      $cancelFrom.attr('min', p.from_date);
-      $cancelFrom.attr('max', p.to_date || p.from_date);
-    } else {
-      $cancelFrom.removeAttr('min');
-      $cancelFrom.removeAttr('max');
-    }
-
+    // Set min/max based on prescription date range clamped to today onwards
+    $cancelFrom.attr('min', allowedStart);
+    $cancelTo.attr('min', allowedStart);
     if (p.to_date) {
+      $cancelFrom.attr('max', p.to_date);
       $cancelTo.attr('max', p.to_date);
-      $cancelTo.attr('min', p.from_date || p.to_date);
     } else {
+      $cancelFrom.removeAttr('max');
       $cancelTo.removeAttr('max');
-      $cancelTo.removeAttr('min');
     }
 
-    // ALWAYS set default values to the current prescription's date range (not previous values)
-    if (p.from_date && p.to_date) {
-      $cancelFrom.val(p.from_date);
+    // ALWAYS set default values to the current cancellable date range
+    if (p.from_date && p.to_date && hasEditableRange) {
+      $cancelFrom.val(allowedStart);
       $cancelTo.val(p.to_date);
     }
 
@@ -2354,10 +2355,12 @@ $(function () {
     const p = addedPrescriptions[cancelingPrescriptionIndex];
     if (!p) return;
     const cfrom = $cancelFrom.val(), cto = $cancelTo.val(), reason = $cancelReason.val().trim();
+    const todayStr = localTodayStr();
     if (!cfrom || !cto) { alert('Pick both Cancel From and Cancel To'); return; }
     if (cfrom > cto) { alert('Cancel From must be <= Cancel To'); return; }
     if (p.from_date && cfrom < p.from_date) { alert('Cancel From < prescription start'); return; }
     if (p.to_date && cto > p.to_date) { alert('Cancel To > prescription end'); return; }
+    if (cfrom < todayStr) { alert(`Past dates are locked. You can cancel from ${todayStr} onwards.`); return; }
     if (!reason) { alert('Cancellation reason is mandatory'); return; }
 
     // IMMEDIATELY update local data BEFORE server call - EXACTLY like therapy entry

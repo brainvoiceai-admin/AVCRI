@@ -544,3 +544,28 @@ class TodayCancelUpdateAndStatusCountsTests(TestCase):
         rx_row = next(r for r in json.loads(_get_rx("patient_prescriptions", {"patient_reg_no": self.patient.pat_reg_no}).content) if r["id"] == rx_id)
         self.assertFalse(rx_row["today_is_cancelled"])
         self.assertTrue(rx_row["today_is_resumed"])
+
+    def test_cancel_modal_clamps_allowed_cancel_range_to_today_onwards(self):
+        """
+        Both therapy entry and prescription entry Request Cancellation modals must display and default
+        to max(from_date, today) as the allowed cancel start date rather than showing locked past dates.
+        """
+        from django.conf import settings
+        th_js = (settings.BASE_DIR / "static/js/updated_dash_therapy_entry.js").read_text(encoding="utf-8")
+        self.assertIn("const allowedStart = (t.from_date && t.from_date > todayStr) ? t.from_date : todayStr;", th_js)
+        self.assertIn("$cancelFrom.attr('min', allowedStart);", th_js)
+        self.assertIn("$cancelTo.attr('min', allowedStart);", th_js)
+        self.assertIn("$cancelFrom.val(allowedStart);", th_js)
+        self.assertIn("Allowed cancel range: ${allowedRangeText}", th_js)
+
+        rx_js = (settings.BASE_DIR / "static/js/updated_dash_prescription_entry.js").read_text(encoding="utf-8")
+        self.assertIn("const allowedStart = (p.from_date && p.from_date > todayStr) ? p.from_date : todayStr;", rx_js)
+        self.assertIn("$cancelFrom.attr('min', allowedStart);", rx_js)
+        self.assertIn("$cancelTo.attr('min', allowedStart);", rx_js)
+        self.assertIn("$cancelFrom.val(allowedStart);", rx_js)
+        self.assertIn("Allowed cancel range: ${allowedRangeText}", rx_js)
+
+        th_tpl = (settings.BASE_DIR / "templates/dashboards/prescriptions/therapy_entry.html").read_text(encoding="utf-8")
+        self.assertIn("updated_dash_therapy_entry.js' %}?v=4.15", th_tpl)
+        rx_tpl = (settings.BASE_DIR / "templates/dashboards/prescriptions/prescription_entry.html").read_text(encoding="utf-8")
+        self.assertIn("updated_dash_prescription_entry.js' %}?v=11.10", rx_tpl)

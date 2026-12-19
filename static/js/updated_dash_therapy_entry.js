@@ -2100,7 +2100,14 @@ $(function () {
     const t = addedTherapies[index];
     if (!t) return;
 
-    let infoText = `Therapy: ${t.therapy_name} — Allowed cancel range: ${t.from_date || '—'} → ${t.to_date || '—'}`;
+    const todayStr = _todayStr();
+    const allowedStart = (t.from_date && t.from_date > todayStr) ? t.from_date : todayStr;
+    const hasEditableRange = !t.to_date || allowedStart <= t.to_date;
+    const allowedRangeText = (t.from_date && t.to_date)
+      ? (hasEditableRange ? `${allowedStart} → ${t.to_date}` : `Locked (can cancel from ${todayStr} onwards)`)
+      : `${t.from_date || '—'} → ${t.to_date || '—'}`;
+
+    let infoText = `Therapy: ${t.therapy_name} — Allowed cancel range: ${allowedRangeText}`;
 
     // Set initial info text (will be updated with cancelled dates if available)
     $('#cancel-modal-info').html(infoText.replace(/\n/g, '<br>'));
@@ -2121,7 +2128,7 @@ $(function () {
         });
 
         // Update info text with individual cancelled dates
-        let updatedInfoText = `Therapy: ${t.therapy_name} — Allowed cancel range: ${t.from_date || '—'} → ${t.to_date || '—'}`;
+        let updatedInfoText = `Therapy: ${t.therapy_name} — Allowed cancel range: ${allowedRangeText}`;
         if (actuallyCancelledDates.length > 0) {
           // Show individual cancelled dates
           const datesList = actuallyCancelledDates.map(d => formatDate(d)).join(', ');
@@ -2136,31 +2143,25 @@ $(function () {
       });
     }
 
-    // ALWAYS reset and set the date inputs to the current therapy's date range
+    // ALWAYS reset and set the date inputs to the current therapy's cancellable date range (>= today)
     // Clear any previous values first
     $cancelFrom.val('');
     $cancelTo.val('');
 
-    // Set min/max based on therapy date range
-    if (t.from_date) {
-      $cancelFrom.attr('min', t.from_date);
-      $cancelFrom.attr('max', t.to_date || t.from_date);
-    } else {
-      $cancelFrom.removeAttr('min');
-      $cancelFrom.removeAttr('max');
-    }
-
+    // Set min/max based on therapy date range clamped to today onwards
+    $cancelFrom.attr('min', allowedStart);
+    $cancelTo.attr('min', allowedStart);
     if (t.to_date) {
+      $cancelFrom.attr('max', t.to_date);
       $cancelTo.attr('max', t.to_date);
-      $cancelTo.attr('min', t.from_date || t.to_date);
     } else {
+      $cancelFrom.removeAttr('max');
       $cancelTo.removeAttr('max');
-      $cancelTo.removeAttr('min');
     }
 
-    // ALWAYS set default values to the current therapy's date range (not previous values)
-    if (t.from_date && t.to_date) {
-      $cancelFrom.val(t.from_date);
+    // ALWAYS set default values to the current cancellable date range
+    if (t.from_date && t.to_date && hasEditableRange) {
+      $cancelFrom.val(allowedStart);
       $cancelTo.val(t.to_date);
     }
 
@@ -2175,10 +2176,12 @@ $(function () {
     const t = addedTherapies[cancelingTherapyIndex];
     if (!t) return;
     const cfrom = $cancelFrom.val(), cto = $cancelTo.val(), reason = $cancelReason.val().trim();
+    const todayStr = _todayStr();
     if (!cfrom || !cto) { alert('Pick both Cancel From and Cancel To'); return; }
     if (cfrom > cto) { alert('Cancel From must be <= Cancel To'); return; }
     if (t.from_date && cfrom < t.from_date) { alert('Cancel From < therapy start'); return; }
     if (t.to_date && cto > t.to_date) { alert('Cancel To > therapy end'); return; }
+    if (cfrom < todayStr) { alert(`Past schedules are locked. You can cancel from ${todayStr} onwards.`); return; }
     if (!reason) { alert('Cancellation reason is mandatory'); return; }
 
     if (t.allocation_id) {
