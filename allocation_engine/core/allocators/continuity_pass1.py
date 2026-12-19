@@ -405,6 +405,7 @@ def assign_continuity_therapists_pass1(
                         count=num_bath_needed,
                         is_vip=allow_preferred_mutation,
                         therapy_name=current_therapy_name or therapy_code,
+                        patient_id=pat_reg_no or patient_id,
                     )
                 else:
                     picked_bath_list = pick_bathing_therapists_from_roster(
@@ -412,6 +413,9 @@ def assign_continuity_therapists_pass1(
                         target_date,
                         slot_master,
                         count=num_bath_needed,
+                        is_vip=allow_preferred_mutation,
+                        therapy_name=current_therapy_name or therapy_code,
+                        patient_id=pat_reg_no or patient_id,
                     )
                 if picked_bath_list:
                     previous_bathing_therapist = picked_bath_list[0][0]
@@ -795,6 +799,7 @@ def assign_continuity_therapists_pass1(
                     slot_master,
                     is_vip=allow_preferred_mutation,
                     exclude_therapist_codes=pass1_bath_excl,
+                    patient_id=pat_reg_no or patient_id,
                 )
                 if picked_bath and picked_bath in assigned_continuity:
                     result['bath_assigned'] = picked_bath

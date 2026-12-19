@@ -2354,6 +2354,7 @@ function openSingleRescheduleModal(id, targetDate) {
                 const opt = document.createElement('option');
                 opt.value = slot.slot_id;
                 opt.textContent = slot.display || slot.slot_time;
+                opt.dataset.usesHelping = slot.uses_helping_therapist ? '1' : '0';
                 dropdown.appendChild(opt);
             });
             noSlotsMsg.style.display = 'none';
@@ -2369,7 +2370,26 @@ function openSingleRescheduleModal(id, targetDate) {
 
         // Show/hide and enable/disable Option 1 (Helping Therapist) based on shortage & availability
         const helpingMsg = document.getElementById('helpingNotAvailableMsg');
+        const availableHelpingListEl = document.getElementById('availableHelpingList');
+        const availHelpingList = Array.isArray(data.available_helping_therapists) ? data.available_helping_therapists : [];
         const canUseHelping = data.is_shortage_failure && data.can_use_helping_in_registered_slot;
+
+        if (availableHelpingListEl) {
+            if (availHelpingList.length > 0 && data.is_shortage_failure) {
+                const badgesHtml = availHelpingList.map(h => {
+                    const bathTag = h.is_bathing ? ' • Bathing' : '';
+                    const recTag = h.selected_by_engine ? ' (Recommended)' : '';
+                    const escName = escapeHtml(h.name || h.code || 'Helping Therapist');
+                    const escCode = escapeHtml(h.code || '');
+                    return `<span style="display:inline-flex;align-items:center;gap:4px;background:#fff;border:1px solid #86efac;border-radius:4px;padding:2px 7px;margin:2px 4px 2px 0;font-weight:600;color:#14532d;">${escName} (${escCode})${bathTag}${recTag}</span>`;
+                }).join('');
+                availableHelpingListEl.innerHTML = `<div style="font-weight:600;margin-bottom:4px;">Available Helping Therapists (${availHelpingList.length}):</div><div>${badgesHtml}</div>`;
+                availableHelpingListEl.style.display = 'block';
+            } else {
+                availableHelpingListEl.innerHTML = '';
+                availableHelpingListEl.style.display = 'none';
+            }
+        }
 
         if (choiceGradeSwap) choiceGradeSwap.checked = false;
 
@@ -2392,7 +2412,7 @@ function openSingleRescheduleModal(id, targetDate) {
                     choiceAvailableSlot.checked = true;
                 }
                 if (helpingMsg) {
-                    helpingMsg.style.display = 'block';
+                    helpingMsg.style.display = 'inline-block';
                     helpingMsg.textContent = data.helping_unavailable_reason || 'Helping therapist not available in registered slot';
                 }
             }
@@ -2548,9 +2568,11 @@ function submitSingleReschedule() {
             alert('Please select an available time slot from the dropdown.');
             return;
         }
+        const selectedOpt = dropdown.options[dropdown.selectedIndex];
+        const usesHelping = Boolean(selectedOpt && selectedOpt.dataset && selectedOpt.dataset.usesHelping === '1');
         requestData.target_slot_id = parseInt(selectedSlotId, 10);
         requestData.use_registered_slot = false;
-        requestData.allow_helping_fallback = false;
+        requestData.allow_helping_fallback = usesHelping;
     } else if (choiceGradeSwap && choiceGradeSwap.checked && !choiceGradeSwap.disabled && isGradeSwapVisible) {
         const slotObj = _getSelectedGradeSwapSlot();
         if (!slotObj) {

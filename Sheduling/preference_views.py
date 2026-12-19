@@ -480,7 +480,7 @@ def get_pending_preference_requests_api(request):
         if not doc_name and r.patient_id:
             _, doc_name = get_patient_treating_doctor(r.patient_id)
 
-        can_approve = is_user_treating_doctor(request.user, r)
+        can_approve = getattr(request.user, 'role', '') == 'super_admin' or is_user_treating_doctor(request.user, r)
 
         requests_data.append({
             'id': r.id,
@@ -521,8 +521,8 @@ def doctor_approve_therapist_preference_api(request, request_id):
     if not is_patient_active(pref_req.patient_id):
         return JsonResponse({'status': 'error', 'message': 'Cannot approve preferences for a discharged patient.'}, status=400)
 
-    # Enforce Treating Doctor approval authorization
-    if not is_user_treating_doctor(request.user, pref_req):
+    # Enforce Treating Doctor (or super_admin) approval authorization
+    if getattr(request.user, 'role', '') != 'super_admin' and not is_user_treating_doctor(request.user, pref_req):
         doc_display = pref_req.treating_doctor_name or 'assigned doctor'
         return JsonResponse({
             'status': 'error',
@@ -753,8 +753,8 @@ def doctor_reject_therapist_preference_api(request, request_id):
     """
     pref_req = get_object_or_404(TherapistPreferenceRequest, id=request_id)
 
-    # Enforce Treating Doctor rejection authorization
-    if not is_user_treating_doctor(request.user, pref_req):
+    # Enforce Treating Doctor (or super_admin) rejection authorization
+    if getattr(request.user, 'role', '') != 'super_admin' and not is_user_treating_doctor(request.user, pref_req):
         doc_display = pref_req.treating_doctor_name or 'assigned doctor'
         return JsonResponse({
             'status': 'error',

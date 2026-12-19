@@ -97,6 +97,39 @@ def _log_helping_therapist_allocation(
         print(f"[ERROR HelpingTherapistLog] {log_err}")
 
 
+def _get_same_patient_booked_therapist_ids(patient_id, date, time_slot):
+    """Return set of TherapistMaster IDs already BOOKED for `patient_id` at `(date, time_slot)`."""
+    if not patient_id or not date or not time_slot:
+        return set()
+    from Patient.models import TherapistBooking
+    from Sheduling.models import PatientSnapshot
+
+    p_str = str(patient_id).strip()
+    if not p_str:
+        return set()
+    pat_id_candidates = []
+    if p_str.isdigit():
+        pat_id_candidates.append(int(p_str))
+    try:
+        ps_match = PatientSnapshot.objects.filter(pat_reg_no=p_str).first()
+        if not ps_match and p_str.isdigit():
+            ps_match = PatientSnapshot.objects.filter(id=int(p_str)).first()
+        if ps_match and ps_match.id not in pat_id_candidates:
+            pat_id_candidates.append(ps_match.id)
+    except Exception:
+        pass
+    if not pat_id_candidates:
+        return set()
+    return set(
+        TherapistBooking.objects.filter(
+            date=date,
+            time_slot=time_slot,
+            patient_id__in=pat_id_candidates,
+            status='BOOKED',
+        ).values_list('therapist_id', flat=True)
+    )
+
+
 def _has_other_vip_preferred_conflict(preferred_roster_info, date, time_slot, patient_id) -> bool:
     """Return True if any therapist in `preferred_roster_info` is booked by a different VIP at (date, time_slot)."""
     if not preferred_roster_info or not date or not time_slot:
@@ -129,6 +162,68 @@ def _has_other_vip_preferred_conflict(preferred_roster_info, date, time_slot, pa
     return False
 
 
+def _can_fallback_outside_preferred_pool(
+    preferred_roster_info,
+    allocated_list,
+    avail_ctx,
+    date,
+    time_slot,
+    patient_id,
+    *,
+    unpreferred_codes=(),
+    desired_gender=None,
+    total_required=0,
+    num_bathing_needed=0,
+    same_patient_booked_ids=(),
+) -> bool:
+    """
+    Return True ONLY if fallback outside the patient's preferred roster is permitted:
+    every active, eligible preferred therapist in the roster who has not already been
+    assigned to this patient must be genuinely on leave / deputed / omitted / inactive
+    on-call (NOT merely booked at this slot, shift-blocked, or at daily session cap).
+    """
+    if not preferred_roster_info:
+        return True
+    pref_codes = [str(c).strip() for c in (preferred_roster_info.get('therapist_codes') or []) if str(c).strip()]
+    if not pref_codes:
+        return True
+
+    if _has_other_vip_preferred_conflict(preferred_roster_info, date, time_slot, patient_id):
+        return False
+
+    from masters.models import TherapistMaster
+
+    allocated_codes = {getattr(a, 'therapist_code', None) for a in (allocated_list or [])}
+    unpref_set = set(unpreferred_codes or ()) | set(preferred_roster_info.get('unpreferred_codes_set') or ())
+    same_pat_ids = set(same_patient_booked_ids or ())
+    bath_allocated_cnt = sum(1 for a in (allocated_list or []) if getattr(a, 'is_bathing_therapist', False))
+    bathing_still_needed = max(0, (num_bathing_needed or 0) - bath_allocated_cnt)
+    only_bathing_slots_left = bool(
+        bathing_still_needed > 0 and (total_required - len(allocated_list or [])) <= bathing_still_needed
+    )
+
+    for code in pref_codes:
+        if code in unpref_set or code in allocated_codes:
+            continue
+        t = TherapistMaster.objects.filter(therapist_code=code, is_active=True).first()
+        if not t:
+            continue
+        if t.id in same_pat_ids:
+            continue
+        if desired_gender and get_therapist_gender(t) != desired_gender:
+            continue
+        # Genuinely on leave / deputed / omitted / inactive on-call -> fallback allowed for this slot
+        if avail_ctx.is_on_leave(t):
+            continue
+        # If only bathing slots remain and this therapist cannot bathe, they can't fulfill the role
+        if only_bathing_slots_left and not getattr(t, 'is_bathing_therapist', False):
+            continue
+        # Therapist is active, eligible, and NOT on leave (e.g. booked/capped/shift-blocked) -> block fallback
+        return False
+
+    return True
+
+
 def allocate_therapists(
     date,
     time_slot,
@@ -140,6 +235,7 @@ def allocate_therapists(
     patient_id=None,
     allow_helping_fallback=False,
     patient_age=None,
+    exclude_therapist_ids=None,
     *,
     config: TherapistAllocationConfig = SCHEDULING_THERAPIST_CONFIG,
 ):
@@ -197,8 +293,12 @@ def allocate_therapists(
 
     # Build exclusion set
     if config.support_avoid_therapists:
-        # For VIP patients, avoid_therapists (continuity locks of other patients) do NOT block VIP
-        if is_vip:
+        # For VIP patients, avoid_therapists (continuity locks of other patients) do NOT block VIP.
+        # For preferred-roster patients, other patients' continuity locks must not exclude preferred
+        # therapists (unless already booked for this same patient in Pass 1).
+        if is_vip or has_preferred_pool:
+            # Never hard-exclude another patient's continuity therapist via avoid_therapists
+            # for VIP or preferred-roster patients (including leave fallback); soft-sort instead.
             exclusion_set = set(unpreferred_codes)
         else:
             exclusion_set = set(avoid_therapists or [])
@@ -208,6 +308,9 @@ def allocate_therapists(
         exclusion_set = set(unpreferred_codes)
 
     # Preload availability context (leaves, deputation, omission, shift, difficulty category)
+    same_patient_booked_ids = _get_same_patient_booked_therapist_ids(patient_id, date, time_slot)
+    if exclude_therapist_ids:
+        same_patient_booked_ids = set(same_patient_booked_ids) | set(exclude_therapist_ids)
     avail_ctx = TherapistAvailabilityContext(date, time_slot, therapy_requirements)
 
     if avail_ctx.omitted_codes:
@@ -380,7 +483,7 @@ def allocate_therapists(
                 candidates_list = list(candidates_qs)
                 available_candidates = []
                 for t in candidates_list:
-                    if t in allocated:
+                    if t in allocated or t.id in same_patient_booked_ids:
                         continue
                     if avail_ctx.is_on_leave(t):
                         continue
@@ -395,19 +498,22 @@ def allocate_therapists(
                     if desired_gender and get_therapist_gender(t) != desired_gender:
                         continue
 
-                    session_count = avail_ctx.get_daily_session_count(t, allocated=allocated)
+                    raw_session_count = avail_ctx.get_daily_session_count(t, allocated=allocated)
+                    # Displacing a non-VIP/non-preferred booking at this slot frees that 1 session before reassigning.
+                    effective_session_count = max(0, raw_session_count - 1) if needs_disp else raw_session_count
                     category_session_count = avail_ctx.get_daily_category_count(t)
                     if config.enforce_five_then_six_cap:
-                        if is_vip or session_count < 6:
-                            available_candidates.append((t, category_session_count, session_count, needs_disp))
+                        if is_vip or effective_session_count < 6:
+                            available_candidates.append((t, category_session_count, effective_session_count, needs_disp))
                     else:
-                        available_candidates.append((t, category_session_count, session_count, needs_disp))
+                        available_candidates.append((t, category_session_count, effective_session_count, needs_disp))
 
                 available_candidates.sort(
                     key=lambda x: (
                         0 if (bathing_still_needed > 0 and getattr(x[0], 'is_bathing_therapist', False)) else 1,
                         1 if x[3] else 0,
                         1 if (not restrict_to_roster and getattr(x[0], 'is_helping_therapist', False)) else 0,
+                        1 if x[2] >= 5 else 0,
                         x[1],
                         x[2],
                         getattr(x[0], "id", 0) or 0,
@@ -433,12 +539,17 @@ def allocate_therapists(
                     ordered_candidates = primary + secondary
 
                 if config.enforce_five_then_six_cap:
-                    all_at_limit = (
-                        all(total_count >= 5 for _, _, total_count, _ in ordered_candidates)
-                        if ordered_candidates
-                        else False
-                    )
-                    allow_extra = all_at_limit
+                    if restrict_to_roster:
+                        # Within a patient's preferred roster, prefer < 5 first (sorted above),
+                        # but allow up to 6 sessions so a 5-session preferred therapist isn't skipped.
+                        allow_extra = True
+                    else:
+                        all_at_limit = (
+                            all(total_count >= 5 for _, _, total_count, _ in ordered_candidates)
+                            if ordered_candidates
+                            else False
+                        )
+                        allow_extra = all_at_limit
                 else:
                     allow_extra = True
 
@@ -488,9 +599,19 @@ def allocate_therapists(
         if has_preferred_pool:
             # First exhaust all matching/substituted grades within the patient's preferred roster
             _allocate_across_grades(restrict_to_roster=True)
-            # Only fall back outside roster if needed > 0 and no other VIP holds a preferred therapist here
-            if needed > 0 and not (
-                is_vip and _has_other_vip_preferred_conflict(preferred_roster_info, date, time_slot, patient_id)
+            # Only fall back outside roster if needed > 0 AND all remaining preferred therapists are on leave/omitted/deputed
+            if needed > 0 and _can_fallback_outside_preferred_pool(
+                preferred_roster_info,
+                allocated,
+                avail_ctx,
+                date,
+                time_slot,
+                patient_id,
+                unpreferred_codes=unpreferred_codes,
+                desired_gender=desired_gender,
+                total_required=total_required,
+                num_bathing_needed=num_bathing_needed,
+                same_patient_booked_ids=same_patient_booked_ids,
             ):
                 _allocate_across_grades(restrict_to_roster=False)
         else:
@@ -499,6 +620,20 @@ def allocate_therapists(
         return assigned_cnt
 
     def _pick_helping_therapist():
+        if has_preferred_pool and not _can_fallback_outside_preferred_pool(
+            preferred_roster_info,
+            allocated,
+            avail_ctx,
+            date,
+            time_slot,
+            patient_id,
+            unpreferred_codes=unpreferred_codes,
+            desired_gender=desired_gender,
+            total_required=total_required,
+            num_bathing_needed=num_bathing_needed,
+            same_patient_booked_ids=same_patient_booked_ids,
+        ):
+            return None
         if has_preferred_pool and not is_vip and not allow_helping_fallback:
             return None
         ht_qs = TherapistMaster.objects.filter(is_active=True, is_helping_therapist=True)
@@ -509,7 +644,7 @@ def allocate_therapists(
 
         candidates = []
         for t in ht_qs:
-            if t in allocated:
+            if t in allocated or getattr(t, 'id', None) in same_patient_booked_ids:
                 continue
             if avail_ctx.is_on_leave(t):
                 continue
@@ -566,13 +701,14 @@ def allocate_therapists(
                     count=num_bathing_needed,
                     is_vip=(is_vip or has_preferred_pool) and config.allow_vip_displacement,
                     exclude_therapist_codes=_get_vip_displacement_exclusions(),
+                    patient_id=patient_id,
                 )
                 if config.pass_therapy_name_to_bathing_picker:
                     picker_kwargs['therapy_name'] = avail_ctx.th_code_req or avail_ctx.th_name_req
                 picked_bath_list = pick_bathing_therapists_from_roster(
                     preferred_roster_info, date, time_slot, **picker_kwargs
                 )
-                if is_vip and config.allow_vip_displacement:
+                if (is_vip or has_preferred_pool) and config.allow_vip_displacement:
                     avail_ctx.refresh_bookings()
                 for picked_bath, bath_role in picked_bath_list:
                     if len(allocated) >= total_required:
@@ -580,7 +716,7 @@ def allocate_therapists(
                     current_bath_allocated = sum(1 for a in allocated if getattr(a, 'is_bathing_therapist', False))
                     if current_bath_allocated >= num_bathing_needed:
                         break
-                    if not picked_bath or picked_bath in allocated:
+                    if not picked_bath or picked_bath in allocated or picked_bath.id in same_patient_booked_ids:
                         continue
                     bath_avail = True
                     if avail_ctx.is_on_leave(picked_bath):
@@ -591,19 +727,21 @@ def allocate_therapists(
                         bath_avail = False
                     elif avail_ctx.is_shift_blocked(picked_bath):
                         bath_avail = False
-                    elif avail_ctx.is_booked_at_slot(picked_bath):
-                        if not _try_vip_displacement(picked_bath):
-                            bath_avail = False
                     elif desired_gender and get_therapist_gender(picked_bath) != desired_gender:
                         bath_avail = False
                     elif exclusion_set and picked_bath.therapist_code in exclusion_set:
                         bath_avail = False
-                    elif (
-                        not is_vip
-                        and not avail_ctx.can_assign(picked_bath, allocated=allocated, allow_extra=False)
-                        and not avail_ctx.can_assign(picked_bath, allocated=allocated, allow_extra=True)
-                    ):
-                        bath_avail = False
+
+                    if bath_avail and avail_ctx.is_booked_at_slot(picked_bath):
+                        if not _try_vip_displacement(picked_bath):
+                            bath_avail = False
+
+                    if bath_avail and not is_vip:
+                        if (
+                            not avail_ctx.can_assign(picked_bath, allocated=allocated, allow_extra=False)
+                            and not avail_ctx.can_assign(picked_bath, allocated=allocated, allow_extra=True)
+                        ):
+                            bath_avail = False
 
                     if bath_avail:
                         allocated.append(picked_bath)
@@ -689,7 +827,7 @@ def allocate_therapists(
                     continue
             try:
                 t = TherapistMaster.objects.get(therapist_code=code, is_active=True)
-                if t in allocated:
+                if t in allocated or t.id in same_patient_booked_ids:
                     continue
                 if getattr(t, 'is_helping_therapist', False):
                     if not (has_preferred_pool and t.therapist_code in preferred_roster_info['therapist_codes_set']):
@@ -878,7 +1016,23 @@ def allocate_therapists(
         # Scheduling mode: helping therapist fallback only on shortage
         shortage = total_required - len(allocated)
         if shortage > 0 and (allow_helping_fallback or is_vip):
-            if last_therapists:
+            allow_outside_helping = (
+                not has_preferred_pool
+                or _can_fallback_outside_preferred_pool(
+                    preferred_roster_info,
+                    allocated,
+                    avail_ctx,
+                    date,
+                    time_slot,
+                    patient_id,
+                    unpreferred_codes=unpreferred_codes,
+                    desired_gender=desired_gender,
+                    total_required=total_required,
+                    num_bathing_needed=num_bathing_needed,
+                    same_patient_booked_ids=same_patient_booked_ids,
+                )
+            )
+            if last_therapists and allow_outside_helping:
                 for code in last_therapists:
                     if len(allocated) >= total_required:
                         break
@@ -935,6 +1089,7 @@ def allocate_therapists_with_grade_substitution(
     patient_id=None,
     *,
     create_audit_logs: bool = True,
+    allow_vip_displacement: bool = True,
 ):
     """
     Fallback allocation function that allows aggressive grade substitution:
@@ -974,6 +1129,7 @@ def allocate_therapists_with_grade_substitution(
             _p_roster = None
             _has_p_pool = False
 
+    same_patient_booked_ids = _get_same_patient_booked_therapist_ids(patient_id, date, time_slot)
     avail_ctx = TherapistAvailabilityContext(date, time_slot, therapy_requirements)
 
     if avail_ctx.omitted_codes:
@@ -995,6 +1151,35 @@ def allocate_therapists_with_grade_substitution(
         for p_code in _p_roster.get('therapist_codes', []):
             if p_code not in effective_last_therapists and p_code not in exclusion_set:
                 effective_last_therapists.append(p_code)
+
+    def _can_displace_sub(target_t) -> bool:
+        if not allow_vip_displacement:
+            return False
+        if is_vip:
+            return True
+        tc = getattr(target_t, 'therapist_code', None)
+        return bool(_has_p_pool and tc and tc in _p_roster.get('therapist_codes_set', set()))
+
+    def _try_displace_sub(target_t) -> bool:
+        if not _can_displace_sub(target_t):
+            return False
+        if is_therapist_reserved_for_vip(target_t, date, time_slot):
+            return False
+        from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
+        excl = set(exclusion_set)
+        if _p_roster:
+            excl.update(_p_roster.get('therapist_codes', []))
+        excl.update(getattr(a, 'therapist_code', '') for a in allocated if getattr(a, 'therapist_code', None))
+        if getattr(target_t, 'therapist_code', None):
+            excl.add(target_t.therapist_code)
+        displaced = bool(
+            displace_non_vip_therapist_for_slot(
+                target_t, date, time_slot, exclude_therapist_codes=excl, vip_patient=patient_id
+            )
+        )
+        if displaced:
+            avail_ctx.refresh_bookings()
+        return displaced
 
     # Use last therapists / preferred roster first (if available)
     if effective_last_therapists:
@@ -1051,12 +1236,15 @@ def allocate_therapists_with_grade_substitution(
                 continue
             if avail_ctx.is_on_leave(t):
                 continue
-            if avail_ctx.is_booked_at_slot(t):
-                continue
             if avail_ctx.is_shift_blocked(t):
                 continue
+            if avail_ctx.is_booked_at_slot(t):
+                if not _try_displace_sub(t):
+                    continue
+                if avail_ctx.is_booked_at_slot(t):
+                    continue
 
-            if avail_ctx.get_daily_session_count(t) >= 6:
+            if not is_vip and avail_ctx.get_daily_session_count(t, allocated=allocated) >= 6:
                 continue
 
             allocated.append(t)
@@ -1116,31 +1304,38 @@ def allocate_therapists_with_grade_substitution(
 
                 scored_candidates = []
                 for t in list(candidates_qs):
-                    if t in allocated:
+                    if t in allocated or getattr(t, 'id', None) in same_patient_booked_ids:
                         continue
                     if avail_ctx.is_on_leave(t):
                         continue
-                    if avail_ctx.is_booked_at_slot(t):
-                        continue
                     if avail_ctx.is_shift_blocked(t):
                         continue
+                    needs_disp_sub = False
+                    if avail_ctx.is_booked_at_slot(t):
+                        if not (_can_displace_sub(t) and not is_therapist_reserved_for_vip(t, date, time_slot)):
+                            continue
+                        needs_disp_sub = True
                     if desired_gender and get_therapist_gender(t) != desired_gender:
                         continue
 
-                    session_count = avail_ctx.get_daily_session_count(t, allocated=allocated)
-                    scored_candidates.append((t, session_count))
+                    raw_sc = avail_ctx.get_daily_session_count(t, allocated=allocated)
+                    eff_sc = max(0, raw_sc - 1) if needs_disp_sub else raw_sc
+                    scored_candidates.append((t, eff_sc, needs_disp_sub))
 
                 scored_candidates.sort(
                     key=lambda x: (
                         0 if (needs_bathing and not has_bath_allocated and getattr(x[0], 'is_bathing_therapist', False)) else 1,
+                        1 if x[2] else 0,
                         x[1],
                         getattr(x[0], "id", 0) or 0,
                     )
                 )
 
-                for t, session_count in scored_candidates:
+                for t, session_count, _needs_disp_sub in scored_candidates:
                     if needed <= 0:
                         break
+                    if t in allocated:
+                        continue
                     if not is_vip and session_count >= 6:
                         continue
                     if (
@@ -1151,46 +1346,102 @@ def allocate_therapists_with_grade_substitution(
                         if not getattr(t, 'is_bathing_therapist', False):
                             continue
 
+                    if avail_ctx.is_booked_at_slot(t):
+                        if not _try_displace_sub(t):
+                            continue
+                        if avail_ctx.is_booked_at_slot(t):
+                            continue
+
                     allocated.append(t)
                     needed -= 1
                     grade_map[target_grade] -= 1
 
+        sub_total_required = sum(grade_map.values()) + len(allocated)
+        sub_bathing_needed = (therapy_requirements or {}).get("bathing_therapists_count", 0) or (1 if needs_bathing else 0)
         if _has_p_pool:
             _sub_allocate_across_grades(restrict_to_roster=True)
-            if needed > 0 and not (
-                is_vip and _has_other_vip_preferred_conflict(_p_roster, date, time_slot, patient_id)
+            if needed > 0 and _can_fallback_outside_preferred_pool(
+                _p_roster,
+                allocated,
+                avail_ctx,
+                date,
+                time_slot,
+                patient_id,
+                unpreferred_codes=exclusion_set,
+                desired_gender=desired_gender,
+                total_required=sub_total_required,
+                num_bathing_needed=sub_bathing_needed,
+                same_patient_booked_ids=same_patient_booked_ids,
             ):
                 _sub_allocate_across_grades(restrict_to_roster=False)
         else:
             _sub_allocate_across_grades(restrict_to_roster=False)
 
     total_required = sum(grade_map.values()) + len(allocated)
+    sub_bathing_needed_final = (therapy_requirements or {}).get("bathing_therapists_count", 0) or (1 if needs_bathing else 0)
+    allow_sub_outside = (
+        not _has_p_pool
+        or _can_fallback_outside_preferred_pool(
+            _p_roster,
+            allocated,
+            avail_ctx,
+            date,
+            time_slot,
+            patient_id,
+            unpreferred_codes=exclusion_set,
+            desired_gender=desired_gender,
+            total_required=total_required,
+            num_bathing_needed=sub_bathing_needed_final,
+            same_patient_booked_ids=same_patient_booked_ids,
+        )
+    )
     shortage = total_required - len(allocated)
-    if shortage > 0 and allow_helping_fallback:
+    if shortage > 0 and allow_helping_fallback and allow_sub_outside:
         ht_qs = TherapistMaster.objects.filter(is_active=True, is_helping_therapist=True)
         if exclusion_set:
             ht_qs = ht_qs.exclude(therapist_code__in=exclusion_set)
         if desired_gender:
             ht_qs = ht_qs.filter(therapist_gender__istartswith=desired_gender[0])
-        if needs_bathing:
-            ht_qs = ht_qs.filter(is_bathing_therapist=True)
 
+        current_bath = sum(1 for a in allocated if getattr(a, 'is_bathing_therapist', False))
+        bath_still_needed = max(0, sub_bathing_needed_final - current_bath)
+
+        ht_candidates = []
         for ht in ht_qs:
-            if len(allocated) >= total_required:
-                break
-            if ht in allocated or avail_ctx.is_on_leave(ht):
+            if ht in allocated or getattr(ht, 'id', None) in same_patient_booked_ids:
+                continue
+            if avail_ctx.is_on_leave(ht):
                 continue
             if avail_ctx.is_shift_blocked(ht):
                 continue
             if avail_ctx.is_booked_at_slot(ht):
                 continue
-            if avail_ctx.get_daily_session_count(ht) >= 6:
+            if desired_gender and get_therapist_gender(ht) != desired_gender:
+                continue
+            daily_count = avail_ctx.get_daily_session_count(ht, allocated=allocated)
+            if daily_count >= 6:
+                continue
+
+            ht_grade = get_therapist_grade_name(ht)
+            grade_score = 0 if grade_map.get(ht_grade, 0) > 0 else 1
+            bath_score = 0 if (bath_still_needed > 0 and getattr(ht, 'is_bathing_therapist', False)) else 1
+            ht_candidates.append((bath_score, grade_score, daily_count, getattr(ht, 'id', 0) or 0, ht))
+
+        ht_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+
+        for _, _, _, _, ht in ht_candidates:
+            if len(allocated) >= total_required:
+                break
+            current_bath = sum(1 for a in allocated if getattr(a, 'is_bathing_therapist', False))
+            bath_still_needed = max(0, sub_bathing_needed_final - current_bath)
+            remaining_slots = total_required - len(allocated)
+            if bath_still_needed > 0 and remaining_slots <= bath_still_needed and not getattr(ht, 'is_bathing_therapist', False):
                 continue
 
             allocated.append(ht)
             _log_helping_therapist_allocation(
                 enabled=create_audit_logs,
-                patient_id='',
+                patient_id=patient_id or '',
                 therapist=ht,
                 date=date,
                 time_slot=time_slot,
@@ -1200,33 +1451,52 @@ def allocate_therapists_with_grade_substitution(
             )
 
     # FINAL GUARANTEE for fallback grade substitution: ensure at least one helping therapist is included
-    if allow_helping_fallback and len(allocated) >= total_required:
+    if allow_helping_fallback and allow_sub_outside and len(allocated) >= total_required:
         has_ht = any(getattr(t, 'is_helping_therapist', False) for t in allocated)
         if not has_ht:
             ht_qs = TherapistMaster.objects.filter(is_active=True, is_helping_therapist=True)
+            if exclusion_set:
+                ht_qs = ht_qs.exclude(therapist_code__in=exclusion_set)
             if desired_gender:
                 ht_qs = ht_qs.filter(therapist_gender__istartswith=desired_gender[0])
             for ht in ht_qs:
-                if ht in allocated or avail_ctx.is_on_leave(ht):
+                if ht in allocated or getattr(ht, 'id', None) in same_patient_booked_ids:
+                    continue
+                if avail_ctx.is_on_leave(ht):
                     continue
                 if avail_ctx.is_shift_blocked(ht):
                     continue
                 if avail_ctx.is_booked_at_slot(ht):
                     continue
-                if avail_ctx.get_daily_session_count(ht) >= 6:
+                if desired_gender and get_therapist_gender(ht) != desired_gender:
+                    continue
+                if avail_ctx.get_daily_session_count(ht, allocated=allocated) >= 6:
                     continue
                 continuity_codes = set(last_therapists or [])
+                if _has_p_pool:
+                    continuity_codes.update(_p_roster.get('therapist_codes_set', set()))
+                current_bath = sum(1 for a in allocated if getattr(a, 'is_bathing_therapist', False))
+                ht_is_bath = bool(getattr(ht, 'is_bathing_therapist', False))
                 replaced = False
                 for idx in range(len(allocated) - 1, -1, -1):
                     cand = allocated[idx]
                     cand_code = getattr(cand, 'therapist_code', None)
+                    cand_is_bath = bool(getattr(cand, 'is_bathing_therapist', False))
+                    if sub_bathing_needed_final > 0 and cand_is_bath and not ht_is_bath:
+                        if current_bath - 1 < sub_bathing_needed_final:
+                            continue
                     if cand_code not in continuity_codes:
                         allocated[idx] = ht
                         replaced = True
                         break
-                if not replaced and len(allocated) > 0:
-                    allocated[-1] = ht
-                break
+                if not replaced and not _has_p_pool and len(allocated) > 0:
+                    last_cand = allocated[-1]
+                    last_is_bath = bool(getattr(last_cand, 'is_bathing_therapist', False))
+                    if not (sub_bathing_needed_final > 0 and last_is_bath and not ht_is_bath and (current_bath - 1 < sub_bathing_needed_final)):
+                        allocated[-1] = ht
+                        replaced = True
+                if replaced:
+                    break
 
     return allocated
 

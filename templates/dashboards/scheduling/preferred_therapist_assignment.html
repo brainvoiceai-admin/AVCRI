@@ -223,7 +223,13 @@
             <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
                 <div>
                     <h2 class="mb-1 fw-bold text-dark"><i class="fas fa-users-cog text-primary me-2"></i>Therapist Preference & Exclusion Assignment</h2>
-                    <p class="text-muted mb-0">Showing <strong>ONLY patients allowed by their Treating Doctor</strong> for preferred therapist assignment and therapist exclusions.</p>
+                    <p class="text-muted mb-0">
+                        {% if is_scoped_doctor %}
+                        Showing <strong>ONLY your patients allowed</strong> for preferred therapist assignment and therapist exclusions.
+                        {% else %}
+                        Showing <strong>ONLY patients allowed by their Treating Doctor</strong> for preferred therapist assignment and therapist exclusions.
+                        {% endif %}
+                    </p>
                 </div>
                 <div>
                     <a href="{% url 'doctor_patients_vip_repeated' %}" class="btn btn-outline-secondary me-2">
@@ -839,6 +845,7 @@
                         </td>
                         <td>
                             <div class="fw-semibold text-secondary">${escapeHtml(pat.doctor_name)}</div>
+                            ${pat.access_given_by ? `<div class="small text-primary fw-medium"><i class="fas fa-user-shield me-1"></i>${escapeHtml(pat.access_given_by)}</div>` : ''}
                             <div class="text-muted small">Allowed: ${escapeHtml(pat.allowed_date)}</div>
                             <div class="d-flex flex-wrap gap-1 mt-1">
                                 ${pat.allow_preferred ? (pat.roster && pat.roster.therapist_count > 0 ? '<span class="badge bg-primary bg-opacity-10 text-primary border" style="font-size: 10px;"><i class="fas fa-user-check me-1"></i>Preferred (Quota Deducted: 1)</span>' : '<span class="badge bg-warning bg-opacity-10 text-warning border" style="font-size: 10px;"><i class="fas fa-clock me-1"></i>Preferred (Pending - Quota Not Deducted)</span>') : ''}

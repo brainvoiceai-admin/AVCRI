@@ -39,15 +39,21 @@ $(function(){
         }
       });
 
-      // Set today's date as default for from_date
-      const today = new Date().toISOString().split('T')[0];
-      $('#from_date').val(today);
-      
-      // Set to_date to 7 days from today as default
-      const nextWeek = new Date();
+      // Allow today or future (block past dates) while defaulting from_date to tomorrow
+      function fmtLocal(d) {
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      }
+      const todayDate = new Date();
+      const todayStr = fmtLocal(todayDate);
+      const tomorrowDate = new Date(todayDate);
+      tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+      const tomorrowStr = fmtLocal(tomorrowDate);
+      const nextWeek = new Date(tomorrowDate);
       nextWeek.setDate(nextWeek.getDate() + 7);
-      $('#to_date').val(nextWeek.toISOString().split('T')[0]);
-      
+
+      $('#from_date').attr('min', todayStr).val(tomorrowStr);
+      $('#to_date').attr('min', todayStr).val(fmtLocal(nextWeek));
+
       // Trigger days calculation on page load
       $('#from_date, #to_date').trigger('change');
     });

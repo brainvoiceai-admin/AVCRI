@@ -1770,5 +1770,236 @@ def test_post_final_schedule_add_preferred_t1_t2_t3_and_treatment_preempts_and_r
         ).exists()
 
 
+@pytest.mark.django_db
+def test_allocate_therapy_api_post_final_schedule_preempts_regular_and_falls_back_on_leave(base_setup):
+    """
+    When /sheduling/api/allocate_therapy/ is called AFTER FinalScheduleRun exists:
+    - Preferred therapist `t1` NOT on leave (even at 5/6 sessions and booked by a regular patient at slot1)
+      must displace the regular patient and be allocated to the preferred patient.
+    - Preferred therapist `t2` ON leave allows fallback to another available grade therapist.
+    """
+    from django.test import RequestFactory
+    from masters.models import EmergencyLeave
+    from Patient.models import RoomBooking
+    from Sheduling.views import allocate_therapy
+
+    slot1 = base_setup["slot"]
+    doc_user = base_setup["doc_user"]
+    t1, t2, t3, t4 = base_setup["therapists"]
+    tomorrow = date.today() + timedelta(days=1)
+
+    FinalScheduleRun.objects.get_or_create(run_date=tomorrow, defaults={"status": "success"})
+
+    grade_jr, _ = TherapistGrade.objects.get_or_create(
+        name="Junior Therapist", defaults={"display_order": 3, "is_active": True}
+    )
+    t_out_jr = TherapistMaster.objects.create(
+        therapist_code="THP_OUT_JR_FB",
+        therapist_name="Outside Junior Fallback",
+        therapist_gender="Female",
+        therapist_grade=grade_jr,
+        is_bathing_therapist=True,
+        is_active=True,
+    )
+
+    # Make t3 and t4 busy at slot1 so outside fallback must use t_out_jr (another grade)
+    slot2, _ = SlotMaster.objects.get_or_create(
+        slot_number=2,
+        defaults={"slot_time": time(14, 30), "slot_name": "Slot 2 (02:30 PM)", "is_active": True},
+    )
+    rn_r1, _ = RoomName.objects.get_or_create(name="TR-5")
+    rm_r1, _ = TreatmentRoom.objects.get_or_create(room_no="TR-5", defaults={"room_name": rn_r1, "is_active": True})
+    rn_p, _ = RoomName.objects.get_or_create(name="TR-6")
+    rm_p, _ = TreatmentRoom.objects.get_or_create(room_no="TR-6", defaults={"room_name": rn_p, "is_active": True})
+
+    # Pre-book t1 for 5 other sessions today + 1 regular patient at slot1 (total 6 in DB before displacing slot1!)
+    for idx in range(5):
+        s_extra, _ = SlotMaster.objects.get_or_create(
+            slot_number=30 + idx,
+            defaults={"slot_time": time(6 + idx, 0), "slot_name": f"Extra {idx}", "is_active": True},
+        )
+        TherapistBooking.objects.create(therapist=t1, date=tomorrow, time_slot=s_extra, status="BOOKED")
+
+    therapy_2 = base_setup["therapy"]  # requires 2 Senior
+    therapy_1, _ = TherapyMaster.objects.get_or_create(
+        therapy_code="TH_SOLO_ALLOC_API",
+        defaults={
+            "therapy_name": "Solo Alloc API",
+            "therapy_category": "Medium",
+            "therapy_duration": "45",
+            "bathing_required": "Yes",
+            "treatment_room_required": "Yes",
+            "no_of_senior_therapist": 1,
+            "total_no_of_therapist": 1,
+            "is_active": True,
+        },
+    )
+
+    reg_pat = PatientSnapshot.objects.create(
+        pat_reg_no="REG_HOLD_ALLOC_API",
+        pat_name="Regular Hold Alloc API",
+        pat_sex="Female",
+        pat_age=40,
+        is_vip=False,
+        pat_room_no="NR-15",
+    )
+    reg_alloc = TherapyAllocation.objects.create(
+        patient=reg_pat,
+        therapy_name=therapy_1.therapy_name,
+        therapy_code=therapy_1.therapy_code,
+        timeslot=slot1,
+        room=rm_r1,
+        from_date=tomorrow,
+        to_date=tomorrow,
+        days=1,
+        status="allocated",
+        is_vip=False,
+        allocated_by=doc_user,
+    )
+    reg_bk = Booking.objects.create(
+        allocation=reg_alloc, date=tomorrow, timeslot=slot1, room=rm_r1, status="scheduled", is_vip=False
+    )
+    TherapistBooking.objects.create(
+        therapist=t1, date=tomorrow, time_slot=slot1, therapy_name=therapy_1.therapy_name,
+        patient_id=reg_pat.id, visit=reg_alloc, is_bathing=True, status="BOOKED",
+    )
+    RoomBooking.objects.create(
+        room=rm_r1, date=tomorrow, time_slot=slot1, therapy_name=therapy_1.therapy_name,
+        patient_id=reg_pat.id, visit=reg_bk, therapy=reg_alloc, status="BOOKED",
+    )
+    th_p, _ = Therapist.objects.get_or_create(therapist_code=t1.therapist_code)
+    BookingAssignment.objects.create(
+        booking=reg_bk, therapist=th_p, status="assigned", booking_date=tomorrow, booking_timeslot=slot1
+    )
+
+    # Ensure t_out_jr is omitted for reg_pat's solo therapy so reg_bk cleanly auto-reschedules to slot2
+    # while leaving t_out_jr available at slot1 for pref_pat's cross-grade leave fallback.
+    from masters.models import TherapistTreatmentOmission
+    TherapistTreatmentOmission.objects.create(therapist=t_out_jr, treatment=therapy_1, status="approved", is_active=True)
+
+    # Occupy t3 and t4 at slot1 so t_out_jr is the available fallback grade therapist
+    TherapistBooking.objects.create(therapist=t3, date=tomorrow, time_slot=slot1, status="BOOKED")
+    TherapistBooking.objects.create(therapist=t4, date=tomorrow, time_slot=slot1, status="BOOKED")
+
+    # t2 is on leave tomorrow
+    EmergencyLeave.objects.create(therapist=t2, from_date=tomorrow, to_date=tomorrow, leave_type="emergency")
+
+    pref_pat = PatientSnapshot.objects.create(
+        pat_reg_no="PREF_ALLOC_API_01",
+        pat_name="Preferred Alloc API Patient",
+        pat_sex="Female",
+        pat_age=50,
+        is_vip=False,
+        pat_room_no="NR-16",
+    )
+    DoctorPatientPreferenceAllowance.objects.create(
+        doctor=doc_user, patient_reg_no=pref_pat.pat_reg_no, year=tomorrow.year, month=tomorrow.month, is_active=True
+    )
+    save_preferred_therapist_roster(
+        patient_reg_no=pref_pat.pat_reg_no,
+        therapist_codes=[t1.therapist_code, t2.therapist_code],
+        primary_bathing_code=t1.therapist_code,
+        secondary_bathing_code=t2.therapist_code,
+        configured_by=doc_user,
+    )
+
+    factory = RequestFactory()
+    payload = {
+        "patient_reg_no": pref_pat.pat_reg_no,
+        "patient_name": pref_pat.pat_name,
+        "patient_sex": "Female",
+        "patient_age": 50,
+        "therapy_code": therapy_2.therapy_code,
+        "therapy_name": therapy_2.therapy_name,
+        "timeslot": slot1.slot_time.strftime("%H:%M"),
+        "room_no": rm_p.room_no,
+        "from_date": tomorrow.isoformat(),
+        "to_date": tomorrow.isoformat(),
+        "is_vip": False,
+    }
+    req = factory.post("/sheduling/api/allocate_therapy/", data=json.dumps(payload), content_type="application/json")
+    req.user = doc_user
+    resp = allocate_therapy(req)
+    assert resp.status_code == 201
+
+    pref_alloc = TherapyAllocation.objects.filter(patient=pref_pat, therapy_code=therapy_2.therapy_code).first()
+    pref_bk = Booking.objects.get(allocation=pref_alloc, date=tomorrow)
+    assert pref_bk.status == "scheduled", f"Expected scheduled post-final-schedule, got {pref_bk.status} ({pref_bk.failure_reason})"
+
+    assigned_codes = {
+        tb.therapist.therapist_code
+        for tb in TherapistBooking.objects.filter(visit=pref_alloc, date=tomorrow, time_slot=slot1, status="BOOKED")
+    }
+    assert assigned_codes == {t1.therapist_code, t_out_jr.therapist_code}
+
+    # Regular patient was cleanly moved off t1 and kept scheduled
+    reg_bk.refresh_from_db()
+    assert reg_bk.status == "scheduled"
+    assert not TherapistBooking.objects.filter(
+        visit=reg_alloc, date=tomorrow, time_slot=slot1, therapist=t1, status="BOOKED"
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_grade_substitution_and_avoid_soft_sort_for_preferred_patient(base_setup):
+    """
+    1. allocate_therapists_with_grade_substitution displaces a non-VIP patient holding a preferred therapist.
+    2. When preferred therapists are on leave, avoid_therapists (another normal patient's continuity plan)
+       does not hard-block an available fallback therapist.
+    """
+    from final_allocation import allocate_therapists
+    from reshedule import allocate_therapists_with_grade_substitution
+    from masters.models import EmergencyLeave
+
+    slot = base_setup["slot"]
+    room = base_setup["room"]
+    doc_user = base_setup["doc_user"]
+    t1, t2, t3, t4 = base_setup["therapists"]
+    tomorrow = date.today() + timedelta(days=2)
+
+    reg_pat = PatientSnapshot.objects.create(
+        pat_reg_no="REG_GSUB_HOLD", pat_name="Regular GSub Hold", pat_sex="Female", pat_age=38, is_vip=False
+    )
+    reg_alloc = TherapyAllocation.objects.create(
+        patient=reg_pat, therapy_name=base_setup["therapy"].therapy_name, therapy_code=base_setup["therapy"].therapy_code,
+        timeslot=slot, room=room, from_date=tomorrow, to_date=tomorrow, days=1,
+    )
+    reg_bk = Booking.objects.create(allocation=reg_alloc, date=tomorrow, timeslot=slot, room=room, status="scheduled")
+    TherapistBooking.objects.create(therapist=t1, date=tomorrow, time_slot=slot, visit=reg_alloc, patient_id=reg_pat.id, status="BOOKED")
+
+    pref_pat = PatientSnapshot.objects.create(
+        pat_reg_no="PREF_GSUB_PAT", pat_name="Pref GSub Patient", pat_sex="Female", pat_age=48, is_vip=False
+    )
+    DoctorPatientPreferenceAllowance.objects.create(
+        doctor=doc_user, patient_reg_no=pref_pat.pat_reg_no, year=tomorrow.year, month=tomorrow.month, is_active=True
+    )
+    PatientPreferredTherapistRoster.objects.create(
+        patient_reg_no=pref_pat.pat_reg_no,
+        patient_name=pref_pat.pat_name,
+        therapist_codes=[t1.therapist_code],
+        primary_bathing_code=t1.therapist_code,
+        configured_by=doc_user,
+        is_active=True,
+    )
+
+    reqs_1_tr = {"total": 1, "super_senior": 0, "senior": 0, "junior": 0, "trainee": 1, "therapy_name": "Dhanyamala Dhara"}
+    res_sub = allocate_therapists_with_grade_substitution(
+        tomorrow, slot, reqs_1_tr, needs_bathing=True, patient_gender="Female", patient_id=pref_pat.pat_reg_no
+    )
+    assert [t.therapist_code for t in res_sub] == [t1.therapist_code]
+
+    # Case 2: t1 on leave -> fallback outside pool can still use t4 even if t4 is in avoid_therapists
+    EmergencyLeave.objects.create(therapist=t1, from_date=tomorrow, to_date=tomorrow, leave_type="emergency")
+    # Busy t2, t3 so t4 is the only remaining Senior therapist
+    TherapistBooking.objects.get_or_create(therapist=t2, date=tomorrow, time_slot=slot, status="BOOKED")
+    TherapistBooking.objects.get_or_create(therapist=t3, date=tomorrow, time_slot=slot, status="BOOKED")
+    reqs_1_sr = {"total": 1, "super_senior": 0, "senior": 1, "junior": 0, "trainee": 0, "therapy_name": "Dhanyamala Dhara"}
+    res_fb = allocate_therapists(
+        tomorrow, slot, reqs_1_sr, needs_bathing=True, patient_gender="Female",
+        avoid_therapists=[t4.therapist_code], patient_id=pref_pat.pat_reg_no,
+    )
+    assert [t.therapist_code for t in res_fb] == [t4.therapist_code]
+
+
 
 

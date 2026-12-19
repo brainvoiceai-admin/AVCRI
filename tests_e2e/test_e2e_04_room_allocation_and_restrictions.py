@@ -392,13 +392,12 @@ def test_e2e_r4_strict_room_preservation_across_days_and_conflict_failure(e2e_pa
     expect(blocker_row).to_contain_text(room_tr1.room_no)
     expect(scheduling_page.therapist_scheduled_body).not_to_contain_text(patient_dp.pat_name)
 
-    # Failed tab on Day 3 shows patient_dp failed due to room unavailability (TR-1 occupied;
-    # note: visit_allocator formats staying-room `no_room_available` for IP patients with DS-1)
+    # Failed tab on Day 3 shows patient_dp failed due to original Dhara & Pizhichil room unavailability (TR-1 occupied)
     scheduling_page.open_failed_tab(day3_iso)
     failed_row = scheduling_page.failed_row_for_patient(patient_dp.pat_name)
     expect(failed_row).to_have_count(1)
     failed_badge = failed_row.locator(".status-badge.status-failed")
-    expect(failed_badge).to_contain_text("no_room_available")
+    expect(failed_badge).to_contain_text("previous_room_unavailable")
     expect(failed_badge).to_contain_text(room_tr1.room_no)
 
     # 4. Verify persisted DB state across all 3 days
@@ -409,7 +408,7 @@ def test_e2e_r4_strict_room_preservation_across_days_and_conflict_failure(e2e_pa
     assert bk_d1.status == "scheduled" and bk_d1.room_id == room_tr1.room_no
     assert bk_d2.status == "scheduled" and bk_d2.room_id == room_tr1.room_no
     assert bk_d3.status == "failed" and bk_d3.room_id is None
-    assert "no_room_available" in (bk_d3.failure_reason or "")
+    assert "previous_room_unavailable" in (bk_d3.failure_reason or "")
     assert room_tr1.room_no in (bk_d3.failure_reason or "")
 
     # Free TR-2 must NEVER have been assigned to patient_dp on Day 3 (strict room preservation)

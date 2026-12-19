@@ -19,38 +19,26 @@
     {% include 'dashboards/nav.html' %}
 
     <div class="main-content container mt-4">
-        <div class="d-flex justify-content-between align-items-center mb-4">
-            <h2><i class="fas fa-user-md text-primary"></i> Therapist Master Management</h2>
-            <div>
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4">
+            <h2 class="mb-0 text-nowrap"><i class="fas fa-user-md text-primary me-2"></i>Therapist Master Management</h2>
+            <div class="d-flex flex-wrap align-items-center gap-2">
                 {% if master_type %}
-                <button type="button" class="btn btn-info me-2" data-bs-toggle="modal"
+                <button type="button" class="btn btn-info btn-sm px-3 py-2 text-nowrap" data-bs-toggle="modal"
                     data-bs-target="#bulkUploadModal">
-                    <i class="fas fa-file-excel me-2"></i>Bulk Upload Excel
+                    <i class="fas fa-file-excel me-1"></i>Bulk Upload Excel
                 </button>
                 {% endif %}
-                <a href="{% url 'therapist_master_export_excel' %}" class="btn btn-info me-2">
-                    <i class="fas fa-file-excel me-2"></i>Export to Excel
+                <a href="{% url 'therapist_master_export_excel' %}" class="btn btn-info btn-sm px-3 py-2 text-nowrap">
+                    <i class="fas fa-file-excel me-1"></i>Export to Excel
                 </a>
-                {% if can_approve_deputation %}
-                <a href="{% url 'therapist_deputation_approvals' %}" class="btn btn-warning me-2">
-                    <i class="fas fa-plane-departure me-2"></i>Deputation Approvals
-                    {% if pending_deputations_count %}<span class="badge bg-danger ms-1">{{ pending_deputations_count }}</span>{% endif %}
+                <a href="{% url 'therapist_master_add' %}?on_call=1" class="btn btn-sm px-3 py-2 text-white text-nowrap" style="background-color: #6f42c1;">
+                    <i class="fas fa-phone-volume me-1"></i>Add On-Call Therapist
                 </a>
-                {% endif %}
-                {% if can_approve_omissions %}
-                <a href="{% url 'therapist_treatment_omission_approvals' %}" class="btn btn-outline-danger me-2">
-                    <i class="fas fa-ban me-2"></i>Treatment Omission Approvals
-                    {% if pending_omissions_count %}<span class="badge bg-danger ms-1">{{ pending_omissions_count }}</span>{% endif %}
+                <a href="{% url 'therapist_master_add' %}" class="btn btn-success btn-sm px-3 py-2 text-nowrap">
+                    <i class="fas fa-plus me-1"></i>Add New Therapist
                 </a>
-                {% endif %}
-                <a href="{% url 'therapist_master_add' %}?on_call=1" class="btn text-white me-2" style="background-color: #6f42c1;">
-                    <i class="fas fa-phone-volume me-2"></i>Add On-Call Therapist
-                </a>
-                <a href="{% url 'therapist_master_add' %}" class="btn btn-success me-2">
-                    <i class="fas fa-plus me-2"></i>Add New Therapist
-                </a>
-                <a href="{% url 'master_management_dashboard' %}" class="btn btn-secondary">
-                    <i class="fas fa-arrow-left me-2"></i>Back to Dashboard
+                <a href="{% url 'master_management_dashboard' %}" class="btn btn-secondary btn-sm px-3 py-2 text-nowrap">
+                    <i class="fas fa-arrow-left me-1"></i>Back to Dashboard
                 </a>
             </div>
         </div>
@@ -337,6 +325,7 @@
                                 <td>
                                     {% with therapist.approved_omitted_treatments as approved_om %}
                                     {% with therapist.pending_omitted_treatments as pending_om %}
+                                    {% with therapist.rejected_omitted_treatments as rejected_om %}
                                         {% if approved_om %}
                                         <span class="badge bg-danger" title="{% for o in approved_om %}{{ o.treatment.therapy_name }}{% if not forloop.last %}, {% endif %}{% endfor %}">
                                             <i class="fas fa-ban me-1"></i>{{ approved_om|length }} Omitted
@@ -350,9 +339,15 @@
                                             <i class="fas fa-clock me-1"></i>{{ pending_om|length }} Pending
                                         </span>
                                         {% endif %}
-                                        {% if not approved_om and not pending_om %}
+                                        {% if rejected_om %}
+                                        <span class="badge mt-1" style="background-color:#fee2e2;color:#991b1b;border:1px solid #fca5a5;" title="Rejected by HR/Admin: {% for o in rejected_om %}{{ o.treatment.therapy_name }}{% if not forloop.last %}, {% endif %}{% endfor %}">
+                                            <i class="fas fa-times-circle me-1"></i>{{ rejected_om|length }} Rejected
+                                        </span>
+                                        {% endif %}
+                                        {% if not approved_om and not pending_om and not rejected_om %}
                                         <span class="text-muted small">-</span>
                                         {% endif %}
+                                    {% endwith %}
                                     {% endwith %}
                                     {% endwith %}
                                 </td>

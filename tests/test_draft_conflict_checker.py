@@ -411,7 +411,7 @@ class DraftConflictCheckerAndApiTests(TestCase):
         self.assertEqual([e["slot_time"] for e in c["entries"]], ["06:30", "08:30", "14:30"])
         self.assertEqual(res["summary"]["slot_conflict_count"], 0)
 
-    def test_vamanam_slot_0630_allowed_without_vamanam_and_blocked_when_vamanam_present(self):
+    def test_vamanam_slot_0630_allows_other_patients_and_blocks_same_patient_or_exclusive_timings(self):
         slot_0630, _ = SlotMaster.objects.get_or_create(
             slot_number=300, defaults={"slot_time": time(6, 30), "is_active": True, "is_vamanam_slot": True}
         )
@@ -427,7 +427,8 @@ class DraftConflictCheckerAndApiTests(TestCase):
             res_clear = check_draft_schedule_conflicts(self.test_date)
         self.assertFalse(res_clear["has_conflicts"])
 
-        # Now add a Vamanam therapy on the same date at 06:30 -> regular therapy in 06:30 is flagged!
+        _mk_room("TR-VAM", floor="G", vamanam=True)
+        # Add a Vamanam therapy for another patient on the same date at 06:30 -> other patients' 06:30 regular therapies remain valid!
         th_vam = TherapyMaster.objects.create(
             therapy_code="THEB126",
             therapy_name="Vamanam",
@@ -444,10 +445,35 @@ class DraftConflictCheckerAndApiTests(TestCase):
 
         with patch("allocation_engine.scheduling.draft_conflict_checker.is_patient_active", return_value=True):
             res_vam = check_draft_schedule_conflicts(self.test_date)
-        self.assertTrue(res_vam["has_conflicts"])
-        vam_confs = [c for c in res_vam["conflicts"] if c["booking_id"] == reg_bk.id]
-        self.assertEqual(len(vam_confs), 1)
-        self.assertEqual(vam_confs[0]["code"], "slot_policy_violation")
+        self.assertFalse(res_vam["has_conflicts"])
+        self.assertEqual([c for c in res_vam["conflicts"] if c["booking_id"] == reg_bk.id], [])
+
+        # Same patient having Vamanam and another therapy in 06:30 IS still a conflict
+        _, same_pat_bk = self._mk_booking(self.pat_ct1_a, self.th_easy2, slot_0630)
+        with patch("allocation_engine.scheduling.draft_conflict_checker.is_patient_active", return_value=True):
+            res_same_pat = check_draft_schedule_conflicts(self.test_date)
+        self.assertTrue(res_same_pat["has_conflicts"])
+        self.assertTrue(
+            any(
+                c.get("booking_id") == same_pat_bk.id
+                or any(p.get("booking_id") == same_pat_bk.id for p in c.get("conflicting_with", []))
+                for c in res_same_pat["conflicts"]
+            )
+        )
+
+        # Exclusive early Vamanam timing (05:00) IS blocked for non-Vamanam therapies
+        slot_0500, _ = SlotMaster.objects.get_or_create(
+            slot_number=304, defaults={"slot_time": time(5, 0), "is_active": True, "is_vamanam_slot": False}
+        )
+        slot_0500.slot_time = time(5, 0)
+        slot_0500.is_active = True
+        slot_0500.save()
+        _, early_bk = self._mk_booking(self.pat_ct1_b, self.th_easy2, slot_0500)
+        with patch("allocation_engine.scheduling.draft_conflict_checker.is_patient_active", return_value=True):
+            res_early = check_draft_schedule_conflicts(self.test_date)
+        early_confs = [c for c in res_early["conflicts"] if c["booking_id"] == early_bk.id]
+        self.assertEqual(len(early_confs), 1)
+        self.assertEqual(early_confs[0]["code"], "slot_policy_violation")
 
     def test_vasthi_and_regular_same_slot_shows_both_and_marks_vasthi_fixed(self):
         th_pizh = TherapyMaster.objects.create(

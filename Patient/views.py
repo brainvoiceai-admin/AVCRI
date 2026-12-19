@@ -1153,6 +1153,8 @@ def cancel_session_bookings(request):
 
     canceled = 0
     errors = []
+    affected_patient_dates = set()
+    affected_dates = set()
     with transaction.atomic():
         for bid in ids:
             try:
@@ -1161,11 +1163,39 @@ def cancel_session_bookings(request):
                     b = RoomBooking.objects.get(id=bid)
                 except RoomBooking.DoesNotExist:
                     b = TherapistBooking.objects.get(id=bid)
+                b_date = getattr(b, 'date', None)
+                b_pat_id = getattr(b, 'patient_id', None)
+                b_visit = getattr(b, 'visit', None)
                 # call the model's cancel method which cascades
                 b.cancel(by_user=request.user, reason="Cancelled from sessions UI", cascade=True)
+                # If linked to a Sheduling.Booking/TherapyAllocation, release room & assignments cleanly
+                if b_visit is not None:
+                    from Sheduling.models import Booking as SchedBooking, BookingAssignment
+                    if isinstance(b_visit, SchedBooking):
+                        BookingAssignment.objects.filter(booking=b_visit, status='assigned').update(status='released')
+                        SchedBooking.objects.filter(pk=b_visit.pk).exclude(status='cancelled').update(
+                            status='cancelled', room=None, updated_at=timezone.now()
+                        )
+                        if getattr(b_visit, 'allocation', None):
+                            b_pat_id = b_visit.allocation.patient_id
+                if b_date:
+                    affected_dates.add(b_date)
+                    if b_pat_id:
+                        affected_patient_dates.add((b_pat_id, b_date))
                 canceled += 1
             except Exception as e:
                 errors.append(f"{bid}: {e}")
+
+    if affected_dates:
+        try:
+            from allocation_engine.scheduling.hard_conflict_recovery import retry_failed_bookings_for_patient_date
+            from Sheduling.views import _refresh_failed_bookings_reasons_for_date
+            for pid, dt in affected_patient_dates:
+                retry_failed_bookings_for_patient_date(patient_id=pid, target_date=dt)
+            for dt in affected_dates:
+                _refresh_failed_bookings_reasons_for_date(dt)
+        except Exception:
+            pass
 
     if canceled:
         messages.success(request, f"Cancelled {canceled} booking(s).")

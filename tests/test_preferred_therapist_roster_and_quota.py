@@ -828,5 +828,221 @@ class DoctorQuotaAndPreferredTherapistTests(TestCase):
         self.assertEqual(data['status'], 'error')
         self.assertIn("already selected", data['message'])
 
+    def test_super_admin_can_allow_preferred_and_unpreferred_and_approve_requests(self):
+        """Super Admin can allow preferred/unpreferred therapist allowances for any patient and approve/reject preference requests."""
+        from django.contrib.auth import get_user_model
+        from Sheduling.models import TherapistPreferenceRequest
+        from Sheduling.preferred_therapist_service import is_user_patient_treating_doctor
+
+        User = get_user_model()
+        super_admin_user = User.objects.create_user(
+            username="super_admin_pref_test",
+            password="testpassword123",
+            role="super_admin",
+        )
+
+        # super_admin is not marked as the treating doctor in isolation, keeping non-doctor helper strict
+        self.assertFalse(is_user_patient_treating_doctor(super_admin_user, self.vip_reg))
+
+        # 1. Service-level toggle by super_admin grants both preferred and unpreferred allowances
+        res = toggle_doctor_patient_allowance(
+            doctor_user=super_admin_user,
+            patient_reg_no=self.vip_reg,
+            patient_name="Test VIP Patient",
+            allow_preferred=True,
+            allow_unpreferred=True,
+        )
+        self.assertEqual(res['status'], 'allowed')
+        self.assertTrue(res['is_allowed'])
+        self.assertTrue(res['allow_preferred'])
+        self.assertTrue(res['allow_unpreferred'])
+
+        # 2. HTTP API toggle_doctor_patient_allowance_api succeeds for super_admin
+        client = Client()
+        client.force_login(super_admin_user)
+        resp = client.post(
+            reverse('toggle_doctor_patient_allowance_api'),
+            data=json.dumps({
+                'patient_reg_no': self.vip_reg,
+                'patient_name': "Test VIP Patient",
+                'allow_preferred': False,
+                'allow_unpreferred': True,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['status'], 'success')
+        self.assertFalse(body['allow_preferred'])
+        self.assertTrue(body['allow_unpreferred'])
+
+        allowance = DoctorPatientPreferenceAllowance.objects.get(patient_reg_no=self.vip_reg)
+        self.assertFalse(allowance.allow_preferred)
+        self.assertTrue(allowance.allow_unpreferred)
+
+        # 3. Super Admin can inspect pending requests (can_approve=True) and approve/reject them
+        pref_req = TherapistPreferenceRequest.objects.create(
+            patient_id=self.vip_reg,
+            patient_name="Test VIP Patient",
+            preferred_therapist_codes=["PREF_T1"],
+            preferred_therapist_names=["Preferred Therapist 1"],
+            treating_doctor_code="DOC_01",
+            treating_doctor_name="Dr. Doc",
+            requested_by=self.staff_user,
+            status="PENDING",
+        )
+        unpref_req = TherapistPreferenceRequest.objects.create(
+            patient_id=self.vip_reg,
+            patient_name="Test VIP Patient",
+            unpreferred_therapist_codes=["PREF_T2"],
+            unpreferred_therapist_names=["Preferred Therapist 2"],
+            treating_doctor_code="DOC_01",
+            treating_doctor_name="Dr. Doc",
+            requested_by=self.staff_user,
+            status="PENDING",
+        )
+
+        list_resp = client.get(reverse('get_pending_preference_requests_api'))
+        self.assertEqual(list_resp.status_code, 200)
+        reqs_by_id = {r['id']: r for r in list_resp.json()['requests']}
+        self.assertTrue(reqs_by_id[pref_req.id]['can_approve'])
+        self.assertTrue(reqs_by_id[unpref_req.id]['can_approve'])
+
+        app_resp = client.post(
+            reverse('doctor_approve_therapist_preference_api', args=[pref_req.id]),
+            data=json.dumps({}),
+            content_type='application/json',
+        )
+        self.assertEqual(app_resp.status_code, 200)
+        pref_req.refresh_from_db()
+        self.assertEqual(pref_req.status, 'APPROVED')
+        self.assertEqual(pref_req.approved_by, super_admin_user)
+
+        rej_resp = client.post(
+            reverse('doctor_reject_therapist_preference_api', args=[unpref_req.id]),
+            data=json.dumps({'reason': 'Rejected by Super Admin'}),
+            content_type='application/json',
+        )
+        self.assertEqual(rej_resp.status_code, 200)
+        unpref_req.refresh_from_db()
+        self.assertEqual(unpref_req.status, 'REJECTED')
+        self.assertEqual(unpref_req.approved_by, super_admin_user)
+
+    def test_doctor_login_sees_only_own_patients_on_preference_assignment_page(self):
+        """When a doctor logs into Therapist Preference & Exclusion Assignment, only their own patients are shown."""
+        now = timezone.now()
+        doc2_user = CustomUser.objects.create_user(
+            username="test_dr_quota_2",
+            password="testpassword123",
+            role="doctor",
+            first_name="Meera",
+            last_name="Nair",
+        )
+        DoctorProfile.objects.create(
+            user=doc2_user,
+            doctor_id="DOC_Q_002",
+            specialization="Ayurveda",
+            department="Panchakarma",
+            qualification="BAMS",
+            experience_years=6,
+        )
+        super_admin = CustomUser.objects.create_user(
+            username="test_superadmin_pref_scope",
+            password="testpassword123",
+            role="super_admin",
+            first_name="Super",
+            last_name="Admin",
+        )
+
+        # Patient 1: doc_user's patient (allowed directly by doc_user)
+        toggle_doctor_patient_allowance(self.doc_user, self.vip_reg, "VIP Patient Suresh")
+
+        # Patient 2: doc2_user's patient (allowed directly by doc2_user)
+        reg2 = "90002"
+        Repeated_Visitors.objects.update_or_create(
+            register_number=90002,
+            defaults={"patient_name": "VIP Patient Two", "total_visits": 5, "is_vip": True},
+        )
+        ps2, _ = PatientSnapshot.objects.get_or_create(
+            pat_reg_no=reg2,
+            defaults={"pat_name": "VIP Patient Two", "pat_sex": "Male", "pat_age": "45"},
+        )
+        TherapyAllocation.objects.get_or_create(
+            patient=ps2,
+            therapy_code="TH_VIP2",
+            defaults={"allocated_by": doc2_user, "from_date": now.date(), "to_date": now.date(), "days": 1},
+        )
+        toggle_doctor_patient_allowance(doc2_user, reg2, "VIP Patient Two")
+
+        # Patient 3: doc_user's patient allowed on their behalf by Super Admin
+        reg3 = "90003"
+        Repeated_Visitors.objects.update_or_create(
+            register_number=90003,
+            defaults={"patient_name": "VIP Patient Three", "total_visits": 5, "is_vip": True},
+        )
+        ps3, _ = PatientSnapshot.objects.get_or_create(
+            pat_reg_no=reg3,
+            defaults={"pat_name": "VIP Patient Three", "pat_sex": "Male", "pat_age": "52"},
+        )
+        TherapyAllocation.objects.get_or_create(
+            patient=ps3,
+            therapy_code="TH_VIP3",
+            defaults={"allocated_by": self.doc_user, "from_date": now.date(), "to_date": now.date(), "days": 1},
+        )
+        toggle_doctor_patient_allowance(super_admin, reg3, "VIP Patient Three")
+
+        # Doctor 1 sees ONLY 90001 and 90003 (not 90002)
+        c1 = Client()
+        c1.force_login(self.doc_user)
+        page1 = c1.get(reverse('scheduling_preferred_therapists'))
+        self.assertEqual(page1.status_code, 200)
+        self.assertTrue(page1.context['is_scoped_doctor'])
+        self.assertEqual(page1.context['allowed_count'], 2)
+
+        api1 = c1.get(reverse('get_allowed_patients_preferred_therapists_api')).json()
+        regs1 = {p['patient_reg_no'] for p in api1['patients']}
+        self.assertEqual(regs1, {self.vip_reg, reg3})
+        self.assertEqual(api1['counts']['total_allowed'], 2)
+        by_reg1 = {p['patient_reg_no']: p for p in api1['patients']}
+        self.assertTrue(by_reg1[self.vip_reg]['doctor_name'].startswith('Dr. '))
+        self.assertEqual(by_reg1[self.vip_reg]['access_given_by'], '')
+        self.assertEqual(by_reg1[reg3]['doctor_name'], 'Dr. Arya Sharma')
+        self.assertEqual(by_reg1[reg3]['access_given_by'], 'Access given by Super Admin')
+
+        # Doctor 1 cannot edit Doctor 2's patient roster
+        forbid_res = c1.post(
+            reverse('save_patient_preferred_roster_api'),
+            data=json.dumps({
+                "patient_reg_no": reg2,
+                "therapist_codes": ["PREF_T1", "PREF_T2"],
+                "primary_bathing_code": "PREF_T1",
+                "secondary_bathing_code": "PREF_T2",
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(forbid_res.status_code, 403)
+
+        # Doctor 2 sees ONLY 90002
+        c2 = Client()
+        c2.force_login(doc2_user)
+        page2 = c2.get(reverse('scheduling_preferred_therapists'))
+        self.assertEqual(page2.status_code, 200)
+        self.assertEqual(page2.context['allowed_count'], 1)
+
+        api2 = c2.get(reverse('get_allowed_patients_preferred_therapists_api')).json()
+        regs2 = {p['patient_reg_no'] for p in api2['patients']}
+        self.assertEqual(regs2, {reg2})
+        self.assertEqual(api2['counts']['total_allowed'], 1)
+
+        # Super Admin and Scheduling Staff still see ALL 3 patients
+        for u in (super_admin, self.staff_user):
+            cu = Client()
+            cu.force_login(u)
+            api_all = cu.get(reverse('get_allowed_patients_preferred_therapists_api')).json()
+            regs_all = {p['patient_reg_no'] for p in api_all['patients']}
+            self.assertEqual(regs_all, {self.vip_reg, reg2, reg3})
+            self.assertEqual(api_all['counts']['total_allowed'], 3)
+
+
 
 

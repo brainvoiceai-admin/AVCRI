@@ -49,7 +49,7 @@ from .hospital_doctor_lookup import (
 
 
 @login_required
-@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin', 'super_admin'))
 def doctor_patients_vip_repeated_view(request):
     """
     Page in Doctor's Profile / Doctor Area:
@@ -76,7 +76,7 @@ def doctor_patients_vip_repeated_view(request):
 
 
 @login_required
-@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin', 'super_admin'))
 @require_http_methods(["GET"])
 def get_doctor_patients_vip_repeated_api(request):
     """
@@ -434,7 +434,9 @@ def get_doctor_patients_vip_repeated_api(request):
         if (not room or str(room).strip().upper() in ['N/A', 'NONE', '0', '']) and not has_alloc and not is_my_doc_pat:
             continue
 
-        if is_doctor and not is_admin:
+        if getattr(request.user, 'role', '') == 'super_admin':
+            is_treating_doctor = True
+        elif is_doctor and not is_admin:
             dc_val = h_row.get('doctcode') if h_row else None
             if not patient_belongs_to_doctor(reg_no, dc_val, local_doc_map=local_doc_map):
                 continue
@@ -595,7 +597,7 @@ def get_doctor_patients_vip_repeated_api(request):
 
 
 @login_required
-@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin'))
+@module_access_required('doctor_patients_vip_repeated', fallback_roles=('doctor', 'admin', 'super_admin'))
 @require_http_methods(["POST"])
 def toggle_doctor_patient_allowance_api(request):
     """
@@ -665,18 +667,171 @@ def toggle_doctor_patient_allowance_api(request):
     })
 
 
+def _is_scoped_doctor_user(user):
+    """
+    Return True when `user` is a doctor (and NOT admin/super_admin), so the
+    Therapist Preference & Exclusion Assignment page shows only their patients.
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return False
+    role = getattr(user, 'role', '')
+    if role in ('admin', 'super_admin'):
+        return False
+    return (role in ('doctor', 'doctor_admin')) or (
+        hasattr(user, 'doctor_profile') and user.doctor_profile is not None
+    )
+
+
+def _filter_allowances_for_doctor_user(allowances, user):
+    """
+    Bulk-filter active DoctorPatientPreferenceAllowance records so a logged-in doctor
+    only sees their own patients (including patients allowed on their behalf by Super Admin).
+    Admins, super_admins, and scheduling staff see all records with zero extra queries.
+    """
+    if not allowances or not _is_scoped_doctor_user(user):
+        return allowances
+
+    doc_codes = set(get_doctor_codes_for_user(user))
+    doc_code_variants_set = set(doc_codes)
+    user_doc_id = str(getattr(getattr(user, 'doctor_profile', None), 'doctor_id', '') or '').strip()
+    if user_doc_id:
+        doc_code_variants_set.update(doctor_code_string_variants(user_doc_id))
+
+    reg_nos = [str(al.patient_reg_no).strip() for al in allowances if getattr(al, 'patient_reg_no', None)]
+    if not reg_nos:
+        return []
+
+    # 1. Bulk hospital Registration.doctcode lookup (top authority in resolve_treating_doctor_for_patient)
+    hosp_doctcode_by_reg = {}
+    int_regs = []
+    for reg_no in reg_nos:
+        d = ''.join(ch for ch in str(reg_no) if ch.isdigit())
+        if d:
+            int_regs.append(int(d))
+    if int_regs:
+        try:
+            from MySql_Data_pull.models import Registration
+            for row in Registration.objects.using('therapy_db').filter(
+                pat_reg_no__in=int_regs
+            ).values('pat_reg_no', 'doctcode'):
+                dc_raw = row.get('doctcode')
+                if dc_raw is not None:
+                    dc_clean = str(dc_raw).split('.')[0].strip()
+                    if dc_clean and dc_clean != '0':
+                        hosp_doctcode_by_reg[str(row['pat_reg_no']).strip()] = dc_clean
+        except Exception:
+            pass
+
+    # Collect reg_nos that do NOT have a Registration.doctcode to inspect Treatment / local records in bulk
+    unresolved_regs = []
+    for reg_no in reg_nos:
+        d = ''.join(ch for ch in str(reg_no) if ch.isdigit())
+        if not (hosp_doctcode_by_reg.get(reg_no) or (d and hosp_doctcode_by_reg.get(d))):
+            unresolved_regs.append(reg_no)
+
+    hosp_treatment_regs = set()
+    my_local_regs = set()
+    local_doc_map = {}
+
+    if unresolved_regs:
+        if user_doc_id:
+            try:
+                hosp_treatment_regs = {str(r).strip() for r in pat_reg_nos_for_hospital_doctor(user_doc_id) if r}
+            except Exception:
+                hosp_treatment_regs = set()
+
+        try:
+            from .models import PrescriptionScheduling
+            for r in PrescriptionScheduling.objects.filter(
+                chunked_q_pat_reg_in(unresolved_regs, 'patient__pat_reg_no'),
+                doctor=user,
+            ).values_list('patient__pat_reg_no', flat=True):
+                if r:
+                    my_local_regs.add(str(r).strip())
+            for r in PrescriptionScheduling.objects.filter(
+                chunked_q_pat_reg_in(unresolved_regs, 'allocation__patient__pat_reg_no'),
+                doctor=user,
+            ).values_list('allocation__patient__pat_reg_no', flat=True):
+                if r:
+                    my_local_regs.add(str(r).strip())
+        except Exception:
+            pass
+
+        try:
+            for r in TherapyAllocation.objects.filter(
+                chunked_q_pat_reg_in(unresolved_regs, 'patient__pat_reg_no'),
+                allocated_by=user,
+            ).values_list('patient__pat_reg_no', flat=True):
+                if r:
+                    my_local_regs.add(str(r).strip())
+        except Exception:
+            pass
+
+        remaining_local = [r for r in unresolved_regs if r not in my_local_regs and r not in hosp_treatment_regs]
+        if remaining_local:
+            try:
+                local_doc_map = resolve_local_treating_doctors_bulk(remaining_local)
+            except Exception:
+                local_doc_map = {}
+
+    filtered = []
+    for al in allowances:
+        reg_no = str(getattr(al, 'patient_reg_no', '') or '').strip()
+        if not reg_no:
+            continue
+        d = ''.join(ch for ch in reg_no if ch.isdigit())
+        hosp_dc = hosp_doctcode_by_reg.get(reg_no) or (hosp_doctcode_by_reg.get(d) if d else None)
+
+        if hosp_dc:
+            if set(doctor_code_string_variants(hosp_dc)) & doc_code_variants_set:
+                filtered.append(al)
+            continue
+
+        if al.doctor_id == user.id:
+            filtered.append(al)
+            continue
+
+        if al.doctor_code and doc_code_variants_set:
+            if set(doctor_code_string_variants(al.doctor_code)) & doc_code_variants_set:
+                filtered.append(al)
+                continue
+
+        if reg_no in hosp_treatment_regs or (d and d in hosp_treatment_regs):
+            filtered.append(al)
+            continue
+
+        if reg_no in my_local_regs or (d and d in my_local_regs):
+            filtered.append(al)
+            continue
+
+        u_res, c_res, _ = local_doc_map.get(reg_no, (None, None, None))
+        if u_res and u_res.id == user.id:
+            filtered.append(al)
+            continue
+        if c_res and doc_code_variants_set and (set(doctor_code_string_variants(c_res)) & doc_code_variants_set):
+            filtered.append(al)
+            continue
+
+    return filtered
+
+
 @login_required
 @module_access_required('scheduling_preferred_therapists', fallback_roles=('scheduling_staff', 'admin', 'doctor'))
 def scheduling_preferred_therapists_view(request):
     """
     Scheduling Dashboard Page:
     Shows ONLY the patients that have been allowed by their doctor
-    to receive preferred therapist assignment.
+    to receive preferred therapist assignment. When a doctor logs in, scopes
+    the list and counts to only that doctor's patients.
     Allows marking up to 7 therapists, designating 1 Primary and 1 Secondary Bathing Therapist.
     Displays week offs for all therapists.
     """
     now = timezone.now()
-    all_active_allowances = list(DoctorPatientPreferenceAllowance.objects.filter(is_active=True))
+    is_scoped_doc = _is_scoped_doctor_user(request.user)
+    all_active_allowances_qs = DoctorPatientPreferenceAllowance.objects.filter(is_active=True)
+    if is_scoped_doc:
+        all_active_allowances_qs = all_active_allowances_qs.select_related('doctor', 'doctor__doctor_profile')
+    all_active_allowances = list(all_active_allowances_qs)
     all_active_rosters = list(PatientPreferredTherapistRoster.objects.filter(is_active=True))
     quota = DoctorPatientPreferenceAllowance.get_monthly_quota(
         year=now.year,
@@ -684,8 +839,16 @@ def scheduling_preferred_therapists_view(request):
         active_allowances=all_active_allowances,
         active_rosters=all_active_rosters,
     )
-    allowed_count = sum(1 for a in all_active_allowances if a.is_active)
-    roster_count = sum(1 for r in all_active_rosters if r.is_active)
+    visible_allowances = _filter_allowances_for_doctor_user(all_active_allowances, request.user)
+    visible_regs = {str(a.patient_reg_no).strip() for a in visible_allowances if a.patient_reg_no}
+    allowed_count = sum(1 for a in visible_allowances if a.is_active)
+    if is_scoped_doc:
+        roster_count = sum(
+            1 for r in all_active_rosters
+            if r.is_active and str(r.patient_reg_no).strip() in visible_regs
+        )
+    else:
+        roster_count = sum(1 for r in all_active_rosters if r.is_active)
 
     context = {
         'dashboard_title': 'Preferred Therapist Assignment — Allowed Patients',
@@ -694,6 +857,7 @@ def scheduling_preferred_therapists_view(request):
         'pending_count': max(0, allowed_count - roster_count),
         'quota': quota,
         'user_role': getattr(request.user, 'role', ''),
+        'is_scoped_doctor': is_scoped_doc,
         'max_preferred_therapists': quota.get('max_preferred_therapists', 7),
     }
     return render(request, 'dashboards/scheduling/preferred_therapist_assignment.html', context)
@@ -705,6 +869,7 @@ def scheduling_preferred_therapists_view(request):
 def get_allowed_patients_preferred_therapists_api(request):
     """
     API returning ONLY patients allowed by their doctor for preferred therapist assignment.
+    When a doctor logs in, returns ONLY that doctor's patients.
     Includes current roster details, primary and secondary bathing therapists.
     """
     now = timezone.now()
@@ -712,10 +877,12 @@ def get_allowed_patients_preferred_therapists_api(request):
     search_query = request.GET.get('search', '').strip().lower()
 
     # Query only active allowances
-    allowances = list(
-        DoctorPatientPreferenceAllowance.objects.filter(is_active=True)
-        .select_related('doctor')
-        .order_by('-updated_at')
+    allowances_qs = DoctorPatientPreferenceAllowance.objects.filter(is_active=True).select_related(
+        'doctor', 'doctor__doctor_profile'
+    )
+    allowances = _filter_allowances_for_doctor_user(
+        list(allowances_qs.order_by('-updated_at')),
+        request.user,
     )
 
     patient_records = []
@@ -815,12 +982,156 @@ def get_allowed_patients_preferred_therapists_api(request):
         leaves = [l for l in t_obj.leaves.all() if l.is_active]
         return ", ".join(l.leave_day_name for l in leaves if l.leave_day_name) or "None"
 
+    def _is_doctor_allowance(al_obj):
+        al_u = getattr(al_obj, 'doctor', None)
+        return bool(getattr(al_obj, 'doctor_code', None)) or (al_u is not None and is_real_doctor_user(al_u))
+
+    # For allowances granted by non-doctors (e.g. Super Admin), resolve each patient's actual Treating Doctor in bulk
+    non_doc_regs = [
+        str(al.patient_reg_no).strip()
+        for al in allowances
+        if getattr(al, 'patient_reg_no', None) and not _is_doctor_allowance(al)
+    ]
+    resolved_treating_doc_by_reg = {}
+    if non_doc_regs:
+        found_code_by_reg = {}
+        non_doc_int_regs = []
+        for rn in non_doc_regs:
+            d = ''.join(ch for ch in rn if ch.isdigit())
+            if d:
+                non_doc_int_regs.append(int(d))
+        if non_doc_int_regs:
+            try:
+                from MySql_Data_pull.models import Registration
+                for row in Registration.objects.using('therapy_db').filter(
+                    pat_reg_no__in=non_doc_int_regs
+                ).values('pat_reg_no', 'doctcode'):
+                    dc_raw = row.get('doctcode')
+                    if dc_raw is not None:
+                        dc_clean = str(dc_raw).split('.')[0].strip()
+                        if dc_clean and dc_clean != '0':
+                            found_code_by_reg[str(row['pat_reg_no']).strip()] = dc_clean
+            except Exception:
+                pass
+
+        # Fallback to Treatment.Treat_Doc_Code in bulk for patients without Registration.doctcode
+        missing_treat_regs = []
+        for rn in non_doc_regs:
+            d = ''.join(ch for ch in rn if ch.isdigit())
+            if not (found_code_by_reg.get(rn) or (d and found_code_by_reg.get(d))):
+                missing_treat_regs.append(rn)
+        if missing_treat_regs:
+            treat_variants = []
+            var_to_orig = {}
+            for rn in missing_treat_regs:
+                d = ''.join(ch for ch in rn if ch.isdigit())
+                cand_list = [rn]
+                if d:
+                    cand_list.extend([d, d.zfill(4), d.zfill(5), d.zfill(6)])
+                for cand in cand_list:
+                    if cand not in var_to_orig:
+                        var_to_orig[cand] = rn
+                        treat_variants.append(cand)
+            if treat_variants:
+                try:
+                    from MySql_Data_pull.models import Treatment
+                    for row in (
+                        Treatment.objects.using('iptherapy_db')
+                        .filter(Pat_Reg_No__in=treat_variants)
+                        .exclude(Treat_Doc_Code__isnull=True)
+                        .order_by('-DOA')
+                        .values('Pat_Reg_No', 'Treat_Doc_Code')
+                    ):
+                        pat_key = str(row.get('Pat_Reg_No') or '').strip()
+                        orig_rn = var_to_orig.get(pat_key) or pat_key
+                        dc_raw = row.get('Treat_Doc_Code')
+                        if dc_raw is not None and orig_rn not in found_code_by_reg:
+                            dc_clean = str(dc_raw).split('.')[0].strip()
+                            if dc_clean and dc_clean != '0':
+                                found_code_by_reg[orig_rn] = dc_clean
+                except Exception:
+                    pass
+
+        if found_code_by_reg:
+            doc_code_name_map = {}
+            search_codes = set()
+            for dc in found_code_by_reg.values():
+                search_codes.add(dc)
+                if dc.isdigit():
+                    search_codes.add(dc.zfill(4))
+            try:
+                from MySql_Data_pull.models import doctor_master
+                for dm in doctor_master.objects.using('therapy_db').filter(Doct_Code__in=list(search_codes)):
+                    d_name = (dm.Doct_Name or '').strip()
+                    if d_name:
+                        if not d_name.lower().startswith(('dr', 'vaidya')):
+                            d_name = f"Dr. {d_name}"
+                        dk = str(dm.Doct_Code).strip()
+                        doc_code_name_map[dk] = d_name
+                        if dk.isdigit():
+                            doc_code_name_map[str(int(dk))] = d_name
+            except Exception:
+                pass
+            for rn, dc in found_code_by_reg.items():
+                resolved_treating_doc_by_reg[rn] = doc_code_name_map.get(dc) or doc_code_name_map.get(dc.lstrip('0') or dc)
+
+        # Fallback to local doctor records (TherapistPreferenceRequest / PrescriptionScheduling / TherapyAllocation)
+        still_missing = [
+            rn for rn in non_doc_regs
+            if not (
+                resolved_treating_doc_by_reg.get(rn)
+                or (''.join(ch for ch in rn if ch.isdigit()) and resolved_treating_doc_by_reg.get(''.join(ch for ch in rn if ch.isdigit())))
+            )
+        ]
+        if still_missing:
+            try:
+                local_map = resolve_local_treating_doctors_bulk(still_missing)
+                for rn, (_, _, loc_name) in local_map.items():
+                    if loc_name and loc_name != "Not Assigned":
+                        resolved_treating_doc_by_reg[rn] = loc_name
+            except Exception:
+                pass
+
     for al in allowances:
         reg_no = str(al.patient_reg_no).strip()
         name = al.patient_name or f"Patient {reg_no}"
-        doc_display = al.doctor_name or al.doctor.get_full_name() or al.doctor.username
-        if not doc_display.lower().startswith('dr'):
-            doc_display = f"Dr. {doc_display}"
+        al_user = getattr(al, 'doctor', None)
+        al_role = getattr(al_user, 'role', '') if al_user else ''
+        is_doc_creator = _is_doctor_allowance(al)
+        raw_creator_name = (
+            (al.doctor_name or '')
+            or (al_user.get_full_name() if al_user else '')
+            or (al_user.username if al_user else '')
+        ).strip()
+        access_given_by = ''
+        if is_doc_creator:
+            doc_display = raw_creator_name or 'Doctor'
+            if not doc_display.lower().startswith(('dr', 'vaidya')):
+                doc_display = f"Dr. {doc_display}"
+        else:
+            # Strip any accidental "Dr." prefix stored on non-doctor allowances
+            clean_creator = raw_creator_name
+            if clean_creator.lower().startswith('dr.'):
+                clean_creator = clean_creator[3:].strip()
+            elif clean_creator.lower().startswith('dr '):
+                clean_creator = clean_creator[3:].strip()
+            if al_role == 'super_admin':
+                if not clean_creator or clean_creator.lower() in ('super admin', 'superadmin', 'super_admin', 'avcri hospital'):
+                    access_label = "Access given by Super Admin"
+                else:
+                    access_label = f"Access given by Super Admin ({clean_creator})"
+            else:
+                access_label = f"Access given by {clean_creator}" if clean_creator else "Access given by Admin"
+            d_digits = ''.join(ch for ch in reg_no if ch.isdigit())
+            treating_dr_name = (
+                resolved_treating_doc_by_reg.get(reg_no)
+                or (resolved_treating_doc_by_reg.get(d_digits) if d_digits else None)
+            )
+            if treating_dr_name:
+                doc_display = treating_dr_name
+                access_given_by = access_label
+            else:
+                doc_display = access_label
 
         ps = snapshots_map.get(reg_no)
         room = resolve_staying_room_display_cached(ps.pat_room_no, by_number_rooms) if ps and ps.pat_room_no else '—'
@@ -868,7 +1179,7 @@ def get_allowed_patients_preferred_therapists_api(request):
         if search_query:
             match_name = search_query in name.lower()
             match_reg = search_query in reg_no.lower()
-            match_doc = search_query in doc_display.lower()
+            match_doc = search_query in doc_display.lower() or (access_given_by and search_query in access_given_by.lower())
             if not (match_name or match_reg or match_doc):
                 continue
 
@@ -969,6 +1280,7 @@ def get_allowed_patients_preferred_therapists_api(request):
             'is_cottage_repeated': is_cottage_repeated,
             'total_visits': total_visits,
             'doctor_name': doc_display,
+            'access_given_by': access_given_by,
             'allowed_date': al.created_at.strftime('%d/%m/%Y') if al.created_at else '—',
             'allow_preferred': al.allow_preferred,
             'allow_unpreferred': al.allow_unpreferred,
@@ -1063,6 +1375,34 @@ def save_patient_preferred_roster_api(request):
 
     if not patient_reg_no:
         return JsonResponse({'status': 'error', 'message': 'Patient registration number is required.'}, status=400)
+
+    if _is_scoped_doctor_user(request.user):
+        reg_clean = str(patient_reg_no).strip()
+        active_als = list(
+            DoctorPatientPreferenceAllowance.objects.filter(
+                patient_reg_no=reg_clean,
+                is_active=True,
+            ).select_related('doctor', 'doctor__doctor_profile')
+        )
+        if not active_als:
+            digits = ''.join(ch for ch in reg_clean if ch.isdigit())
+            if digits:
+                active_als = list(
+                    DoctorPatientPreferenceAllowance.objects.filter(
+                        patient_reg_no=digits,
+                        is_active=True,
+                    ).select_related('doctor', 'doctor__doctor_profile')
+                )
+        if active_als and not _filter_allowances_for_doctor_user(active_als, request.user):
+            return JsonResponse({
+                'status': 'error',
+                'message': 'Access denied: You can only configure therapist preferences for your own patients.',
+            }, status=403)
+        if not active_als and not is_user_patient_treating_doctor(request.user, reg_clean):
+            return JsonResponse({
+                'status': 'error',
+                'message': 'Access denied: You can only configure therapist preferences for your own patients.',
+            }, status=403)
 
     if action == 'revoke':
         try:

@@ -56,6 +56,7 @@ def allocate_treatment_room(
     booking_id=None,
     is_wheelchair=False,
     therapy_code=None,
+    excluded_rooms=None,
     *,
     config: RoomAllocationConfig = RESCHEDULING_ROOM_CONFIG,
 ):
@@ -104,7 +105,18 @@ def allocate_treatment_room(
             if getattr(patient, 'is_wheelchair', False):
                 is_wheelchair = True
 
+    excluded_room_nos = set()
+    if excluded_rooms:
+        for er in excluded_rooms:
+            er_no = er if isinstance(er, str) else getattr(er, 'room_no', None)
+            if er_no:
+                excluded_room_nos.add(str(er_no).strip().upper())
+
     def _is_room_occupied(room):
+        room_no_val = getattr(room, 'room_no', None)
+        if room_no_val and str(room_no_val).strip().upper() in excluded_room_nos:
+            return True
+
         rb_qs = RoomBooking.objects.filter(
             room=room,
             date=date,
@@ -112,10 +124,12 @@ def allocate_treatment_room(
             status='BOOKED',
         )
         if config.exclude_cancelled_therapy_and_alloc:
+            # Respect per-day visit status first: partial-date cancellation can mark
+            # TherapyAllocation/RoomBooking.therapy as 'cancelled' while keeping other
+            # dates' Bookings actively 'scheduled' on ux_booking_room_date_timeslot.
             rb_qs = rb_qs.exclude(
-                Q(therapy__status='cancelled')
-                | Q(visit__status__in=['cancelled', 'failed'])
-                | Q(visit__allocation__status='cancelled')
+                Q(visit__status__in=['cancelled', 'failed'])
+                | Q(visit__isnull=True, therapy__status='cancelled')
             )
         else:
             rb_qs = rb_qs.exclude(visit__status__in=['cancelled', 'failed'])
@@ -133,7 +147,7 @@ def allocate_treatment_room(
                 date=date,
                 timeslot=time_slot,
                 status__in=['scheduled', 'BOOKED'],
-            ).exclude(status='cancelled').exclude(allocation__status='cancelled')
+            ).exclude(status__in=['cancelled', 'failed']).exclude(allocation__status='cancelled')
             if booking_id:
                 b_conflict = b_conflict.exclude(pk=booking_id)
             if b_conflict.exists():
@@ -234,6 +248,7 @@ def allocate_treatment_room(
                 patient=patient,
                 booking_id=booking_id,
                 is_wheelchair=is_wheelchair,
+                excluded_rooms=excluded_room_nos,
             )
     except Exception as _vsth_err:
         print(f"[ROOM RESTRICTION] Error in Vasthi room allocation: {_vsth_err}")

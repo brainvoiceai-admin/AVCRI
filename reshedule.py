@@ -130,7 +130,7 @@ from allocation_engine.core.allocators.therapist_allocator import (
 )
 
 
-def allocate_therapists(date, time_slot, therapy_requirements, last_therapists=None, needs_bathing=False, patient_gender=None, patient_id=None, allow_helping_fallback=False, patient_age=None, *, create_bookings=True):
+def allocate_therapists(date, time_slot, therapy_requirements, last_therapists=None, needs_bathing=False, patient_gender=None, patient_id=None, allow_helping_fallback=False, patient_age=None, exclude_therapist_ids=None, *, create_bookings=True):
     """Backward-compatible rescheduling shim delegating to allocation_engine.core.allocators.therapist_allocator."""
     cfg = RESCHEDULING_THERAPIST_CONFIG if create_bookings else make_readonly_therapist_config(RESCHEDULING_THERAPIST_CONFIG)
     return _allocate_therapists_core(
@@ -143,11 +143,12 @@ def allocate_therapists(date, time_slot, therapy_requirements, last_therapists=N
         patient_id=patient_id,
         allow_helping_fallback=allow_helping_fallback,
         patient_age=patient_age,
+        exclude_therapist_ids=exclude_therapist_ids,
         config=cfg,
     )
 
 
-def allocate_therapists_with_grade_substitution(date, time_slot, therapy_requirements, last_therapists=None, needs_bathing=False, patient_gender=None, allow_helping_fallback=False, patient_age=None, patient_id=None, *, create_audit_logs=True):
+def allocate_therapists_with_grade_substitution(date, time_slot, therapy_requirements, last_therapists=None, needs_bathing=False, patient_gender=None, allow_helping_fallback=False, patient_age=None, patient_id=None, *, create_audit_logs=True, allow_vip_displacement=True):
     """Backward-compatible rescheduling shim delegating to allocation_engine.core.allocators.therapist_allocator."""
     return _allocate_therapists_grade_sub_core(
         date=date,
@@ -160,6 +161,7 @@ def allocate_therapists_with_grade_substitution(date, time_slot, therapy_require
         patient_age=patient_age,
         patient_id=patient_id,
         create_audit_logs=create_audit_logs,
+        allow_vip_displacement=allow_vip_displacement,
     )
 
 

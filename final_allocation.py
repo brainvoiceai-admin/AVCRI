@@ -136,6 +136,7 @@ def allocate_therapists(
     patient_id=None,
     allow_helping_fallback=False,
     patient_age=None,
+    exclude_therapist_ids=None,
 ):
     """Backward-compatible scheduling shim delegating to allocation_engine.core.allocators.therapist_allocator."""
     return _allocate_therapists_core(
@@ -149,6 +150,7 @@ def allocate_therapists(
         patient_id=patient_id,
         allow_helping_fallback=allow_helping_fallback,
         patient_age=patient_age,
+        exclude_therapist_ids=exclude_therapist_ids,
         config=SCHEDULING_THERAPIST_CONFIG,
     )
 

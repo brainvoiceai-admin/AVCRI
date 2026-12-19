@@ -60,7 +60,7 @@
         {% endif %}
         {% endfor %}
 
-        {% if request.user.role == "admin" or request.user.role == "hr" %}
+        {% if request.user.role == "admin" or request.user.role == "hr" or request.user.role == "super_admin" %}
         <div class="menu-section">
             <div class="menu-section-header" onclick="toggleSection('section-deputation-approvals')">
                 <span class="section-icon">✈️</span>
