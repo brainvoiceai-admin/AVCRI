@@ -100,7 +100,7 @@ def create_therapist_booking_safe(therapist, date, time_slot, therapy_name, pati
     )
 
 
-def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None, therapy_code=None):
+def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None, therapy_code=None, excluded_rooms=None):
     return _allocate_treatment_room_core(
         date=date,
         time_slot=time_slot,
@@ -112,6 +112,7 @@ def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, 
         booking_id=booking_id,
         is_wheelchair=is_wheelchair,
         therapy_code=therapy_code,
+        excluded_rooms=excluded_rooms,
         config=SCHEDULING_ROOM_CONFIG,
     )
 
@@ -127,6 +128,7 @@ def allocate_therapists(
     patient_id=None,
     allow_helping_fallback=False,
     patient_age=None,
+    exclude_therapist_ids=None,
 ):
     return _allocate_therapists_core(
         date=date,
@@ -139,6 +141,7 @@ def allocate_therapists(
         patient_id=patient_id,
         allow_helping_fallback=allow_helping_fallback,
         patient_age=patient_age,
+        exclude_therapist_ids=exclude_therapist_ids,
         config=SCHEDULING_THERAPIST_CONFIG,
     )
 
@@ -899,6 +902,11 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                         for t in assigned_continuity
                         if getattr(t, 'therapist_code', None)
                     }
+                    pass1_ids_to_avoid = {
+                        getattr(t, 'id', None)
+                        for t in assigned_continuity
+                        if getattr(t, 'id', None)
+                    }
                     # Allocate remaining therapists (prefer from-start who are available)
                     additional_therapists = allocate_therapists(
                         target_date,
@@ -910,6 +918,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                         avoid_therapists=continuity_codes_to_avoid if continuity_codes_to_avoid else None,
                         patient_id=pat_reg_id,
                         patient_age=pat_age,
+                        exclude_therapist_ids=pass1_ids_to_avoid if pass1_ids_to_avoid else None,
                     )
                     candidate_therapists.extend(additional_therapists)
                     print(f"[CONTINUITY PASS2] Booking {booking.pk}: Added {len(additional_therapists)} additional therapists")
@@ -2215,6 +2224,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                                     is_wheelchair=is_wc,
                                     booking_id=booking_id,
                                     therapy_code=alloc_therapy_code,
+                                    excluded_rooms={getattr(room_candidate, 'room_no', None)},
                                 )
                                 if alternative_room and alternative_room != room_candidate:
                                     # Check if alternative room is also booked

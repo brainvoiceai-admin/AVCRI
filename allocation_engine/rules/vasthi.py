@@ -106,6 +106,7 @@ def allocate_vasthi_treatment_room(
     patient=None,
     booking_id=None,
     is_wheelchair=False,
+    excluded_rooms=None,
 ):
     """
     Dedicated room allocation function for Vasthi treatments:
@@ -120,8 +121,19 @@ def allocate_vasthi_treatment_room(
     from django.db.models import Q
     from Patient.models import RoomBooking, TreatmentRoom
 
+    from Sheduling.models import Booking
+
+    excluded_room_nos = set()
+    if excluded_rooms:
+        for er in excluded_rooms:
+            er_no = er if isinstance(er, str) else getattr(er, "room_no", None)
+            if er_no:
+                excluded_room_nos.add(str(er_no).strip().upper())
+
     def check_room_availability(room_no, exclude_trc=False):
         try:
+            if room_no and str(room_no).strip().upper() in excluded_room_nos:
+                return None
             room = TreatmentRoom.objects.get(room_no=room_no)
             if not room.is_active:
                 return None
@@ -136,12 +148,21 @@ def allocate_vasthi_treatment_room(
                 status="BOOKED",
             ).exclude(
                 Q(visit__status__in=["cancelled", "failed"])
-                | Q(therapy__status="cancelled")
-                | Q(visit__allocation__status="cancelled")
+                | Q(visit__isnull=True, therapy__status="cancelled")
             )
             if booking_id:
                 rb_qs = rb_qs.exclude(visit_id=booking_id)
-            if not rb_qs.exists():
+            if rb_qs.exists():
+                return None
+            b_conflict = Booking.objects.filter(
+                room=room,
+                date=date,
+                timeslot=time_slot,
+                status__in=["scheduled", "BOOKED"],
+            ).exclude(status__in=["cancelled", "failed"]).exclude(allocation__status="cancelled")
+            if booking_id:
+                b_conflict = b_conflict.exclude(pk=booking_id)
+            if not b_conflict.exists():
                 return room
         except TreatmentRoom.DoesNotExist:
             pass

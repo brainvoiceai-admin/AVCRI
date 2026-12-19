@@ -1515,28 +1515,18 @@ def therapy_entry(request):
                                     import traceback
                                     traceback.print_exc()
                                 
-                                tasks = expand_therapies_for_visit(allocation.id, d.strftime('%Y-%m-%d'), create_bookings=True)
-                                print(f"Resume allocation {allocation.id} for date {d}: algorithm returned {tasks}")
-                                
-                                if isinstance(tasks, list):
-                                    booked_tasks = [t for t in tasks if t.get('status') == 'BOOKED']
-                                    failed_tasks = [t for t in tasks if t.get('status') == 'FAILED']
-                                if isinstance(tasks, list) and booked_tasks and not failed_tasks:
+                                ok_res, reason_res = _reallocate_booking_for_date(
+                                    allocation,
+                                    booking_check,
+                                    d,
+                                    expand_therapies_for_visit,
+                                )
+                                print(f"Resume allocation {allocation.id} for date {d}: ok={ok_res}, reason={reason_res}")
+                                if ok_res:
                                     any_success = True
-                                    # Exclude bookings marked as 'failed' by the algorithm
-                                    # (e.g. insufficient therapists) — do NOT override their status
-                                    from allocation_engine.core.primitives.booking_persistence import finalize_complete_bookings_for_date
-                                    finalize_complete_bookings_for_date(allocation, d, include_failed=False)
                                 else:
-                                    reason = None
-                                    if isinstance(tasks, list):
-                                        fails = [t for t in tasks if t.get('status') == 'FAILED']
-                                        reason = fails[0].get('reason') if fails else 'allocation_failed'
-                                        print(f"Resume failed for date {d}: {reason}")
-                                    elif isinstance(tasks, dict):
-                                        reason = tasks.get('error')
-                                        print(f"Resume error for date {d}: {reason}")
-                                    failed_reasons.append({'date': d.isoformat(), 'reason': reason or 'unknown'})
+                                    print(f"Resume failed for date {d}: {reason_res}")
+                                    failed_reasons.append({'date': d.isoformat(), 'reason': reason_res or 'unknown'})
                             except Exception as _e:
                                 print(f"Exception during resume allocation for date {d}: {_e}")
                                 import traceback
@@ -5184,58 +5174,15 @@ def allocate_therapy(request):
                 notes=payload.get("notes","")
             )
 
-            # Auto-schedule for any dates within the range that already had Final Schedule run
-            try:
-                from .models import FinalScheduleRun
-                from final_allocation import expand_therapies_for_visit
-                from .nurse_allocation import allocate_nurses_for_booking
-
-                any_succeeded = False
-                for d in daterange(from_date, to_date):
-                    if FinalScheduleRun.objects.filter(run_date=d).exists():
-                        try:
-                            tasks = expand_therapies_for_visit(
-                                allocation.id,
-                                d.strftime('%Y-%m-%d'),
-                                create_bookings=True
-                            )
-                            if isinstance(tasks, list) and any(t.get('status') == 'BOOKED' for t in tasks):
-                                any_succeeded = True
-                                
-                                # Allocate nurses for nurse treatments on this date
-                                from .models import Booking
-                                bookings = Booking.objects.filter(
-                                    allocation=allocation,
-                                    date=d,
-                                    status__in=['scheduled', 'draft']
-                                )
-                                for booking in bookings:
-                                    try:
-                                        allocate_nurses_for_booking(booking)
-                                    except Exception as nurse_e:
-                                        print(f"Error allocating nurses for booking {booking.id}: {nurse_e}")
-                        except Exception as _e:
-                            # continue to next date
-                            pass
-
-                allocation.status = 'allocated' if any_succeeded else 'draft'
-                allocation.save(update_fields=['status'])
-            except Exception as e:
-                allocation.status = 'draft'
-                allocation.save(update_fields=['status'])
-                print(f"Automatic scheduling check failed for allocation {allocation.id}: {e}")
-
-            # nurse_treatment already checked above
-            
             created_bookings = []
             notifications_to_enqueue = []
 
-            # iterate dates and create Booking, BookingItem, BookingAssignment
+            # Iterate dates and create Booking, BookingItem, BookingAssignment BEFORE Final Schedule auto-allocation
             for d in daterange(from_date, to_date):
                 # For nurse treatments, status starts as 'scheduled' (no therapist allocation needed)
                 # For regular therapies, status starts as 'draft' (will be scheduled by final schedule)
                 initial_status = "scheduled" if nurse_treatment else "draft"
-                
+
                 # create booking (UniqueConstraint on room/date/timeslot will guard)
                 booking = Booking.objects.create(
                     allocation=allocation,
@@ -5277,7 +5224,7 @@ def allocate_therapy(request):
                     except Exception as nurse_e:
                         print(f"Error allocating nurses for booking {booking.id}: {nurse_e}")
                         nurse_codes = []
-                    
+
                     created_bookings.append({
                         "date": d.isoformat(),
                         "booking_id": booking.pk,
@@ -5307,6 +5254,46 @@ def allocate_therapy(request):
                         "therapists": [t.therapist_code for t in therapists],
                         "room_no": room.room_no if room else None
                     })
+
+            # Auto-schedule for any dates within the range that already had Final Schedule run
+            if not nurse_treatment and not therapists:
+                try:
+                    from .models import FinalScheduleRun
+                    from final_allocation import bulk_allocate_for_date
+                    from .nurse_allocation import allocate_nurses_for_date
+
+                    any_succeeded = False
+                    any_failed = False
+                    for d in daterange(from_date, to_date):
+                        if FinalScheduleRun.objects.filter(run_date=d).exists():
+                            try:
+                                result = bulk_allocate_for_date(d.strftime('%Y-%m-%d'))
+                                try:
+                                    allocate_nurses_for_date(d.strftime('%Y-%m-%d'))
+                                except Exception:
+                                    pass
+                                alloc_bks = Booking.objects.filter(allocation=allocation, date=d)
+                                if result.get('success', False) and alloc_bks.filter(status='scheduled').exists():
+                                    any_succeeded = True
+                                    BookingItem.objects.filter(booking__allocation=allocation, booking__date=d).update(status='scheduled')
+                                elif alloc_bks.filter(status='failed').exists():
+                                    any_failed = True
+                                    BookingItem.objects.filter(booking__allocation=allocation, booking__date=d).update(status='failed')
+                            except Exception as _e:
+                                any_failed = True
+                                print(f"Automatic scheduling failed for allocation {allocation.id} on {d}: {_e}")
+
+                    if any_succeeded:
+                        allocation.status = 'allocated'
+                    elif any_failed:
+                        allocation.status = 'failed'
+                    else:
+                        allocation.status = 'draft'
+                    allocation.save(update_fields=['status'])
+                except Exception as e:
+                    allocation.status = 'draft'
+                    allocation.save(update_fields=['status'])
+                    print(f"Automatic scheduling check failed for allocation {allocation.id}: {e}")
 
                 # prepare a notification entry for procurement / patient / therapists (simple aggregated payload)
                 if procured_from:

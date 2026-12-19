@@ -561,6 +561,7 @@ def pick_bathing_therapists_from_roster(
     is_vip=False,
     exclude_therapist_codes=None,
     therapy_name=None,
+    patient_id=None,
 ):
     """
     Pick up to `count` bathing therapists from the patient's preferred roster in strict priority order:
@@ -622,7 +623,9 @@ def pick_bathing_therapists_from_roster(
         if is_vip and slot and not is_therapist_available(
             cand, target_date, slot, exclude_booking_id, exclude_visit_id, therapy_name=therapy_name, max_sessions=bath_max_sessions
         ):
-            displace_non_vip_therapist_for_slot(cand, target_date, slot, exclude_therapist_codes=curr_excl)
+            displace_non_vip_therapist_for_slot(
+                cand, target_date, slot, exclude_therapist_codes=curr_excl, vip_patient=patient_id
+            )
         if is_therapist_available(
             cand, target_date, slot, exclude_booking_id, exclude_visit_id, therapy_name=therapy_name, max_sessions=bath_max_sessions
         ):
@@ -632,7 +635,7 @@ def pick_bathing_therapists_from_roster(
     return picked
 
 
-def pick_bathing_therapist_from_roster(roster_info, target_date, slot=None, exclude_booking_id=None, exclude_visit_id=None, is_vip=False, exclude_therapist_codes=None, therapy_name=None):
+def pick_bathing_therapist_from_roster(roster_info, target_date, slot=None, exclude_booking_id=None, exclude_visit_id=None, is_vip=False, exclude_therapist_codes=None, therapy_name=None, patient_id=None):
     """
     Primary bathing therapist rule:
     Always choose Primary Bathing Therapist if available.
@@ -649,6 +652,7 @@ def pick_bathing_therapist_from_roster(roster_info, target_date, slot=None, excl
         is_vip=is_vip,
         exclude_therapist_codes=exclude_therapist_codes,
         therapy_name=therapy_name,
+        patient_id=patient_id,
     )
     return results[0] if results else (None, None)
 
@@ -1816,14 +1820,36 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
     if not slot_master:
         slot_master = slot_obj
 
-    conflict_tb = TherapistBooking.objects.filter(
+    active_conflicts = []
+    for tb_row in TherapistBooking.objects.filter(
         therapist=therapist_master,
         date=target_date,
         time_slot=slot_master,
         status='BOOKED'
-    ).first()
-    if not conflict_tb:
+    ).select_related('visit', 'visit__patient'):
+        # Clean up stale TherapistBooking rows belonging to cancelled allocations or cancelled/failed bookings
+        if tb_row.visit and getattr(tb_row.visit, 'status', None) == 'cancelled':
+            tb_row.delete()
+            continue
+        if tb_row.visit:
+            has_active_bk = Booking.objects.filter(
+                allocation=tb_row.visit,
+                date=target_date,
+                timeslot=slot_master,
+            ).exclude(status__in=['cancelled', 'failed']).exists()
+            if not has_active_bk and Booking.objects.filter(
+                allocation=tb_row.visit,
+                date=target_date,
+                timeslot=slot_master,
+            ).exists():
+                tb_row.delete()
+                continue
+        active_conflicts.append(tb_row)
+
+    if not active_conflicts:
         return True  # Already free
+
+    conflict_tb = active_conflicts[0]
 
     # Check if conflicting patient is VIP
     conf_pat = getattr(getattr(conflict_tb, 'visit', None), 'patient', None)

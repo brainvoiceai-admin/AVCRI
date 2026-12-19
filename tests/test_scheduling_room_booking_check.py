@@ -676,3 +676,115 @@ class SchedulingRoomBookingCheckTests(TestCase):
         )
         self.assertIsNotNone(room_freed)
         self.assertEqual(room_freed.room_no, "TR-1")
+
+    def test_partial_cancel_active_room_booking_skips_tr1_and_picks_alternative(self):
+        """
+        Partially-cancelled allocation (allocation.status='cancelled' from cancelling another date)
+        whose Booking + RoomBooking on TEST_DATE is still 'scheduled'/'BOOKED' in TR-1 must occupy
+        TR-1 in both scheduling room_allocator and visit_allocator, assigning TR-2 to next patient.
+        """
+        active_bk = self._create_orphan_booking(
+            self.tr1,
+            self.slot_0830,
+            booking_status="scheduled",
+            alloc_status="cancelled",
+            patient=self.occ_patient,
+        )
+        RoomBooking.objects.create(
+            room=self.tr1,
+            date=TEST_DATE,
+            time_slot=self.slot_0830,
+            therapy=active_bk.allocation,
+            visit=active_bk,
+            therapy_name=self.th_regular.therapy_name,
+            patient_id=self.occ_patient.id,
+            status="BOOKED",
+        )
+
+        # Scheduling room allocator directly sees TR-1 as occupied and returns TR-2
+        picked = final_allocation.allocate_treatment_room(
+            TEST_DATE,
+            self.slot_0830,
+            therapy_name=self.th_regular.therapy_name,
+            patient_id=self.ip_ds1_patient.id,
+            patient_staying_room="DS-1",
+            patient=self.ip_ds1_patient,
+        )
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.room_no, "TR-2")
+
+        alloc2 = TherapyAllocation.objects.create(
+            patient=self.ip_ds1_patient,
+            therapy_code=self.th_regular.therapy_code,
+            therapy_name=self.th_regular.therapy_name,
+            timeslot=self.slot_0830,
+            room=None,
+            from_date=TEST_DATE,
+            to_date=TEST_DATE,
+            days=1,
+            status="draft",
+        )
+        bk2 = Booking.objects.create(
+            allocation=alloc2,
+            date=TEST_DATE,
+            timeslot=self.slot_0830,
+            room=None,
+            status="draft",
+            snapshot_therapy_name=self.th_regular.therapy_name,
+        )
+        with patch.object(final_allocation, "is_patient_active", return_value=True):
+            tasks = visit_allocator.expand_therapies_for_visit(
+                alloc2.id, TEST_DATE.isoformat(), create_bookings=True
+            )
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["status"], "BOOKED", f"Expected BOOKED, got {tasks[0]}")
+        self.assertEqual(tasks[0]["room_no"], "TR-2")
+        bk2.refresh_from_db()
+        active_bk.refresh_from_db()
+        self.assertEqual(bk2.room.room_no, "TR-2")
+        self.assertEqual(active_bk.room.room_no, "TR-1")
+        self.assertEqual(active_bk.status, "scheduled")
+
+    def test_visit_allocator_excludes_conflicting_candidate_room_for_regular_therapy(self):
+        """
+        Even when an orphan scheduled Booking with cancelled allocation causes allocate_treatment_room
+        to suggest TR-1, visit_allocator conflict recovery excludes TR-1 and selects TR-2 instead of
+        raising 'no_room_available: No alternative room available'.
+        """
+        self._create_orphan_booking(
+            self.tr1,
+            self.slot_0830,
+            booking_status="scheduled",
+            alloc_status="cancelled",
+            patient=self.occ_patient,
+        )
+        alloc2 = TherapyAllocation.objects.create(
+            patient=self.ip_ds1_patient,
+            therapy_code=self.th_regular.therapy_code,
+            therapy_name=self.th_regular.therapy_name,
+            timeslot=self.slot_0830,
+            room=None,
+            from_date=TEST_DATE,
+            to_date=TEST_DATE,
+            days=1,
+            status="draft",
+        )
+        bk2 = Booking.objects.create(
+            allocation=alloc2,
+            date=TEST_DATE,
+            timeslot=self.slot_0830,
+            room=None,
+            status="draft",
+            snapshot_therapy_name=self.th_regular.therapy_name,
+        )
+        with patch.object(final_allocation, "is_patient_active", return_value=True):
+            tasks = visit_allocator.expand_therapies_for_visit(
+                alloc2.id, TEST_DATE.isoformat(), create_bookings=True
+            )
+
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["status"], "BOOKED", f"Expected BOOKED, got {tasks[0]}")
+        self.assertEqual(tasks[0]["room_no"], "TR-2")
+        bk2.refresh_from_db()
+        self.assertEqual(bk2.room.room_no, "TR-2")

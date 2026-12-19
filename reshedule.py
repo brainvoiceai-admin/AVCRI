@@ -148,7 +148,7 @@ def allocate_therapists(date, time_slot, therapy_requirements, last_therapists=N
     )
 
 
-def allocate_therapists_with_grade_substitution(date, time_slot, therapy_requirements, last_therapists=None, needs_bathing=False, patient_gender=None, allow_helping_fallback=False, patient_age=None, patient_id=None, *, create_audit_logs=True):
+def allocate_therapists_with_grade_substitution(date, time_slot, therapy_requirements, last_therapists=None, needs_bathing=False, patient_gender=None, allow_helping_fallback=False, patient_age=None, patient_id=None, *, create_audit_logs=True, allow_vip_displacement=True):
     """Backward-compatible rescheduling shim delegating to allocation_engine.core.allocators.therapist_allocator."""
     return _allocate_therapists_grade_sub_core(
         date=date,
@@ -161,6 +161,7 @@ def allocate_therapists_with_grade_substitution(date, time_slot, therapy_require
         patient_age=patient_age,
         patient_id=patient_id,
         create_audit_logs=create_audit_logs,
+        allow_vip_displacement=allow_vip_displacement,
     )
 
 
