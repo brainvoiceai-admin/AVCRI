@@ -919,3 +919,183 @@ class TestPatientEmergencyFeverReschedule(TestCase):
             )
             self.assertEqual(confirm_resp.status_code, 400)
             self.assertIn("11:30 AM or 5:30 PM", confirm_resp.json().get("error", ""))
+
+    def test_retained_therapist_gets_bathing_and_therapy_change_log_shows_all_changes(self):
+        """
+        Regression test for Patient Emergency Reschedule (2:30 PM -> 4:00 PM):
+        1. Bathing therapy (2 therapists, 1 bathing required):
+           - Original 2:30 PM crew: t1 (is_bathing=True, busy at 4:00 PM) + t2/Selvi (is_bathing=False,
+             is_bathing_therapist=True, retained at 4:00 PM).
+           - Replacement at 4:00 PM: t3 (is_bathing_therapist=True).
+           - Retained therapist t2 MUST receive is_bathing=True (NOT stolen by replacement t3, and
+             total bathing therapists MUST be exactly 1).
+        2. BookingRescheduleHistory MUST be created and Therapy Change Log API MUST show Slot / Time,
+           Room, Therapist(s) with *(Bathing), Bathing Therapist, and Reason.
+        3. Even retroactively (when BookingRescheduleHistory is absent and only SchedulingAuditLog
+           exists), _is_booking_rescheduled and therapy_change_log_api STILL show the changes.
+        4. Non-bathing therapy (bathing_required='No') MUST NOT mark a bathing-capable replacement
+           as is_bathing=True.
+        """
+        from Sheduling.models import BookingRescheduleHistory
+        from Sheduling.views import _batch_compute_booking_rescheduled_map, _is_booking_rescheduled
+
+        target_date = timezone.localdate() + timedelta(days=9)
+        bath_therapy, _ = TherapyMaster.objects.get_or_create(
+            therapy_code="TH-FEVER-BATH",
+            defaults={
+                "therapy_name": "Abhyangam Bathing 2T",
+                "total_no_of_therapist": 2,
+                "no_of_junior_therapist": 2,
+                "treatment_room_required": "Yes",
+                "bathing_required": "Yes",
+                "is_active": True,
+            },
+        )
+        # Create a booking originally created with timeslot=None on allocation (tests history-backed log too)
+        alloc = TherapyAllocation.objects.create(
+            patient=self.patient,
+            therapy_code=bath_therapy.therapy_code,
+            therapy_name=bath_therapy.therapy_name,
+            timeslot=None,
+            room=self.room1,
+            from_date=target_date,
+            to_date=target_date,
+            days=1,
+            status="allocated",
+            allocated_by=self.user,
+        )
+        bk = Booking.objects.create(
+            allocation=alloc,
+            date=target_date,
+            timeslot=self.afternoon_slot1,  # 2:30 PM
+            room=self.room1,
+            status="scheduled",
+            snapshot_therapy_name=bath_therapy.therapy_name,
+        )
+        pt1 = Therapist.objects.get(therapist_code=self.t1.therapist_code)
+        pt2 = Therapist.objects.get(therapist_code=self.t2.therapist_code)
+        BookingAssignment.objects.create(
+            booking=bk, therapist=pt1, booking_date=target_date, booking_timeslot=self.afternoon_slot1, status="assigned"
+        )
+        BookingAssignment.objects.create(
+            booking=bk, therapist=pt2, booking_date=target_date, booking_timeslot=self.afternoon_slot1, status="assigned"
+        )
+        # At 2:30 PM: t1 is bathing, t2 (retained) is NOT bathing yet (though bathing-capable)
+        TherapistBooking.objects.create(
+            therapist=self.t1, date=target_date, time_slot=self.afternoon_slot1,
+            visit=alloc, status="BOOKED", is_bathing=True,
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t2, date=target_date, time_slot=self.afternoon_slot1,
+            visit=alloc, status="BOOKED", is_bathing=False,
+        )
+        # Make t1 busy at 4:00 PM so only t2 is retained and t3 (also bathing-capable) replaces t1
+        other_pat = PatientSnapshot.objects.create(
+            pat_reg_no="IP-BUSY-4PM", pat_name="Busy 4PM Patient", pat_sex="Male", pat_age="40", pat_room_no="DS-2"
+        )
+        other_alloc = TherapyAllocation.objects.create(
+            patient=other_pat, therapy_code=self.therapy.therapy_code, therapy_name=self.therapy.therapy_name,
+            timeslot=self.afternoon_slot2, room=self.room2, from_date=target_date, to_date=target_date, days=1, status="allocated"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t1, date=target_date, time_slot=self.afternoon_slot2,
+            visit=other_alloc, status="BOOKED", is_bathing=False,
+        )
+
+        reason_text = "Patient emergency: moved 2:30 PM to 4:00 PM"
+        resp = self.client.post(
+            "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+            data=json.dumps({
+                "booking_id": bk.id,
+                "target_slot_id": self.afternoon_slot2.id,
+                "target_room_id": self.room1.pk,
+                "reason": reason_text,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content.decode("utf-8", errors="replace"))
+        self.assertTrue(resp.json()["success"])
+
+        # 1. Retained therapist t2 MUST be assigned is_bathing=True; replacement t3 MUST be False
+        tb_t2 = TherapistBooking.objects.get(
+            visit=alloc, date=target_date, time_slot=self.afternoon_slot2, therapist=self.t2, status="BOOKED"
+        )
+        tb_t3 = TherapistBooking.objects.get(
+            visit=alloc, date=target_date, time_slot=self.afternoon_slot2, therapist=self.t3, status="BOOKED"
+        )
+        self.assertTrue(tb_t2.is_bathing, "Retained bathing-capable therapist MUST be assigned as bathing")
+        self.assertFalse(tb_t3.is_bathing, "Replacement therapist MUST NOT steal bathing from retained therapist")
+
+        # 2. BookingRescheduleHistory created & Change Log shows Slot, Therapist(s), Bathing Therapist, Reason
+        self.assertTrue(BookingRescheduleHistory.objects.filter(booking=bk).exists())
+        bk.refresh_from_db()
+        self.assertTrue(_is_booking_rescheduled(bk))
+        self.assertTrue(_batch_compute_booking_rescheduled_map([bk]).get(bk.id))
+
+        cl_resp = self.client.get(
+            "/sheduling/scheduling/api/therapy-change-log/",
+            data={"allocation_id": str(alloc.id), "booking_id": str(bk.id), "date": target_date.isoformat()},
+        )
+        self.assertEqual(cl_resp.status_code, 200)
+        cl_data = cl_resp.json()
+        self.assertTrue(cl_data["has_history_records"])
+        self.assertEqual(len(cl_data["change_log"]), 1)
+        entry = cl_data["change_log"][0]
+        self.assertEqual(entry["reason"], reason_text)
+        by_field = {c["field"]: c for c in entry["changes"]}
+        self.assertEqual(by_field["Slot / Time"]["before"], "02:30 PM")
+        self.assertEqual(by_field["Slot / Time"]["after"], "04:00 PM")
+        self.assertTrue(by_field["Slot / Time"]["changed"])
+        self.assertIn(f"*{self.t1.therapist_name} (Bathing)", by_field["Therapist(s)"]["before"])
+        self.assertIn(f"*{self.t2.therapist_name} (Bathing)", by_field["Therapist(s)"]["after"])
+        self.assertTrue(by_field["Therapist(s)"]["changed"])
+        self.assertEqual(by_field["Bathing Therapist"]["before"], self.t1.therapist_name)
+        self.assertEqual(by_field["Bathing Therapist"]["after"], self.t2.therapist_name)
+        self.assertTrue(by_field["Bathing Therapist"]["changed"])
+
+        # 3. Retroactive SchedulingAuditLog fallback (if BookingRescheduleHistory did not exist)
+        BookingRescheduleHistory.objects.filter(booking=bk).delete()
+        self.assertTrue(_is_booking_rescheduled(bk))
+        self.assertTrue(_batch_compute_booking_rescheduled_map([bk]).get(bk.id))
+        cl_retro = self.client.get(
+            "/sheduling/scheduling/api/therapy-change-log/",
+            data={"allocation_id": str(alloc.id), "booking_id": str(bk.id), "date": target_date.isoformat()},
+        )
+        self.assertEqual(cl_retro.status_code, 200)
+        retro_data = cl_retro.json()
+        self.assertEqual(len(retro_data["change_log"]), 1)
+        retro_fields = {c["field"]: c for c in retro_data["change_log"][0]["changes"]}
+        self.assertEqual(retro_fields["Slot / Time"]["before"], "02:30 PM")
+        self.assertEqual(retro_fields["Slot / Time"]["after"], "04:00 PM")
+        self.assertEqual(retro_fields["Bathing Therapist"]["before"], self.t1.therapist_name)
+        self.assertEqual(retro_fields["Bathing Therapist"]["after"], self.t2.therapist_name)
+
+        # 4. Non-bathing therapy must NOT mark bathing-capable replacement as is_bathing=True
+        nb_date = target_date + timedelta(days=1)
+        nb_alloc, nb_bk = self._seed_scheduled_morning_booking(nb_date, room=self.room1)
+        # Make t1 busy at 2:30 PM so t3 replaces t1 on self.therapy (bathing_required='No')
+        other_nb_alloc = TherapyAllocation.objects.create(
+            patient=other_pat, therapy_code=self.therapy.therapy_code, therapy_name=self.therapy.therapy_name,
+            timeslot=self.afternoon_slot1, room=self.room2, from_date=nb_date, to_date=nb_date, days=1, status="allocated"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t1, date=nb_date, time_slot=self.afternoon_slot1,
+            visit=other_nb_alloc, status="BOOKED", is_bathing=False,
+        )
+        nb_resp = self.client.post(
+            "/sheduling/scheduling/api/patient-emergency-confirm-reschedule/",
+            data=json.dumps({
+                "booking_id": nb_bk.id,
+                "target_slot_id": self.afternoon_slot1.id,
+                "target_room_id": self.room1.pk,
+                "reason": "Non-bathing therapy reschedule",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(nb_resp.status_code, 200)
+        self.assertFalse(
+            TherapistBooking.objects.filter(
+                visit=nb_alloc, date=nb_date, time_slot=self.afternoon_slot1, status="BOOKED", is_bathing=True
+            ).exists(),
+            "Non-bathing therapy must not assign is_bathing=True to replacement therapist",
+        )

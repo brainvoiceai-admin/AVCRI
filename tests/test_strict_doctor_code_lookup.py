@@ -339,3 +339,28 @@ class TestStrictDoctorCodeLookup(TestCase):
             self.assertEqual(resp_edit_ok.status_code, 302)
             self.doc_vinitha_b.doctor_profile.refresh_from_db()
             self.assertEqual(self.doc_vinitha_b.doctor_profile.doctor_id, "1027")
+
+    def test_hospital_doctors_catalog_returns_only_active_yes_doctors(self):
+        from types import SimpleNamespace
+        from authentication.views import _get_hospital_doctors_catalog
+
+        fake_master_rows = [
+            SimpleNamespace(Doct_Code="1010", Doct_Name="Dr. Active Y", Doct_Active="Y"),
+            SimpleNamespace(Doct_Code="1011", Doct_Name="Dr. Active Yes", Doct_Active=" Yes "),
+            SimpleNamespace(Doct_Code="1012", Doct_Name="Dr. Active Lower", Doct_Active="yes"),
+            SimpleNamespace(Doct_Code="1013", Doct_Name="Dr. Inactive N", Doct_Active="N"),
+            SimpleNamespace(Doct_Code="1014", Doct_Name="Dr. Inactive No", Doct_Active="No"),
+            SimpleNamespace(Doct_Code="1015", Doct_Name="Dr. Blank Status", Doct_Active=""),
+            SimpleNamespace(Doct_Code="1016", Doct_Name="Dr. Null Status", Doct_Active=None),
+        ]
+
+        class _AllQS:
+            def all(self):
+                return fake_master_rows
+
+        with patch("MySql_Data_pull.models.doctor_master.objects.using", return_value=_AllQS()):
+            doctors, online = _get_hospital_doctors_catalog(force_refresh=True)
+
+        self.assertTrue(online)
+        returned_codes = {d["code"] for d in doctors}
+        self.assertEqual(returned_codes, {"1010", "1011", "1012"})

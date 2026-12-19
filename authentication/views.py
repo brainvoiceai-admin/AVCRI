@@ -633,11 +633,18 @@ def _normalize_doctor_id(raw):
     return s
 
 
+def _is_hospital_doctor_active(raw_active):
+    """Return True only when Doctor_Master_New.Doct_Active indicates active ('Y' / 'Yes')."""
+    val = str(raw_active or '').strip().upper()
+    return val in ('Y', 'YES')
+
+
 def _get_hospital_doctors_catalog(force_refresh=False):
     """
-    Fetch (Doct_Code, Doct_Name) list from therapy_db.Doctor_Master_New with
-    a 5-minute success cache and 60-second failure cooldown so User Management
-    never stalls when SQL Server is offline or in test environments.
+    Fetch active (Doct_Code, Doct_Name) list from therapy_db.Doctor_Master_New
+    (only doctors where Doct_Active is 'Y' / 'Yes') with a 5-minute success cache
+    and 60-second failure cooldown so User Management never stalls when SQL Server
+    is offline or in test environments.
     """
     now = _auth_time.time()
     if not force_refresh:
@@ -653,6 +660,8 @@ def _get_hospital_doctors_catalog(force_refresh=False):
         from MySql_Data_pull.models import doctor_master
         rows = []
         for dm in doctor_master.objects.using('therapy_db').all():
+            if not _is_hospital_doctor_active(getattr(dm, 'Doct_Active', None)):
+                continue
             code = _normalize_doctor_id(dm.Doct_Code)
             name = (dm.Doct_Name or '').strip()
             if code:
