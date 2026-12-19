@@ -17,12 +17,15 @@ from masters.models import SlotMaster, TherapistGrade, TherapistMaster, TherapyM
 from Patient.models import TreatmentRoom, RoomName, TherapistBooking, Therapist as PatientTherapist
 from Sheduling.models import PatientSnapshot, TherapyAllocation, Booking, BookingAssignment, SchedulingAuditLog
 from Sheduling.views import (
+    _batch_compute_booking_rescheduled_map,
+    _is_booking_rescheduled,
     emergency_available_therapists_api,
     emergency_filter_treatments_api,
     emergency_replace_therapist_api,
     patient_emergency_afternoon_slots_api,
     patient_emergency_confirm_reschedule_api,
     patient_emergency_filter_treatments_api,
+    therapy_change_log_api,
 )
 
 User = get_user_model()
@@ -177,6 +180,52 @@ class EmergencyReplaceTherapistTests(TestCase):
                 booking=self.booking, change_type="bathing_reassignment"
             ).exists()
         )
+        # Patient's Change Log button flag & Therapy Change Log API must reflect the bathing swap
+        self.assertTrue(_is_booking_rescheduled(self.booking))
+        self.assertTrue(_batch_compute_booking_rescheduled_map([self.booking]).get(self.booking.id))
+
+        cl_req = self.rf.get(
+            f"/sheduling/scheduling/api/therapy-change-log/?allocation_id={self.alloc.id}&booking_id={self.booking.id}&date={TEST_DATE.isoformat()}"
+        )
+        cl_req.user = self.user
+        cl_resp = therapy_change_log_api(cl_req)
+        self.assertEqual(cl_resp.status_code, 200)
+        cl_data = json.loads(cl_resp.content)
+        self.assertEqual(len(cl_data["change_log"]), 1)
+        entry = cl_data["change_log"][0]
+        self.assertIn("Swap bathing therapist within team", entry["reason"])
+        by_field = {c["field"]: c for c in entry["changes"]}
+        self.assertIn("Bathing Therapist", by_field)
+        self.assertEqual(by_field["Bathing Therapist"]["before"], self.th_a.therapist_name)
+        self.assertEqual(by_field["Bathing Therapist"]["after"], self.th_b.therapist_name)
+        self.assertTrue(by_field["Bathing Therapist"]["changed"])
+        self.assertIn(f"*{self.th_a.therapist_name} (Bathing)", by_field["Therapist(s)"]["before"])
+        self.assertIn(f"*{self.th_b.therapist_name} (Bathing)", by_field["Therapist(s)"]["after"])
+        self.assertFalse(by_field["Therapist(s)"]["changed"])
+
+        # Clearing bathing therapist within the group must also appear in the patient's change log
+        req_clear = self.rf.post(
+            "/sheduling/scheduling/api/emergency-replace-therapist/",
+            data=json.dumps({
+                "action_type": "bathing_only",
+                "booking_id": self.booking.id,
+                "bathing_therapist_code": "",
+                "reason": "Remove bathing designation",
+            }),
+            content_type="application/json",
+        )
+        req_clear.user = self.user
+        resp_clear = emergency_replace_therapist_api(req_clear)
+        self.assertEqual(resp_clear.status_code, 200)
+
+        cl_resp2 = therapy_change_log_api(cl_req)
+        self.assertEqual(cl_resp2.status_code, 200)
+        cl_data2 = json.loads(cl_resp2.content)
+        self.assertEqual(len(cl_data2["change_log"]), 2)
+        latest_by_field = {c["field"]: c for c in cl_data2["change_log"][0]["changes"]}
+        self.assertEqual(latest_by_field["Bathing Therapist"]["before"], self.th_b.therapist_name)
+        self.assertEqual(latest_by_field["Bathing Therapist"]["after"], "None")
+        self.assertTrue(latest_by_field["Bathing Therapist"]["changed"])
 
     def test_replace_therapist_swaps_assignment_and_booking(self):
         req = self.rf.post(

@@ -1429,3 +1429,53 @@ tr.draft-row-conflict td:first-child {
     border-color: #94a3b8;
 }
 
+/* ==========================================================
+   Therapy Change Log Modal - Properly Centered & Scrollable
+   ========================================================== */
+#changeLogModal.modal {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    background-color: rgba(15, 23, 42, 0.6);
+    backdrop-filter: blur(3px);
+    z-index: 10000;
+    padding: 20px;
+    box-sizing: border-box;
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+}
+
+#changeLogModal .modal-content {
+    background-color: #ffffff;
+    margin: 0 !important;
+    padding: 0;
+    border-radius: 14px;
+    width: 92%;
+    max-width: 820px;
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.25), 0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+
+#changeLogModal .modal-header {
+    padding: 18px 24px;
+    margin-bottom: 0;
+    border-bottom: 1px solid #e2e8f0;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-shrink: 0;
+    background: #ffffff;
+}
+
+#changeLogModal .modal-body {
+    padding: 20px 24px;
+    margin-bottom: 0;
+    overflow-y: auto;
+    flex: 1;
+}
+
