@@ -883,6 +883,91 @@ class TestTherapistTreatmentOmission(TestCase):
         self.assertEqual(dep_reject.approval_remarks, 'Rejected by Super Admin')
         self.assertFalse(self.therapist_2.is_deputed)
 
+    def test_rejected_omissions_shown_in_therapist_master_and_cleared_on_reapproval(self):
+        """
+        When HR or Admin rejects a therapist treatment omission request, the Therapist Master
+        edit page and list view must visibly show the rejected request, HR/Admin remarks,
+        and checklist badge while still allowing re-submission. Subsequent approval deactivates
+        stale rejected rows for that therapist+treatment.
+        """
+        from django.contrib.auth import get_user_model
+        from django.test import Client
+        from django.urls import reverse
+
+        User = get_user_model()
+        client = Client()
+        client.force_login(self.admin_user)
+
+        rej_batch = "TOR-MASTER-REJ-001"
+        om_rej = TherapistTreatmentOmission.objects.create(
+            therapist=self.therapist_1,
+            treatment=self.therapy_b,
+            reason="Wrist strain",
+            status='pending',
+            requested_by=self.therapist_user,
+            batch_id=rej_batch,
+            is_active=True,
+        )
+
+        # HR/Admin rejects with remarks
+        resp_reject = client.post(
+            reverse('therapist_treatment_omission_batch_reject', args=[rej_batch]),
+            data={'approval_remarks': 'Needed for morning rotation'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_reject.status_code, 200)
+
+        # Therapist Master Edit page renders Rejected Omission Requests card & badge
+        resp_edit = client.get(reverse('therapist_master_update', args=[self.therapist_1.pk]))
+        self.assertEqual(resp_edit.status_code, 200)
+        edit_html = resp_edit.content.decode('utf-8')
+        self.assertIn("Rejected Omission Requests (HR / Admin Decision)", edit_html)
+        self.assertIn("Rejected by HR/Admin", edit_html)
+        self.assertIn("Needed for morning rotation", edit_html)
+        self.assertIn(self.therapy_b.therapy_name, edit_html)
+
+        # Therapist Master List page renders Rejected badge in Omitted Treatments column without header omission button
+        resp_list = client.get(reverse('therapist_master_manage'))
+        self.assertEqual(resp_list.status_code, 200)
+        list_html = resp_list.content.decode('utf-8')
+        self.assertIn("1 Rejected", list_html)
+        header_toolbar = list_html.split('main-content', 1)[1].split('Back to Dashboard', 1)[0]
+        self.assertNotIn('Treatment Omission Approvals', header_toolbar)
+        self.assertNotIn('Deputation Approvals', header_toolbar)
+        self.assertIn('d-flex flex-wrap align-items-center gap-2', header_toolbar)
+
+        # Re-requesting the same treatment and having HR approve it deactivates the old rejected row
+        om_reapply = TherapistTreatmentOmission.objects.create(
+            therapist=self.therapist_1,
+            treatment=self.therapy_b,
+            reason="Medical certificate attached",
+            status='pending',
+            requested_by=self.therapist_user,
+            batch_id="TOR-MASTER-APP-002",
+            is_active=True,
+        )
+        resp_approve = client.post(
+            reverse('therapist_treatment_omission_approve', args=[om_reapply.pk]),
+            data={'approval_remarks': 'Approved with note'},
+            HTTP_X_REQUESTED_WITH='XMLHttpRequest',
+        )
+        self.assertEqual(resp_approve.status_code, 200)
+        om_rej.refresh_from_db()
+        om_reapply.refresh_from_db()
+        self.assertEqual(om_reapply.status, 'approved')
+        self.assertTrue(om_reapply.is_active)
+        self.assertFalse(om_rej.is_active)
+        self.assertEqual(self.therapist_1.rejected_omitted_treatments.count(), 0)
+        self.assertEqual(self.therapist_1.approved_omitted_treatments.count(), 1)
+
+        # Therapist Master Edit collapses Approved Omitted Treatments behind an on-click toggle
+        resp_after_app = client.get(reverse('therapist_master_update', args=[self.therapist_1.pk]))
+        self.assertEqual(resp_after_app.status_code, 200)
+        after_app_html = resp_after_app.content.decode('utf-8')
+        self.assertIn('id="collapseApprovedOmissions"', after_app_html)
+        self.assertIn('class="collapse mt-3" id="collapseApprovedOmissions"', after_app_html)
+        self.assertIn('View Omitted Treatments (1)', after_app_html)
+
 
 
 

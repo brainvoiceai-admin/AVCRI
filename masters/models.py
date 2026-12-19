@@ -548,6 +548,13 @@ class TherapistMaster(models.Model):
         """Returns pending omitted treatment records."""
         return self.treatment_omissions.filter(status='pending', is_active=True).select_related('treatment', 'requested_by')
 
+    @property
+    def rejected_omitted_treatments(self):
+        """Returns rejected omitted treatment records."""
+        return self.treatment_omissions.filter(status='rejected', is_active=True).select_related(
+            'treatment', 'approved_by', 'requested_by'
+        ).order_by('-approved_at', '-updated_at')
+
     def __str__(self):
         return f"{self.therapist_name} ({self.therapist_code})"
 

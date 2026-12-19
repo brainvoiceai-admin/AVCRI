@@ -4389,8 +4389,11 @@ class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         context['approved_omissions'] = self.object.approved_omitted_treatments
         context['pending_omissions'] = self.object.pending_omitted_treatments
         context['pending_omission_requests'] = group_omissions_by_request(self.object.pending_omitted_treatments)
+        context['rejected_omissions'] = self.object.rejected_omitted_treatments
+        context['rejected_omission_requests'] = group_omissions_by_request(self.object.rejected_omitted_treatments)
         context['approved_omitted_treatment_ids'] = set(self.object.treatment_omissions.filter(status='approved', is_active=True).values_list('treatment_id', flat=True))
         context['pending_omitted_treatment_ids'] = set(self.object.treatment_omissions.filter(status='pending', is_active=True).values_list('treatment_id', flat=True))
+        context['rejected_omitted_treatment_ids'] = set(self.object.treatment_omissions.filter(status='rejected', is_active=True).values_list('treatment_id', flat=True))
         context['can_approve_omissions'] = can_approve_treatment_omission(self.request.user)
         eligible_slots_qs = _on_call_eligible_slots_qs()
         eligible_slot_ids = set(eligible_slots_qs.values_list('id', flat=True))
@@ -5002,6 +5005,12 @@ def approve_therapist_treatment_omission_api(request, pk):
     if remarks:
         omission.approval_remarks = remarks
     omission.save()
+    TherapistTreatmentOmission.objects.filter(
+        therapist=omission.therapist,
+        treatment=omission.treatment,
+        status='rejected',
+        is_active=True,
+    ).exclude(pk=omission.pk).update(is_active=False)
 
     therapist = omission.therapist
     treatment = omission.treatment
@@ -5181,6 +5190,12 @@ def approve_therapist_treatment_omission_batch_api(request, batch_id):
         if remarks:
             om.approval_remarks = remarks
         om.save()
+        TherapistTreatmentOmission.objects.filter(
+            therapist=om.therapist,
+            treatment=om.treatment,
+            status='rejected',
+            is_active=True,
+        ).exclude(pk=om.pk).update(is_active=False)
         _log_master_audit(
             request,
             'update',
@@ -5340,6 +5355,19 @@ def delete_therapist_treatment_omission_batch_api(request, batch_id):
         except Exception:
             pass
         return redirect('therapist_treatment_omission_approvals')
+
+    status_filter = (request.POST.get('status') or request.GET.get('status') or '').strip().lower()
+    if status_filter in ('pending', 'approved', 'rejected'):
+        omissions = omissions.filter(status=status_filter)
+        if not omissions.exists():
+            msg = "No matching omission records found for this status."
+            if request.headers.get('x-requested-with') == 'XMLHttpRequest' or request.content_type == 'application/json':
+                return JsonResponse({'success': False, 'message': msg}, status=404)
+            try:
+                messages.warning(request, msg)
+            except Exception:
+                pass
+            return redirect('therapist_treatment_omission_approvals')
 
     therapist = omissions.first().therapist
     therapist_pk = therapist.pk
