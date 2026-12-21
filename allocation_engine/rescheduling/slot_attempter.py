@@ -1089,11 +1089,19 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                         for _c in (preferred_roster_info.get('primary_bathing_code'), preferred_roster_info.get('secondary_bathing_code')):
                             if _c:
                                 _desig.add(str(_c).strip())
+                    # Never pop a helping therapist when allow_helping_fallback is True if a non-helping non-designated therapist can be popped
                     pop_idx = next(
                         (i for i in range(len(assigned_therapists) - 1, -1, -1)
-                         if str(getattr(assigned_therapists[i], 'therapist_code', '') or '').strip() not in _desig),
+                         if str(getattr(assigned_therapists[i], 'therapist_code', '') or '').strip() not in _desig
+                         and not (allow_helping_fallback and getattr(assigned_therapists[i], 'is_helping_therapist', False))),
                         None,
                     )
+                    if pop_idx is None:
+                        pop_idx = next(
+                            (i for i in range(len(assigned_therapists) - 1, -1, -1)
+                             if str(getattr(assigned_therapists[i], 'therapist_code', '') or '').strip() not in _desig),
+                            None,
+                        )
                     if pop_idx is not None:
                         removed = assigned_therapists.pop(pop_idx)
                         print(f"[RESCHEDULE PASS2]   Removed {removed.therapist_code} to make room for previous bathing therapist")
@@ -1167,11 +1175,19 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                         for _c in (preferred_roster_info.get('primary_bathing_code'), preferred_roster_info.get('secondary_bathing_code')):
                             if _c:
                                 _desig.add(str(_c).strip())
+                    # Never pop a helping therapist when allow_helping_fallback is True if a non-helping non-designated therapist can be popped
                     pop_idx = next(
                         (i for i in range(len(assigned_therapists) - 1, -1, -1)
-                         if str(getattr(assigned_therapists[i], 'therapist_code', '') or '').strip() not in _desig),
+                         if str(getattr(assigned_therapists[i], 'therapist_code', '') or '').strip() not in _desig
+                         and not (allow_helping_fallback and getattr(assigned_therapists[i], 'is_helping_therapist', False))),
                         None,
                     )
+                    if pop_idx is None:
+                        pop_idx = next(
+                            (i for i in range(len(assigned_therapists) - 1, -1, -1)
+                             if str(getattr(assigned_therapists[i], 'therapist_code', '') or '').strip() not in _desig),
+                            None,
+                        )
                     if pop_idx is not None:
                         removed = assigned_therapists.pop(pop_idx)
                         print(f"[RESCHEDULE PASS2]   Removed {removed.therapist_code} to make room for previous bathing therapist")

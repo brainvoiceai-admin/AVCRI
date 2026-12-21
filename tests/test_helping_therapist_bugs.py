@@ -898,3 +898,134 @@ class HelpingTherapistWorkflowRegressionTests(TestCase):
         assert booking.status == "scheduled"
         assigned_codes = set(booking.assignments.filter(status="assigned").values_list("therapist__therapist_code", flat=True))
         assert assigned_codes == {p1.therapist_code, p2.therapist_code, ht1.therapist_code}
+
+    def test_helping_bathing_preferred_over_non_bathing_matching_grade_and_continuity_retry(self):
+        """
+        1. When a bathing treatment needs a helping therapist and two helping therapists are available:
+           - HT_NB (exact grade match, is_bathing=False)
+           - HT_BATH (different grade, is_bathing=True)
+           _pick_helping_therapist MUST pick HT_BATH so the booking doesn't fail bathing_therapist_unavailable.
+        2. When Pass 1 continuity locks a non-bathing therapist for a 1-therapist bathing treatment,
+           reschedule_therapy_api (force_slot_only=True, allow_helping_fallback=True) MUST retry
+           without continuity on the registered slot and succeed with HT_BATH (matching reschedule_options_api).
+        """
+        from datetime import timedelta
+        yesterday = FUTURE_DATE - timedelta(days=1)
+
+        # Previous-day regular non-bathing therapist (Pass 1 continuity candidate)
+        prev_nb = TherapistMaster.objects.create(
+            therapist_code="TH_CONT_NB",
+            therapist_name="Continuity NonBath",
+            therapist_gender="Male",
+            therapist_grade=self.grade_senior,
+            employee_code="EMP_CNB",
+            is_bathing_therapist=False,
+            is_helping_therapist=False,
+            is_active=True,
+        )
+        # Helping therapist 1: exact grade match (Senior) but NOT bathing
+        ht_nb = TherapistMaster.objects.create(
+            therapist_code="TH_HT_NB_SR",
+            therapist_name="Helper NonBath Senior",
+            therapist_gender="Male",
+            therapist_grade=self.grade_senior,
+            employee_code="EMP_HTNB",
+            is_bathing_therapist=False,
+            is_helping_therapist=True,
+            is_active=True,
+        )
+        # Helping therapist 2: different grade (Junior) and IS bathing
+        ht_bath = TherapistMaster.objects.create(
+            therapist_code="TH_HT_BATH_JR",
+            therapist_name="Helper Bathing Junior",
+            therapist_gender="Male",
+            therapist_grade=self.grade_junior,
+            employee_code="EMP_HTB",
+            is_bathing_therapist=True,
+            is_helping_therapist=True,
+            is_active=True,
+        )
+
+        # 1. Direct allocate_therapists with RESCHEDULING_THERAPIST_CONFIG picks ht_bath over ht_nb
+        therapy_1b = TherapyMaster.objects.create(
+            therapy_code="HT_TH_1B",
+            therapy_name="Single Bathing Therapy",
+            therapy_category="Easy",
+            therapy_duration="45",
+            bathing_required="Yes",
+            treatment_room_required="Yes",
+            total_no_of_therapist=1,
+            no_of_senior_therapist=1,
+            is_active=True,
+        )
+        picked = allocate_therapists(
+            FUTURE_DATE,
+            self.slot_0930,
+            {
+                "total": 1,
+                "senior": 1,
+                "therapy_name": therapy_1b.therapy_name,
+                "therapy_code": therapy_1b.therapy_code,
+            },
+            needs_bathing=True,
+            patient_gender="Male",
+            patient_id=self.patient_main.pat_reg_no,
+            allow_helping_fallback=True,
+            config=RESCHEDULING_THERAPIST_CONFIG,
+        )
+        assert [t.therapist_code for t in picked] == [ht_bath.therapist_code]
+
+        # 2. End-to-end reschedule_options_api + reschedule_therapy_api when yesterday's non-bathing therapist is free
+        TherapistBooking.objects.create(
+            therapist=prev_nb,
+            patient_id=self.patient_main.id,
+            date=yesterday,
+            time_slot=self.slot_0930,
+            therapy_name=therapy_1b.therapy_name,
+            status="BOOKED",
+        )
+        alloc = TherapyAllocation.objects.create(
+            patient=self.patient_main,
+            therapy_name=therapy_1b.therapy_name,
+            therapy_code=therapy_1b.therapy_code,
+            from_date=yesterday,
+            to_date=FUTURE_DATE,
+            days=2,
+            timeslot=self.slot_0930,
+            room=self.room1,
+            status="failed",
+        )
+        booking = Booking.objects.create(
+            allocation=alloc,
+            date=FUTURE_DATE,
+            timeslot=self.slot_0930,
+            room=None,
+            status="failed",
+            failure_reason="insufficient_therapists_available",
+            snapshot_therapy_name=alloc.therapy_name,
+        )
+
+        resp_opt = self._authed_post(
+            reschedule_options_api,
+            "/sheduling/api/reschedule-options/",
+            {"allocation_id": alloc.id, "date": str(FUTURE_DATE)},
+        )
+        opt = json.loads(resp_opt.content)
+        assert opt["can_use_helping_in_registered_slot"] is True
+
+        resp_resched = self._authed_post(
+            reschedule_therapy_api,
+            "/sheduling/api/reschedule-therapy/",
+            {
+                "allocation_id": alloc.id,
+                "date": str(FUTURE_DATE),
+                "use_registered_slot": True,
+                "allow_helping_fallback": True,
+            },
+        )
+        assert resp_resched.status_code == 200
+        assert json.loads(resp_resched.content)["success"] is True
+        booking.refresh_from_db()
+        assert booking.status == "scheduled"
+        assigned_codes = set(booking.assignments.filter(status="assigned").values_list("therapist__therapist_code", flat=True))
+        assert assigned_codes == {ht_bath.therapist_code}

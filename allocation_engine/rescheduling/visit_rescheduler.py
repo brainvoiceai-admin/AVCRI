@@ -478,6 +478,28 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
             print(f"[SLOT RESTRICTION] Skipping preferred slot attempt (reason={reason}). Will try alternate slots where applicable.")
         else:
             task, success, reason = attempt_allocate_slot(allocation, booking, target_date, canonical_pref, therapy_req, needs_room_flag, needs_bath_flag, used_slots, create_bookings, patient_id, last_allocation, AllocationAttempt, allow_helping_fallback=allow_helping_fallback)
+            # If preferred/registered slot failed WITH continuity (e.g. Pass 1 locked a non-bathing
+            # or mismatched continuity therapist), retry the same slot WITHOUT continuity so it matches
+            # reschedule_options_api Tier-2 preview behavior.
+            if not success and (last_therapists_from_continuity or continuity_assigned):
+                if create_bookings:
+                    try:
+                        TherapistBooking.objects.filter(
+                            visit=allocation,
+                            date=target_date,
+                            status='BOOKED',
+                        ).delete()
+                    except Exception:
+                        pass
+                last_allocation_no_cont = {'therapists': [], 'continuity_assigned': {}, 'history_checked': True}
+                task_nc, success_nc, reason_nc = attempt_allocate_slot(
+                    allocation, booking, target_date, canonical_pref, therapy_req,
+                    needs_room_flag, needs_bath_flag, used_slots, create_bookings,
+                    patient_id, last_allocation_no_cont, AllocationAttempt,
+                    allow_helping_fallback=allow_helping_fallback,
+                )
+                if success_nc:
+                    task, success, reason = task_nc, success_nc, reason_nc
         
         if success:
             tasks.append(task)

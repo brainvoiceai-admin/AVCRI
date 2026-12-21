@@ -7398,15 +7398,20 @@ def _is_therapist_shortage_failure(reason_text):
     rl = str(reason_text).lower()
     keywords = (
         "insufficient_therapists",
+        "insufficient therapists",
         "therapist shortage",
         "shortage",
         "preferred therapist",
         "therapist_unavailable",
         "therapist unavailable",
+        "therapist_unavailability",
+        "no therapist",
+        "no_therapist",
         "bathing_therapist_unavailable",
         "therapist_already_booked",
         "no_slot_available",
         "all slots failed",
+        "all_slots_failed",
         "therapists unavailable",
     )
     return any(k in rl for k in keywords)
@@ -7529,6 +7534,11 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
 
     primary_reason = str(reason or existing_reason or 'allocation_failed')
     if _is_therapist_shortage_failure(primary_reason):
+        from allocation_engine.rules.upcoming_slot import is_slot_upcoming_for_reschedule
+        if not is_slot_upcoming_for_reschedule(target_date, canonical_reg_slot):
+            if 'already finished' not in primary_reason.lower():
+                return f'{primary_reason} (Registered time slot has already finished)'
+            return primary_reason
         ht_task, ht_ok, ht_reason = attempt_allocate_slot(
             allocation, booking, target_date, canonical_reg_slot, therapy_req,
             needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
@@ -7567,6 +7577,8 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
         if 0 < ht_found_cnt < req_total and any(t.get('is_helping') for t in ht_found_list):
             short_by = req_total - ht_found_cnt
             return f'{primary_reason} — Helping therapist available (total {ht_found_cnt}/{req_total}, still {short_by} short)'
+        if 'bathing_therapist_unavailable' in ht_r.lower():
+            return f'{primary_reason} (Available helping therapist is not bathing-capable)'
         if 'helping therapist' not in primary_reason.lower():
             return f'{primary_reason} (Helping therapist not available in registered slot)'
     return primary_reason
@@ -7641,7 +7653,11 @@ def reschedule_options_api(request):
         if not target_date:
             return JsonResponse({'error': 'Invalid date format. Use YYYY-MM-DD.'}, status=400)
             
-        booking = Booking.objects.filter(allocation=allocation, date=target_date).first()
+        booking = (
+            Booking.objects.filter(allocation=allocation, date=target_date, status='failed').order_by('-id').first()
+            or Booking.objects.filter(allocation=allocation, date=target_date).exclude(status='cancelled').order_by('-id').first()
+            or Booking.objects.filter(allocation=allocation, date=target_date).first()
+        )
         failure_reason = (booking.failure_reason if booking else "") or (allocation.status if allocation else "")
         
         # Determine if failure is due to therapist shortage or unavailability
@@ -8205,7 +8221,11 @@ def reschedule_therapy_api(request):
                 return JsonResponse({'error': 'Invalid date format. Use YYYY-MM-DD.'}, status=400)
 
             # Check if there's an existing booking for this date
-            booking = Booking.objects.filter(allocation=allocation, date=target_date).first()
+            booking = (
+            Booking.objects.filter(allocation=allocation, date=target_date, status='failed').order_by('-id').first()
+            or Booking.objects.filter(allocation=allocation, date=target_date).exclude(status='cancelled').order_by('-id').first()
+            or Booking.objects.filter(allocation=allocation, date=target_date).first()
+        )
 
             # Option C: Available Grades (Mandatory 1 Senior) or Senior Therapist Swap
             if reschedule_mode in ('direct_available_grades', 'senior_swap'):
