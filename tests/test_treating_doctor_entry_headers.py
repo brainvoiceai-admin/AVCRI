@@ -93,18 +93,18 @@ class TestTreatingDoctorEntryHeaders(TestCase):
             self.assertIn("Treating Dr:", html)
             self.assertLess(html.index('id="hdr-pat-type"'), html.index('id="hdr-pat-doctor"'))
 
-    def test_preference_allowance_modal_places_cancel_before_revoke_button(self):
+    def test_preference_allowance_modal_places_revoke_before_cancel_button(self):
         res = self.client.get("/sheduling/doctor-patients-vip-repeated/")
         self.assertEqual(res.status_code, 200)
         html = res.content.decode("utf-8")
-        cancel_marker = 'class="btn btn-secondary me-auto" data-bs-dismiss="modal">Cancel</button>'
-        revoke_marker = 'id="btn-modal-revoke"'
+        revoke_marker = 'class="btn btn-outline-danger me-auto d-none" id="btn-modal-revoke"'
+        cancel_marker = 'class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>'
         save_marker = 'id="btn-modal-save"'
-        self.assertIn(cancel_marker, html)
         self.assertIn(revoke_marker, html)
+        self.assertIn(cancel_marker, html)
         self.assertIn(save_marker, html)
-        self.assertLess(html.index(cancel_marker), html.index(revoke_marker))
-        self.assertLess(html.index(revoke_marker), html.index(save_marker))
+        self.assertLess(html.index(revoke_marker), html.index(cancel_marker))
+        self.assertLess(html.index(cancel_marker), html.index(save_marker))
         self.assertIn("isPreferredQuotaReached()", html)
         self.assertIn("getQuotaWarningMessage()", html)
 
