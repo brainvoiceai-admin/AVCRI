@@ -1383,10 +1383,18 @@ def therapy_entry(request):
                 except Exception:
                     pass
                 
-                # Clear room assignments, ensure timeslot is set, and set status to draft
-                # The algorithm will allocate room and therapists fresh
-                # Make sure timeslot is set from allocation (needed for algorithm)
-                update_dict = {'status': 'draft', 'room': None}
+                # Clear room assignments, sync allocation fields (wheelchair, bathing count, vip, vamanam, name),
+                # ensure timeslot is set, and set status to draft so the algorithm allocates fresh with latest settings.
+                update_dict = {
+                    'status': 'draft',
+                    'room': None,
+                    'failure_reason': '',
+                    'is_wheelchair': bool(getattr(allocation, 'is_wheelchair', False)),
+                    'bathing_therapists_count': int(getattr(allocation, 'bathing_therapists_count', 0) or 0),
+                    'is_vip': bool(getattr(allocation, 'is_vip', False)),
+                    'vamanam_timing': getattr(allocation, 'vamanam_timing', None),
+                    'snapshot_therapy_name': (allocation.therapy_name or '')[:255],
+                }
                 if allocation.timeslot:
                     update_dict['timeslot'] = allocation.timeslot
                 resumed_bookings.update(**update_dict)
@@ -1770,6 +1778,7 @@ def therapy_entry(request):
                 eff_th_name = (payload.get('therapy_name') or allocation.therapy_name or '').strip()
                 requires_bathing = _therapy_requires_bathing(eff_th_code, eff_th_name)
 
+                lock_upto_date, first_editable_date = _schedule_lock_upto_date()
                 if 'is_wheelchair' in payload:
                     wc_bool = bool(payload['is_wheelchair'])
                     allocation.is_wheelchair = wc_bool
@@ -1780,7 +1789,11 @@ def therapy_entry(request):
                     b_count = 0 if (not wc_bool or requires_bathing is False) else raw_b_count
                     allocation.bathing_therapists_count = b_count
                     if wc_bool != old_is_wheelchair or b_count != old_bathing_count:
-                        Booking.objects.filter(allocation=allocation, status='draft').update(
+                        Booking.objects.filter(
+                            allocation=allocation,
+                            date__gte=first_editable_date,
+                            status__in=['draft', 'cancelled', 'failed'],
+                        ).update(
                             is_wheelchair=wc_bool,
                             bathing_therapists_count=b_count
                         )
@@ -1793,7 +1806,11 @@ def therapy_entry(request):
                     b_count = 0 if (not allocation.is_wheelchair or requires_bathing is False) else raw_b_count
                     if b_count != old_bathing_count:
                         allocation.bathing_therapists_count = b_count
-                        Booking.objects.filter(allocation=allocation, status='draft').update(
+                        Booking.objects.filter(
+                            allocation=allocation,
+                            date__gte=first_editable_date,
+                            status__in=['draft', 'cancelled', 'failed'],
+                        ).update(
                             bathing_therapists_count=b_count
                         )
                 if new_timeslot is not None:

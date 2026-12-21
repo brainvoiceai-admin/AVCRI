@@ -215,10 +215,13 @@ def _can_fallback_outside_preferred_pool(
         # Genuinely on leave / deputed / omitted / inactive on-call -> fallback allowed for this slot
         if avail_ctx.is_on_leave(t):
             continue
+        # Mapped to a different shift that excludes this slot (e.g. morning-shift therapist at 2:30 PM) -> cannot work this slot
+        if avail_ctx.is_shift_blocked(t):
+            continue
         # If only bathing slots remain and this therapist cannot bathe, they can't fulfill the role
         if only_bathing_slots_left and not getattr(t, 'is_bathing_therapist', False):
             continue
-        # Therapist is active, eligible, and NOT on leave (e.g. booked/capped/shift-blocked) -> block fallback
+        # Therapist is active, eligible, and NOT on leave/off-shift (e.g. booked/capped) -> block fallback
         return False
 
     return True
@@ -698,10 +701,13 @@ def allocate_therapists(
                 from Sheduling.preferred_therapist_service import pick_bathing_therapists_from_roster
 
                 picker_kwargs = dict(
-                    count=num_bathing_needed,
+                    count=bath_slots_remaining,
                     is_vip=(is_vip or has_preferred_pool) and config.allow_vip_displacement,
                     exclude_therapist_codes=_get_vip_displacement_exclusions(),
                     patient_id=patient_id,
+                    desired_gender=desired_gender,
+                    skip_codes=exclusion_set,
+                    exclude_therapist_ids=same_patient_booked_ids,
                 )
                 if config.pass_therapy_name_to_bathing_picker:
                     picker_kwargs['therapy_name'] = avail_ctx.th_code_req or avail_ctx.th_name_req

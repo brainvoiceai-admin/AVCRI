@@ -907,13 +907,29 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                         for t in assigned_continuity
                         if getattr(t, 'id', None)
                     }
+                    # Compute remaining bathing therapist count after PASS 1 (supports >=2 bathing, e.g. wheelchair)
+                    req_bath_total = int(
+                        getattr(booking, 'bathing_therapists_count', 0)
+                        or getattr(allocation, 'bathing_therapists_count', 0)
+                        or therapy_req.get('bathing_therapists_count', 0)
+                        or (1 if needs_bath_flag else 0)
+                    )
+                    pass1_bath_objs = continuity_assigned.get('bath_assigned_list')
+                    if pass1_bath_objs is None:
+                        pass1_bath_objs = [result_bath_assigned] if result_bath_assigned else []
+                    # Only keep Pass-1 bathing objects that survived displacement check
+                    kept_ids = {getattr(t, 'id', None) for t in assigned_continuity}
+                    kept_bath_count = sum(1 for bt in pass1_bath_objs if getattr(bt, 'id', None) in kept_ids)
+                    remaining_bath_needed = max(0, req_bath_total - kept_bath_count) if needs_bath_flag else 0
+                    remaining_req['bathing_therapists_count'] = remaining_bath_needed
+
                     # Allocate remaining therapists (prefer from-start who are available)
                     additional_therapists = allocate_therapists(
                         target_date,
                         allocate_slot,
                         remaining_req,
                         last_therapists=last_therapists_for_remaining,
-                        needs_bathing=needs_bath_flag and (result_bath_assigned is None),  # Only if no bathing therapist yet
+                        needs_bathing=needs_bath_flag and (remaining_bath_needed > 0),
                         patient_gender=pat_sex,
                         avoid_therapists=continuity_codes_to_avoid if continuity_codes_to_avoid else None,
                         patient_id=pat_reg_id,
@@ -1247,7 +1263,21 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     retry_req = dict(remaining_req) if 'remaining_req' in locals() else dict(therapy_req)
                     retry_last = locals().get('last_therapists_for_remaining')
                     retry_avoid = locals().get('continuity_codes_to_avoid')
-                    retry_bath = bool(needs_bath_flag and not continuity_assigned.get('bath_assigned'))
+                    retry_req_bath_total = int(
+                        getattr(booking, 'bathing_therapists_count', 0)
+                        or getattr(allocation, 'bathing_therapists_count', 0)
+                        or therapy_req.get('bathing_therapists_count', 0)
+                        or (1 if needs_bath_flag else 0)
+                    )
+                    retry_kept_ids = {getattr(t, 'id', None) for t in candidate_therapists}
+                    retry_pass1_bath = continuity_assigned.get('bath_assigned_list')
+                    if retry_pass1_bath is None:
+                        b1 = continuity_assigned.get('bath_assigned')
+                        retry_pass1_bath = [b1] if b1 else []
+                    retry_kept_bath = sum(1 for bt in retry_pass1_bath if getattr(bt, 'id', None) in retry_kept_ids)
+                    retry_remaining_bath = max(0, retry_req_bath_total - retry_kept_bath) if needs_bath_flag else 0
+                    retry_req['bathing_therapists_count'] = retry_remaining_bath
+                    retry_bath = bool(needs_bath_flag and retry_remaining_bath > 0)
                     extra_cands = allocate_therapists(
                         target_date,
                         allocate_slot,
@@ -1568,10 +1598,22 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         # For special treatments: identify a senior therapist with available senior-tag capacity
         if requires_senior_tag:
             senior_candidates = []
+            designated_bath_codes = set()
+            if preferred_roster_info and (getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0) or 0) >= 2:
+                for _bc in (preferred_roster_info.get('primary_bathing_code'), preferred_roster_info.get('secondary_bathing_code')):
+                    if _bc:
+                        designated_bath_codes.add(str(_bc).strip())
             for t in assigned_therapists:
                 grade_name = getattr(getattr(t, 'therapist_grade', None), 'name', '') if hasattr(t, 'therapist_grade') else ''
                 if 'Senior' in grade_name:
                     senior_candidates.append((t, grade_name))
+            if senior_candidates and designated_bath_codes:
+                non_designated = [
+                    (t, g) for t, g in senior_candidates
+                    if str(getattr(t, 'therapist_code', '') or '').strip() not in designated_bath_codes
+                ]
+                if non_designated:
+                    senior_candidates = non_designated
             if senior_candidates:
                 from math import inf
                 best = None

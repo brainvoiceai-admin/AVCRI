@@ -783,12 +783,25 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                     for t in pass1_continuity_objects
                     if getattr(t, 'id', None)
                 }
+                req_bath_total = int(
+                    getattr(booking, 'bathing_therapists_count', 0)
+                    or getattr(allocation, 'bathing_therapists_count', 0)
+                    or therapy_req.get('bathing_therapists_count', 0)
+                    or (1 if needs_bath_flag else 0)
+                )
+                pass1_bath_objs = pass1_continuity_assigned.get('bath_assigned_list')
+                if pass1_bath_objs is None:
+                    b1 = pass1_continuity_assigned.get('bath_assigned')
+                    pass1_bath_objs = [b1] if b1 else []
+                kept_bath_count = sum(1 for bt in pass1_bath_objs if getattr(bt, 'id', None) in pass1_ids_to_avoid)
+                remaining_bath_needed = max(0, req_bath_total - kept_bath_count) if needs_bath_flag else 0
+                remaining_req['bathing_therapists_count'] = remaining_bath_needed
                 additional = allocate_therapists(
                     date,
                     canonical_slot,
                     remaining_req,
                     remaining_last_therapists if remaining_last_therapists else None,
-                    needs_bath_flag and not pass1_continuity_assigned.get('bath_assigned'),
+                    needs_bath_flag and (remaining_bath_needed > 0),
                     patient_gender=pat_sex,
                     patient_id=patient_reg_no,
                     allow_helping_fallback=allow_helping_fallback,
@@ -1054,7 +1067,13 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
     # CRITICAL FIX: Ensure previous bathing therapist is in assigned_therapists if available
     # This fixes the issue where previous bathing therapist might be available but not in first req_total positions
     if needs_bath_flag and previous_bathing_therapist:
-        if previous_bathing_therapist in candidate_therapists:
+        _pref_codes_guard = set(preferred_roster_info.get('therapist_codes_set', set())) if preferred_roster_info else set()
+        _prev_is_outside_pref = bool(
+            _pref_codes_guard and getattr(previous_bathing_therapist, 'therapist_code', None) not in _pref_codes_guard
+        )
+        if _prev_is_outside_pref:
+            pass
+        elif previous_bathing_therapist in candidate_therapists:
             # Previous bathing therapist is in candidate list but might not be in assigned_therapists
             if previous_bathing_therapist not in assigned_therapists:
                 # Previous bathing therapist is available but not in assigned_therapists
@@ -1064,11 +1083,25 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 
                 # Remove last therapist if we're at capacity, or just add if we have space
                 if len(assigned_therapists) >= req_total:
-                    # Replace last therapist with previous bathing therapist
-                    removed = assigned_therapists.pop()
-                    print(f"[RESCHEDULE PASS2]   Removed {removed.therapist_code} to make room for previous bathing therapist")
-                assigned_therapists.append(previous_bathing_therapist)
-                print(f"[RESCHEDULE PASS2] [OK] Previous bathing therapist {previous_bathing_therapist.therapist_code} now in assigned_therapists")
+                    # Never pop a preferred designated bathing therapist (Primary/Secondary)
+                    _desig = set()
+                    if preferred_roster_info:
+                        for _c in (preferred_roster_info.get('primary_bathing_code'), preferred_roster_info.get('secondary_bathing_code')):
+                            if _c:
+                                _desig.add(str(_c).strip())
+                    pop_idx = next(
+                        (i for i in range(len(assigned_therapists) - 1, -1, -1)
+                         if str(getattr(assigned_therapists[i], 'therapist_code', '') or '').strip() not in _desig),
+                        None,
+                    )
+                    if pop_idx is not None:
+                        removed = assigned_therapists.pop(pop_idx)
+                        print(f"[RESCHEDULE PASS2]   Removed {removed.therapist_code} to make room for previous bathing therapist")
+                        assigned_therapists.append(previous_bathing_therapist)
+                        print(f"[RESCHEDULE PASS2] [OK] Previous bathing therapist {previous_bathing_therapist.therapist_code} now in assigned_therapists")
+                else:
+                    assigned_therapists.append(previous_bathing_therapist)
+                    print(f"[RESCHEDULE PASS2] [OK] Previous bathing therapist {previous_bathing_therapist.therapist_code} now in assigned_therapists")
         else:
             # Previous bathing therapist is NOT in candidate_therapists - check if they're still available
             # This might happen if they were filtered out due to session limit or other constraints
@@ -1129,10 +1162,24 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
             if can_add:
                 # Previous bathing therapist is available - add them to assigned_therapists
                 if len(assigned_therapists) >= req_total:
-                    removed = assigned_therapists.pop()
-                    print(f"[RESCHEDULE PASS2]   Removed {removed.therapist_code} to make room for previous bathing therapist")
-                assigned_therapists.append(previous_bathing_therapist)
-                print(f"[RESCHEDULE PASS2] [OK] Added previous bathing therapist {previous_bathing_therapist.therapist_code} to assigned_therapists for continuity")
+                    _desig = set()
+                    if preferred_roster_info:
+                        for _c in (preferred_roster_info.get('primary_bathing_code'), preferred_roster_info.get('secondary_bathing_code')):
+                            if _c:
+                                _desig.add(str(_c).strip())
+                    pop_idx = next(
+                        (i for i in range(len(assigned_therapists) - 1, -1, -1)
+                         if str(getattr(assigned_therapists[i], 'therapist_code', '') or '').strip() not in _desig),
+                        None,
+                    )
+                    if pop_idx is not None:
+                        removed = assigned_therapists.pop(pop_idx)
+                        print(f"[RESCHEDULE PASS2]   Removed {removed.therapist_code} to make room for previous bathing therapist")
+                        assigned_therapists.append(previous_bathing_therapist)
+                        print(f"[RESCHEDULE PASS2] [OK] Added previous bathing therapist {previous_bathing_therapist.therapist_code} to assigned_therapists for continuity")
+                else:
+                    assigned_therapists.append(previous_bathing_therapist)
+                    print(f"[RESCHEDULE PASS2] [OK] Added previous bathing therapist {previous_bathing_therapist.therapist_code} to assigned_therapists for continuity")
             else:
                 print(f"[RESCHEDULE PASS2]   Previous bathing therapist cannot be added due to constraints")
     
