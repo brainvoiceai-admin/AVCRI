@@ -8327,6 +8327,7 @@ def reschedule_therapy_api(request):
             except Exception:
                 pass
             
+            booking_existed = bool(booking and booking.pk)
             if not booking:
                 # Create booking if it doesn't exist (for rescheduling)
                 booking = Booking.objects.create(
@@ -8356,9 +8357,13 @@ def reschedule_therapy_api(request):
                 if isinstance(tasks, dict) and "error" in tasks:
                     # Algorithm returned an error
                     err_msg = str(tasks['error'] or 'allocation_failed')[:512]
-                    if booking and booking.status == 'failed':
-                        booking.failure_reason = err_msg
-                        booking.save(update_fields=['failure_reason', 'updated_at'])
+                    if booking_existed and booking:
+                        if target_slot_obj and before_slot is not None:
+                            booking.timeslot = before_slot
+                        booking.room = before_room
+                        if booking.status == 'failed':
+                            booking.failure_reason = err_msg
+                        booking.save(update_fields=['timeslot', 'room', 'failure_reason', 'updated_at'])
                     return JsonResponse({
                         'success': False,
                         'error': tasks['error'],
@@ -8470,8 +8475,10 @@ def reschedule_therapy_api(request):
                             from .models import BookingItem
                             booking.status = 'failed'
                             booking.room = None
+                            if booking_existed and target_slot_obj and before_slot is not None:
+                                booking.timeslot = before_slot
                             booking.failure_reason = exact_reason
-                            booking.save(update_fields=['status', 'room', 'failure_reason', 'updated_at'])
+                            booking.save(update_fields=['status', 'timeslot', 'room', 'failure_reason', 'updated_at'])
                             BookingItem.objects.filter(booking=booking).update(status='failed')
                         if target_slot_obj and before_slot and getattr(before_slot, 'id', None) != getattr(target_slot_obj, 'id', None):
                             try:

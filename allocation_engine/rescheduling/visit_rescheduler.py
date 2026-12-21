@@ -138,7 +138,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
             })
         return tasks
 
-    bookings_qs = Booking.objects.filter(allocation_id=therapy_allocation_id, date=target_date)
+    bookings_qs = Booking.objects.filter(allocation_id=therapy_allocation_id, date=target_date).exclude(status='cancelled')
     if not bookings_qs.exists():
         return {"error": f"No Booking rows found for allocation {therapy_allocation_id} on {target_date.isoformat()}."}
 
@@ -228,7 +228,9 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 booking_continuity_map[booking.pk] = None
                 continue
             try:
-                continuity_result = assign_continuity_therapists_pass1(booking, alloc, target_date, locked_therapist_slots)
+                continuity_result = assign_continuity_therapists_pass1(
+                    booking, alloc, target_date, locked_therapist_slots, create_bookings=create_bookings
+                )
                 if continuity_result.get('success'):
                     booking_continuity_map[booking.pk] = continuity_result
                     print(f"[RESCHEDULE PASS1] Built continuity for booking {booking.pk}: {len(continuity_result.get('assigned_therapists', []))} therapists")
@@ -638,6 +640,15 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                             print(f"[DEBUG Reschedule] Alternate slot {sv} WITH continuity failed: {reason2}")
                     
                     if allocated_here:
+                        if create_bookings and booking.timeslot_id:
+                            try:
+                                TherapistBooking.objects.filter(
+                                    visit=allocation,
+                                    date=target_date,
+                                    status='BOOKED',
+                                ).exclude(time_slot_id=booking.timeslot_id).delete()
+                            except Exception:
+                                pass
                         continue
                     else:
                         print(f"[DEBUG Reschedule] [FAIL] All alternate slots WITH continuity failed. Trying WITHOUT continuity...")

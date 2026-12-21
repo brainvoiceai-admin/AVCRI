@@ -2375,7 +2375,7 @@ function openSingleRescheduleModal(id, targetDate) {
         const canUseHelping = data.is_shortage_failure && data.can_use_helping_in_registered_slot;
 
         if (availableHelpingListEl) {
-            if (availHelpingList.length > 0 && data.is_shortage_failure) {
+            if (availHelpingList.length > 0 && canUseHelping) {
                 const badgesHtml = availHelpingList.map(h => {
                     const bathTag = h.is_bathing ? ' • Bathing' : '';
                     const recTag = h.selected_by_engine ? ' (Recommended)' : '';
