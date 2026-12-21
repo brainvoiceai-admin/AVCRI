@@ -197,11 +197,60 @@ body {
 
 .patient-status {
   display: flex;
-  gap: 12px;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.vip-header-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  background: #fff8e1;
+  border: none;
+  border-radius: 20px;
+  padding: 0 14px;
+  transition: background-color 0.2s ease;
+}
+
+.vip-header-control:hover {
+  background: #ffecb3;
+}
+
+.vip-header-control label {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #856404;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.vip-header-control label i {
+  color: #d97706;
+}
+
+.vip-header-control select {
+  border: none;
+  background: transparent;
+  color: #856404;
+  font-size: 0.8rem;
+  font-weight: 700;
+  padding: 0 2px;
+  cursor: pointer;
+  outline: none;
 }
 
 .status-badge {
-  padding: 6px 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
   border-radius: 20px;
   font-size: 0.8rem;
   font-weight: 600;
@@ -210,6 +259,10 @@ body {
 .status-vip {
   background: #ffeb3b;
   color: #856404;
+}
+
+#hdr-pat-vip-badge {
+  display: none !important;
 }
 
 .status-ip {
