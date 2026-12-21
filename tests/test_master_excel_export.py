@@ -142,7 +142,7 @@ class MasterExcelExportTests(TestCase):
         )
 
         grade = TherapistGrade.objects.create(name="Senior", display_order=1, is_active=True)
-        TherapistMaster.objects.create(
+        therapist = TherapistMaster.objects.create(
             therapist_code="TH001",
             therapist_name="Arjun Kumar",
             therapist_grade=grade,
@@ -151,6 +151,8 @@ class MasterExcelExportTests(TestCase):
             is_bathing_therapist=True,
             is_active=True,
         )
+        from masters.models import TherapistShiftMapping
+        TherapistShiftMapping.objects.create(therapist=therapist, shift=shift, is_active=True)
 
         NurseTreatmentMaster.objects.create(
             treatment_code="NT001",
@@ -219,6 +221,10 @@ class MasterExcelExportTests(TestCase):
         ws_full = self._load_workbook_from_response(self.client.get(url))
         self.assertEqual(ws_full.cell(row=2, column=1).value, "TH001")
         self.assertEqual(ws_full.cell(row=2, column=2).value, "Arjun Kumar")
+        headers = [ws_full.cell(row=1, column=c).value for c in range(1, ws_full.max_column + 1)]
+        self.assertIn("Shift", headers)
+        shift_col = headers.index("Shift") + 1
+        self.assertEqual(ws_full.cell(row=2, column=shift_col).value, "Morning Shift")
 
     def test_aliases_export_valid_workbooks(self):
         self._seed_all_masters()
