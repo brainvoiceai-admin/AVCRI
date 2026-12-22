@@ -449,28 +449,45 @@ def get_available_therapists_api(request):
                     to_date__gte=target_date
                 )
             )
-            if slot_master:
-                active_leaves = [el for el in emergency_leave_qs if el.is_slot_on_leave(target_date, slot_master)]
-            else:
-                active_leaves = [el for el in emergency_leave_qs if not _is_half_day_only_on_date(el, target_date)]
-                half_day_leaves = [el for el in emergency_leave_qs if _is_half_day_only_on_date(el, target_date)]
-                half_day_therapist_ids = {el.therapist_id for el in half_day_leaves if el.therapist_id}
-                hd_emp_codes = {el.employee_code for el in half_day_leaves if el.employee_code}
-                if hd_emp_codes:
-                    half_day_therapist_ids |= set(
-                        TherapistMaster.objects.filter(
-                            employee_code__in=hd_emp_codes,
-                            is_active=True,
-                        ).values_list('id', flat=True)
-                    )
-
-            em_therapist_ids = set(el.therapist_id for el in active_leaves if el.therapist_id)
-            em_emp_codes = set(el.employee_code for el in active_leaves if el.employee_code)
-            if em_emp_codes:
-                em_by_code = set(
-                    TherapistMaster.objects.filter(employee_code__in=em_emp_codes).values_list('id', flat=True)
+            missing_code_set = {
+                el.employee_code for el in emergency_leave_qs
+                if not el.therapist_id and el.employee_code
+            }
+            code_to_tid = {}
+            if missing_code_set:
+                code_to_tid = dict(
+                    TherapistMaster.objects.filter(
+                        employee_code__in=missing_code_set,
+                        is_active=True,
+                    ).values_list('employee_code', 'id')
                 )
-                em_therapist_ids |= em_by_code
+
+            def _el_tid(el):
+                return el.therapist_id or code_to_tid.get(el.employee_code)
+
+            if slot_master:
+                em_therapist_ids = {
+                    tid for el in emergency_leave_qs
+                    if el.is_slot_on_leave(target_date, slot_master)
+                    for tid in [_el_tid(el)] if tid
+                }
+            else:
+                sessions_by_tid = {}
+                for el in emergency_leave_qs:
+                    tid = _el_tid(el)
+                    if not tid:
+                        continue
+                    if not _is_half_day_only_on_date(el, target_date):
+                        sessions_by_tid.setdefault(tid, set()).add('Full')
+                    else:
+                        sessions_by_tid.setdefault(tid, set()).add(_get_half_day_session_label(el))
+
+                em_therapist_ids = set()
+                for tid, sess in sessions_by_tid.items():
+                    if 'Full' in sess or ('Forenoon' in sess and 'Afternoon' in sess):
+                        em_therapist_ids.add(tid)
+                    else:
+                        half_day_therapist_ids.add(tid)
 
             if em_therapist_ids:
                 available_therapists = available_therapists.exclude(pk__in=em_therapist_ids)
@@ -708,8 +725,12 @@ def get_therapists_on_leave_api(request):
                     entry['from_date'] = from_date_str
                 if to_date_str and (not entry['to_date'] or to_date_str > entry['to_date']):
                     entry['to_date'] = to_date_str
-                # Any full-day leave/week-off/deputation supersedes half-day status
+                # Any full-day leave/week-off/deputation supersedes half-day status,
+                # and Forenoon + Afternoon half-day leaves on the same date combine into full-day leave.
                 if not is_half_day:
+                    entry['is_half_day'] = False
+                    entry['half_day_session'] = None
+                elif entry['is_half_day'] and {entry['half_day_session'], half_day_session} == {'Forenoon', 'Afternoon'}:
                     entry['is_half_day'] = False
                     entry['half_day_session'] = None
 

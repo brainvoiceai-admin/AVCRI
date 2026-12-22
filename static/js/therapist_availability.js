@@ -496,7 +496,7 @@
         .then(response => response.json())
         .then(data => {
           if (data.success) {
-            displayTherapistsOnLeave(data.leaves, data.total_count);
+            displayTherapistsOnLeave(data.leaves, data.total_count, data.full_day_count, data.half_day_count);
           } else {
             showError(resultDiv, data.error || 'Failed to fetch leave information');
           }
@@ -512,12 +512,15 @@
         });
     }
 
-    function displayTherapistsOnLeave(leaves, totalCount) {
+    function displayTherapistsOnLeave(leaves, totalCount, fullDayCount, halfDayCount) {
       const resultDiv = document.getElementById('therapistLeaves');
+      const halfDaySummary = (typeof halfDayCount === 'number' && halfDayCount > 0)
+        ? ` <span style="font-size:0.8em;font-weight:500;color:#6b7280;">(${fullDayCount || 0} Full-Day, ${halfDayCount} Half-Day)</span>`
+        : '';
       
       if (leaves.length > 0) {
         resultDiv.innerHTML = `
-          <h3><i class="fas fa-list"></i> Therapists on Leave (${totalCount})</h3>
+          <h3><i class="fas fa-list"></i> Therapists on Leave (${totalCount})${halfDaySummary}</h3>
           <ul class="therapist-list">
             ${leaves.map(t => {
               // Get gender from API response (should be 'Male', 'Female', or 'Unknown')
