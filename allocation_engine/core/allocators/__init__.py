@@ -5,7 +5,11 @@ May import Layer 1A (`allocation_engine.core.primitives`) and Layer 2 (`allocati
 Must NEVER import scheduling/rescheduling orchestrators, `Sheduling.views`, or legacy root files.
 """
 
-from allocation_engine.core.allocators.prioritization import get_patient_category_priority
+from allocation_engine.core.allocators.prioritization import (
+    get_patient_category_priority,
+    get_patient_priority_ranks,
+    is_vamanam_patient,
+)
 from allocation_engine.core.allocators.slot_policy import (
     allocate_treatment_slot,
     get_allowed_slot_values,
@@ -37,6 +41,8 @@ from allocation_engine.core.allocators.continuity_pass1 import (
 
 __all__ = [
     'get_patient_category_priority',
+    'get_patient_priority_ranks',
+    'is_vamanam_patient',
     'get_allowed_slot_values',
     'allocate_treatment_slot',
     'RoomAllocationConfig',

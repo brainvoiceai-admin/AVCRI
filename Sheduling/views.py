@@ -8602,6 +8602,7 @@ def reschedule_all_failed_api(request):
             by_patient[pid].append(b)
 
         from final_allocation import get_patient_category_priority
+        from allocation_engine.core.allocators.prioritization import get_patient_priority_ranks
         def _has_pref_for_resched(pat):
             if not pat:
                 return False
@@ -8627,16 +8628,25 @@ def reschedule_all_failed_api(request):
         def _resched_patient_priority(item):
             _, bks = item
             first_pat = getattr(bks[0].allocation, 'patient', None) if bks else None
-            roster_rank = 0 if _has_pref_for_resched(first_pat) else 1
-            # Preferred therapist (0) before category: 0 = Wheelchair, 1 = Dhara & Pizhichil, 2 = Normal
-            return (roster_rank, get_patient_category_priority(first_pat, bookings=bks))
+            cat_rank = get_patient_category_priority(first_pat, bookings=bks)
+            # Priority order: Wheelchair -> Preferred Therapist -> VIP -> Vamanam -> Dhara & Pizhichil -> Normal
+            return get_patient_priority_ranks(
+                cat_rank,
+                has_preferred=_has_pref_for_resched(first_pat),
+                is_vip=any(is_patient_vip(b) for b in bks),
+                bookings=bks,
+            )
 
         ordered_failed_allocations = []
         seen_alloc_ids = set()
         for pid, bookings in sorted(by_patient.items(), key=_resched_patient_priority):
             bookings.sort(key=lambda bk: (
-                0 if _has_pref_for_resched(getattr(bk.allocation, 'patient', None)) else 1,
-                get_patient_category_priority(getattr(bk.allocation, 'patient', None), allocation=bk.allocation),
+                *get_patient_priority_ranks(
+                    get_patient_category_priority(getattr(bk.allocation, 'patient', None), allocation=bk.allocation),
+                    has_preferred=_has_pref_for_resched(getattr(bk.allocation, 'patient', None)),
+                    is_vip=is_patient_vip(bk),
+                    allocation=bk.allocation,
+                ),
                 getattr(bk.allocation, 'from_date', filter_date),
             ))
             for bk in bookings:

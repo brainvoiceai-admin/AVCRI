@@ -1896,7 +1896,94 @@ def _auto_reschedule_displaced_booking(
         active_ids.discard(conf_booking.pk)
 
 
-def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, exclude_therapist_codes=None, vip_patient=None):
+def can_displace_therapist_for_slot(therapist_obj, target_date, slot_obj, caller_priority_ranks=None):
+    """
+    Read-only check (zero DB writes) for whether therapist_obj can be displaced
+    from an existing booking at (target_date, slot_obj) for a higher-priority caller.
+    """
+    from Patient.models import TherapistBooking
+    from Sheduling.models import Booking
+    from masters.models import TherapistMaster, SlotMaster
+    from Sheduling.vip_service import is_patient_vip
+    from allocation_engine.core.allocators.prioritization import (
+        get_patient_category_priority,
+        get_patient_priority_ranks,
+    )
+
+    if isinstance(therapist_obj, str):
+        therapist_master = TherapistMaster.objects.filter(therapist_code=therapist_obj, is_active=True).first()
+    elif hasattr(therapist_obj, 'therapist_code'):
+        therapist_master = TherapistMaster.objects.filter(therapist_code=therapist_obj.therapist_code).first() or therapist_obj
+    else:
+        therapist_master = therapist_obj
+    if not therapist_master:
+        return False
+
+    slot_master = None
+    if isinstance(slot_obj, SlotMaster):
+        slot_master = slot_obj
+    elif isinstance(slot_obj, int):
+        slot_master = SlotMaster.objects.filter(pk=slot_obj).first() or SlotMaster.objects.filter(slot_number=slot_obj).first()
+    elif isinstance(slot_obj, str):
+        slot_master = SlotMaster.objects.filter(slot_name=slot_obj).first()
+    if not slot_master:
+        slot_master = slot_obj
+
+    tb_qs = TherapistBooking.objects.filter(
+        therapist=therapist_master,
+        date=target_date,
+        time_slot=slot_master,
+        status='BOOKED',
+    ).select_related('visit', 'visit__patient')
+
+    active_conflicts = []
+    for tb_row in tb_qs:
+        if tb_row.visit and getattr(tb_row.visit, 'status', None) == 'cancelled':
+            continue
+        if tb_row.visit:
+            has_active_bk = Booking.objects.filter(
+                allocation=tb_row.visit,
+                date=target_date,
+                timeslot=slot_master,
+            ).exclude(status__in=['cancelled', 'failed']).exists()
+            if not has_active_bk and Booking.objects.filter(allocation=tb_row.visit, date=target_date).exists():
+                continue
+        active_conflicts.append(tb_row)
+
+    if not active_conflicts:
+        return True
+
+    conflict_tb = active_conflicts[0]
+    conf_pat = getattr(getattr(conflict_tb, 'visit', None), 'patient', None)
+    if not conf_pat and conflict_tb.patient_id:
+        from Sheduling.models import PatientSnapshot
+        conf_pat = PatientSnapshot.objects.filter(pat_reg_no=str(conflict_tb.patient_id)).first()
+        if not conf_pat and str(conflict_tb.patient_id).isdigit():
+            conf_pat = PatientSnapshot.objects.filter(id=int(conflict_tb.patient_id)).first()
+
+    conf_is_vip = bool(is_patient_vip(conf_pat) or is_patient_vip(conflict_tb.patient_id))
+    conf_roster = get_active_preferred_roster(conf_pat or conflict_tb.patient_id)
+    conf_has_this_pref = bool(conf_roster and therapist_master.therapist_code in conf_roster.get('therapist_codes_set', set()))
+
+    if caller_priority_ranks is None:
+        if conf_is_vip or conf_has_this_pref:
+            return False
+        return True
+
+    conf_alloc = getattr(conflict_tb, 'visit', None)
+    conf_cat = get_patient_category_priority(conf_pat, allocation=conf_alloc)
+    conf_ranks = get_patient_priority_ranks(
+        conf_cat,
+        has_preferred=bool(conf_roster and conf_roster.get('therapist_codes_set')),
+        is_vip=conf_is_vip,
+        allocation=conf_alloc,
+    )
+    if conf_has_this_pref and caller_priority_ranks[0] >= conf_ranks[0]:
+        return False
+    return tuple(caller_priority_ranks) < tuple(conf_ranks)
+
+
+def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, exclude_therapist_codes=None, vip_patient=None, caller_priority_ranks=None):
     """
     If therapist_obj is booked by a non-VIP patient at target_date + slot_obj:
     Displace the therapist from the non-VIP booking and assign an alternative available therapist
@@ -1972,14 +2059,34 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
         if not conf_pat and str(conflict_tb.patient_id).isdigit():
             conf_pat = PatientSnapshot.objects.filter(id=int(conflict_tb.patient_id)).first()
 
-    if is_patient_vip(conf_pat) or is_patient_vip(conflict_tb.patient_id):
-        # Conflicting patient is also VIP, cannot displace
-        return False
-
+    conf_is_vip = bool(is_patient_vip(conf_pat) or is_patient_vip(conflict_tb.patient_id))
     conf_roster = get_active_preferred_roster(conf_pat or conflict_tb.patient_id)
-    if conf_roster and therapist_master.therapist_code in conf_roster.get('therapist_codes_set', set()):
-        # Conflicting patient holds this therapist in their own preferred roster, cannot displace
-        return False
+    conf_has_this_pref = bool(conf_roster and therapist_master.therapist_code in conf_roster.get('therapist_codes_set', set()))
+
+    if caller_priority_ranks is not None:
+        from allocation_engine.core.allocators.prioritization import (
+            get_patient_category_priority,
+            get_patient_priority_ranks,
+        )
+        conf_alloc = getattr(conflict_tb, 'visit', None)
+        conf_cat = get_patient_category_priority(conf_pat, allocation=conf_alloc)
+        conf_ranks = get_patient_priority_ranks(
+            conf_cat,
+            has_preferred=bool(conf_roster and conf_roster.get('therapist_codes_set')),
+            is_vip=conf_is_vip,
+            allocation=conf_alloc,
+        )
+        if conf_has_this_pref and caller_priority_ranks[0] >= conf_ranks[0]:
+            return False
+        if tuple(caller_priority_ranks) >= tuple(conf_ranks):
+            return False
+    else:
+        if conf_is_vip:
+            # Conflicting patient is also VIP, cannot displace
+            return False
+        if conf_has_this_pref:
+            # Conflicting patient holds this therapist in their own preferred roster, cannot displace
+            return False
 
     from django.db.models import Q
 

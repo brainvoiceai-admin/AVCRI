@@ -19,7 +19,10 @@ import re
 
 from django.db.models import Q
 
-from allocation_engine.core.allocators.prioritization import get_patient_category_priority
+from allocation_engine.core.allocators.prioritization import (
+    get_patient_category_priority,
+    get_patient_priority_ranks,
+)
 from allocation_engine.core.allocators.slot_policy import get_allowed_slot_values
 from allocation_engine.core.primitives.patient_utils import is_patient_active
 from allocation_engine.core.primitives.room_utils import get_treatment_rooms_for_staying_room
@@ -240,10 +243,16 @@ def _booking_priority_key(ctx):
                     break
             except Exception:
                 pass
-    roster_rank = 0 if has_roster else 1
+    ranks = get_patient_priority_ranks(
+        cat_rank,
+        has_preferred=has_roster,
+        is_vip=is_vip,
+        allocation=alloc,
+        bookings=[booking],
+    )
     op_rank = 1 if ctx["is_op"] else 0
     from_date = getattr(alloc, "from_date", None) or booking.date
-    return (vip_rank, roster_rank, cat_rank, op_rank, from_date, booking.id)
+    return (*ranks, op_rank, from_date, booking.id)
 
 
 def _get_candidate_room_pool(ctx, room_map):

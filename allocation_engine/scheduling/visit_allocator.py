@@ -100,7 +100,7 @@ def create_therapist_booking_safe(therapist, date, time_slot, therapy_name, pati
     )
 
 
-def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None, therapy_code=None, excluded_rooms=None):
+def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None, therapy_code=None, excluded_rooms=None, allow_room_displacement=False, create_bookings=True):
     return _allocate_treatment_room_core(
         date=date,
         time_slot=time_slot,
@@ -109,10 +109,12 @@ def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, 
         patient_id=patient_id,
         patient_staying_room=patient_staying_room,
         patient=patient,
-        booking_id=booking_id,
         is_wheelchair=is_wheelchair,
+        booking_id=booking_id,
         therapy_code=therapy_code,
         excluded_rooms=excluded_rooms,
+        allow_room_displacement=allow_room_displacement,
+        create_bookings=create_bookings,
         config=SCHEDULING_ROOM_CONFIG,
     )
 
@@ -1966,6 +1968,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     is_wheelchair=is_wc,
                     booking_id=booking_id,
                     therapy_code=alloc_therapy_code,
+                    allow_room_displacement=True,
+                    create_bookings=create_bookings,
                 )
             except Exception:
                 room_candidate = None

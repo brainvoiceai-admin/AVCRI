@@ -97,7 +97,7 @@ def create_therapist_booking_safe(therapist, date, time_slot, therapy_name, pati
     )
 
 
-def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, booking_id=None, is_wheelchair=False, therapy_code=None):
+def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, booking_id=None, is_wheelchair=False, therapy_code=None, allow_room_displacement=False, create_bookings=True):
     return _allocate_treatment_room_core(
         date=date,
         time_slot=time_slot,
@@ -109,6 +109,8 @@ def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, 
         booking_id=booking_id,
         is_wheelchair=is_wheelchair,
         therapy_code=therapy_code,
+        allow_room_displacement=allow_room_displacement,
+        create_bookings=create_bookings,
         config=RESCHEDULING_ROOM_CONFIG,
     )
 
@@ -874,59 +876,105 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
     )
 
     has_preferred_pool = bool(preferred_roster_info and preferred_roster_info.get('therapist_codes_set'))
-    if (is_vip_booking or has_preferred_pool) and create_bookings and len(candidate_therapists) < req_total:
-        print(f"[VIP FAIL-SAFE Reschedule] Shortage for VIP/Preferred booking {booking_id} ({len(candidate_therapists)}/{req_total}). Attempting preemption...")
-        try:
-            pref_codes_set = preferred_roster_info.get('therapist_codes_set', set()) if has_preferred_pool else set()
-            conf_tbs = TherapistBooking.objects.filter(
-                date=date,
-                time_slot=canonical_slot,
-                status='BOOKED'
-            ).select_related('therapist', 'visit')
-            for c_tb in conf_tbs:
-                if len(candidate_therapists) >= req_total:
-                    break
-                c_code = getattr(c_tb.therapist, 'therapist_code', None) if c_tb.therapist else None
-                if not is_vip_booking and c_code not in pref_codes_set:
-                    continue
-                if c_tb.therapist and c_tb.therapist not in candidate_therapists:
-                    from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
-                    displace_non_vip_therapist_for_slot(
-                        c_tb.therapist, date, canonical_slot,
-                        exclude_therapist_codes=[getattr(t, 'therapist_code', '') for t in candidate_therapists] + list(pref_codes_set),
-                        vip_patient=pat_reg_id,
-                    )
+    if (is_vip_booking or has_preferred_pool) and len(candidate_therapists) < req_total:
+        from allocation_engine.core.allocators.prioritization import (
+            get_patient_category_priority,
+            get_patient_priority_ranks,
+        )
+        caller_pat = getattr(allocation, 'patient', None) if allocation else None
+        caller_cat_rank = get_patient_category_priority(
+            caller_pat,
+            allocation=allocation,
+            bookings=[booking] if booking else None,
+        )
+        caller_ranks = get_patient_priority_ranks(
+            caller_cat_rank,
+            has_preferred=has_preferred_pool,
+            is_vip=is_vip_booking,
+            allocation=allocation,
+            bookings=[booking] if booking else None,
+        )
+        pref_codes_set = preferred_roster_info.get('therapist_codes_set', set()) if has_preferred_pool else set()
 
-            candidate_therapists = allocate_therapists(
-                date,
-                canonical_slot,
-                therapy_req,
-                last_therapists if last_therapists else None,
-                needs_bath_flag,
-                patient_gender=pat_sex,
-                patient_id=patient_reg_no,
-                allow_helping_fallback=True,
-                patient_age=pat_age
-            )
-            if len(candidate_therapists) < req_total:
-                candidate_therapists_sub = allocate_therapists_with_grade_substitution(
+        if create_bookings:
+            print(f"[VIP FAIL-SAFE Reschedule] Shortage for VIP/Preferred booking {booking_id} ({len(candidate_therapists)}/{req_total}). Attempting preemption...")
+            try:
+                conf_tbs = TherapistBooking.objects.filter(
+                    date=date,
+                    time_slot=canonical_slot,
+                    status='BOOKED'
+                ).select_related('therapist', 'visit')
+                for c_tb in conf_tbs:
+                    if len(candidate_therapists) >= req_total:
+                        break
+                    c_code = getattr(c_tb.therapist, 'therapist_code', None) if c_tb.therapist else None
+                    if not is_vip_booking and c_code not in pref_codes_set:
+                        continue
+                    if c_tb.therapist and c_tb.therapist not in candidate_therapists:
+                        from Sheduling.preferred_therapist_service import displace_non_vip_therapist_for_slot
+                        displace_non_vip_therapist_for_slot(
+                            c_tb.therapist, date, canonical_slot,
+                            exclude_therapist_codes=[getattr(t, 'therapist_code', '') for t in candidate_therapists] + list(pref_codes_set),
+                            vip_patient=pat_reg_id,
+                            caller_priority_ranks=caller_ranks,
+                        )
+
+                candidate_therapists = allocate_therapists(
                     date,
                     canonical_slot,
                     therapy_req,
                     last_therapists if last_therapists else None,
                     needs_bath_flag,
                     patient_gender=pat_sex,
-                    allow_helping_fallback=True,
-                    patient_age=pat_age,
                     patient_id=patient_reg_no,
-                    create_audit_logs=create_bookings,
-                    allow_vip_displacement=create_bookings,
+                    allow_helping_fallback=True,
+                    patient_age=pat_age
                 )
-                if len(candidate_therapists_sub) >= req_total:
-                    candidate_therapists = candidate_therapists_sub
-                    use_grade_substitution = True
-        except Exception as e:
-            print(f"[VIP FAIL-SAFE Reschedule] Error during preemption/retry: {e}")
+                if len(candidate_therapists) < req_total:
+                    candidate_therapists_sub = allocate_therapists_with_grade_substitution(
+                        date,
+                        canonical_slot,
+                        therapy_req,
+                        last_therapists if last_therapists else None,
+                        needs_bath_flag,
+                        patient_gender=pat_sex,
+                        allow_helping_fallback=True,
+                        patient_age=pat_age,
+                        patient_id=patient_reg_no,
+                        create_audit_logs=create_bookings,
+                        allow_vip_displacement=create_bookings,
+                    )
+                    if len(candidate_therapists_sub) >= req_total:
+                        candidate_therapists = candidate_therapists_sub
+                        use_grade_substitution = True
+            except Exception as e:
+                print(f"[VIP FAIL-SAFE Reschedule] Error during preemption/retry: {e}")
+        else:
+            # Read-only preview mode (e.g. reschedule_options_api): simulate displaceable therapists without DB writes
+            try:
+                from Sheduling.preferred_therapist_service import can_displace_therapist_for_slot
+                existing_codes = {getattr(t, 'therapist_code', None) for t in candidate_therapists}
+                conf_tbs = TherapistBooking.objects.filter(
+                    date=date,
+                    time_slot=canonical_slot,
+                    status='BOOKED'
+                ).select_related('therapist', 'visit')
+                for c_tb in conf_tbs:
+                    if len(candidate_therapists) >= req_total:
+                        break
+                    t_obj = c_tb.therapist
+                    c_code = getattr(t_obj, 'therapist_code', None) if t_obj else None
+                    if not t_obj or not c_code or c_code in existing_codes:
+                        continue
+                    if not is_vip_booking and c_code not in pref_codes_set:
+                        continue
+                    if can_displace_therapist_for_slot(
+                        t_obj, date, canonical_slot, caller_priority_ranks=caller_ranks
+                    ):
+                        candidate_therapists.append(t_obj)
+                        existing_codes.add(c_code)
+            except Exception:
+                pass
 
     if len(candidate_therapists) < req_total:
         other_vip_conflict_exists = False
@@ -1034,6 +1082,8 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                     booking_id=booking_id,
                     is_wheelchair=_is_wc,
                     therapy_code=_alloc_code,
+                    allow_room_displacement=True,
+                    create_bookings=create_bookings,
                 )
                 if not _probe_room:
                     reason = f"{reason} & no_room_available: Treatment room is also not available"
@@ -1571,6 +1621,8 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                 booking_id=booking_id,
                 is_wheelchair=is_wc,
                 therapy_code=alloc_therapy_code,
+                allow_room_displacement=True,
+                create_bookings=create_bookings,
             )
         except Exception:
             room_candidate = None
