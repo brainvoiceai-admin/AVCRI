@@ -548,9 +548,25 @@
               const dateRange = (t.from_date && t.to_date && t.from_date !== t.to_date)
                 ? ` (${escapeHtml(t.from_date)} to ${escapeHtml(t.to_date)})`
                 : '';
+
+              const hasConflict = Boolean(t.has_scheduled_conflict && t.scheduled_conflict_count > 0);
+              const conflictSlotsText = Array.isArray(t.scheduled_conflict_slots) && t.scheduled_conflict_slots.length
+                ? `: ${t.scheduled_conflict_slots.map(s => escapeHtml(s)).join(', ')}`
+                : '';
+              const conflictHighlightStyle = hasConflict
+                ? ' style="background:#fef2f2;border:1.5px solid #ef4444;border-left:5px solid #dc2626;"'
+                : '';
+              const conflictBadgeHtml = hasConflict
+                ? `<div style="margin-top:6px;">
+                     <span class="leave-badge" style="background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;font-weight:600;display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:6px;">
+                       <i class="fas fa-exclamation-triangle"></i>
+                       Treatment Scheduled (${t.scheduled_conflict_count} slot${t.scheduled_conflict_count > 1 ? 's' : ''}${conflictSlotsText})
+                     </span>
+                   </div>`
+                : '';
               
               return `
-              <li class="therapist-item">
+              <li class="therapist-item"${conflictHighlightStyle}>
                 <div class="therapist-avatar ${genderClass}">
                   ${avatarLetter}
                 </div>
@@ -563,6 +579,7 @@
                     ${t.reason ? ` • ${escapeHtml(t.reason)}` : ''}
                     ${t.leave_day_name ? ` • ${escapeHtml(t.leave_day_name)}` : ''}
                   </div>
+                  ${conflictBadgeHtml}
                 </div>
               </li>
             `;
