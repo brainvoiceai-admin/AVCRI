@@ -848,7 +848,16 @@ $(function () {
     $('#search-results').hide();
   });
 
-  // --- Patient history (PatientHistory model) ---
+  // --- Patient history (live Scheduling + local Bookings + PatientHistory fallback) ---
+  function escapeHistoryHtml(val) {
+    return String(val == null ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function openPatientHistoryModal() {
     if (!selectedPatient) {
       alert('Please select a patient first.');
@@ -862,10 +871,21 @@ $(function () {
 
     $historyInfo.text(`Loading history for Reg No: ${regNo} ...`);
     $historyList.html('<div style="padding:10px;color:#666;">Loading...</div>');
-    $historyModal.show();
+    $historyModal.css('display', 'flex');
 
     fetch('/patient-history/?pat_reg_no=' + encodeURIComponent(regNo))
-      .then(resp => resp.json())
+      .then(resp => {
+        const ct = resp.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) {
+          throw new Error(resp.ok ? 'Invalid server response. Please refresh and try again.' : `Server error (${resp.status}).`);
+        }
+        return resp.json().then(body => {
+          if (!resp.ok) {
+            throw new Error((body && body.error) || `Server error (${resp.status}).`);
+          }
+          return body;
+        });
+      })
       .then(data => {
         const history = (data && data.history) || [];
         if (!history.length) {
@@ -875,7 +895,8 @@ $(function () {
         }
 
         const patName = history[0].pat_name || selectedPatient.pat_name || '';
-        $historyInfo.text(`History for ${patName} (Reg No: ${regNo})`);
+        const prevDoaSuffix = data.previous_doa ? ` | Previous DOA: ${data.previous_doa}` : '';
+        $historyInfo.text(`History for ${patName} (Reg No: ${regNo})${prevDoaSuffix}`);
 
         // Sort by date DESC (Latest first)
         history.sort((a, b) => {
@@ -887,23 +908,37 @@ $(function () {
         const seen = new Map();
 
         history.forEach(item => {
-          const rawTreatment = item.treatment || '—';
-          const isBathing = rawTreatment.startsWith('*');
-          const cleanedTreatment = isBathing ? rawTreatment.substring(1).trim() : rawTreatment.trim();
+          const rawTreatment = String(item.treatment || '').trim() || '—';
+          const rawThName = String(item.therapist_name || '').trim();
+          const isBathing = rawTreatment.startsWith('*') || rawThName.endsWith('*');
+          const cleanedTreatment = rawTreatment.startsWith('*') ? rawTreatment.substring(1).trim() : rawTreatment;
+          const thName = rawThName.replace(/\*+$/, '').trim();
+          const thCode = String(item.therapist_code || '').trim();
 
           const key = `${item.date}_${cleanedTreatment}`;
-          const thName = item.therapist_name || '—';
-          const thCode = item.therapist_code || '';
-          let fullTh = thCode ? `${thName} (${thCode})` : thName;
+          let fullTh = '';
+          if (thName && thCode) {
+            fullTh = `${thName} (${thCode})`;
+          } else if (thName) {
+            fullTh = thName;
+          } else if (thCode) {
+            fullTh = thCode;
+          } else {
+            fullTh = '—';
+          }
 
-          if (isBathing) {
+          if (isBathing && fullTh !== '—') {
             fullTh = `*${fullTh}`;
           }
 
           if (seen.has(key)) {
             const group = seen.get(key);
-            if (!group.therapists.includes(fullTh)) {
-              group.therapists.push(fullTh);
+            if (fullTh !== '—' && !group.therapists.includes(fullTh)) {
+              if (group.therapists.length === 1 && group.therapists[0] === '—') {
+                group.therapists = [fullTh];
+              } else {
+                group.therapists.push(fullTh);
+              }
             }
           } else {
             const newGroup = {
@@ -933,17 +968,16 @@ $(function () {
         `;
 
         grouped.forEach(row => {
-          // Format date if needed, but keeping original for now as requested
           const displayDate = formatDate(row.date) || '—';
           const therapistList = row.therapists.join(', ');
 
           tableHtml += `
             <tr>
-              <td><strong>${displayDate}</strong></td>
-              <td>${row.treatment || '—'}</td>
-              <td>${therapistList}</td>
-              <td>${row.room_no || '—'}</td>
-              <td>${row.t_room || '—'}</td>
+              <td><strong>${escapeHistoryHtml(displayDate)}</strong></td>
+              <td>${escapeHistoryHtml(row.treatment || '—')}</td>
+              <td>${escapeHistoryHtml(therapistList)}</td>
+              <td>${escapeHistoryHtml(row.room_no || '—')}</td>
+              <td>${escapeHistoryHtml(row.t_room || '—')}</td>
             </tr>
           `;
         });
@@ -954,7 +988,7 @@ $(function () {
       .catch(err => {
         console.error('Error loading patient history:', err);
         $historyInfo.text('Error loading history.');
-        $historyList.html('<div style="padding:10px;color:#d9534f;">Error loading patient history.</div>');
+        $historyList.html(`<div style="padding:10px;color:#d9534f;">Error loading patient history: ${escapeHistoryHtml(err.message || 'Unknown error')}</div>`);
       });
   }
 

@@ -2857,19 +2857,42 @@ $(function () {
     $historyModal.hide();
   });
 
+  $historyModal.on('click', function (e) {
+    if (e.target === this) {
+      $historyModal.removeClass('show');
+      $historyModal.hide();
+    }
+  });
+
   function loadPrescriptionHistory() {
     const regNo = selectedPatient.pat_reg_no || selectedPatient.pat_op_reg_no;
+    if (!regNo) {
+      $('#history-content-loader').hide();
+      $('#history-list').html('<div style="color:red;padding:20px;text-align:center">Patient registration number is missing.</div>');
+      return;
+    }
 
     $('#history-content-loader').show();
     $('#history-content-empty').hide();
     $('#history-list').empty();
 
     fetch(`/sheduling/prescription/api/previous-history/?registration_no=${encodeURIComponent(regNo)}`)
-      .then(r => r.json())
+      .then(r => {
+        const ct = r.headers.get('content-type') || '';
+        if (!ct.includes('application/json')) {
+          throw new Error(r.ok ? 'Session expired or invalid response. Please refresh the page.' : `Server error (${r.status}).`);
+        }
+        return r.json().then(body => {
+          if (!r.ok || (body && body.success === false)) {
+            throw new Error((body && body.error) || `Server error (${r.status}).`);
+          }
+          return body;
+        });
+      })
       .then(resp => {
         $('#history-content-loader').hide();
 
-        if (!resp.success || !resp.data || resp.data.length === 0) {
+        if (!resp.data || resp.data.length === 0) {
           $('#history-content-empty').show();
           return;
         }
@@ -2879,7 +2902,7 @@ $(function () {
       .catch(err => {
         $('#history-content-loader').hide();
         const errMsg = err.message || 'Unknown error';
-        $('#history-list').html(`<div style="color:red;padding:20px;text-align:center">Error loading history: ${errMsg}. Please try again.</div>`);
+        $('#history-list').html(`<div style="color:red;padding:20px;text-align:center">Error loading history: ${esc(errMsg)}. Please try again.</div>`);
         console.error('History API error:', err);
       });
   }

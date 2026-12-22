@@ -247,3 +247,51 @@ def prescription_scheduling_api_access_required(view_func):
         }, status=403)
     
     return wrapper
+
+
+def _user_can_view_prescription_history(user):
+    """Allow roles and custom roles with prescription entry or prescription scheduling access."""
+    allowed_roles = ['super_admin', 'admin', 'scheduling_staff', 'ip_pharmacy_staff', 'doctor']
+    if getattr(user, 'role', None) in allowed_roles:
+        return True
+    if hasattr(user, 'has_module_access'):
+        if user.has_module_access('add_prescription') or user.has_module_access('prescription_scheduling'):
+            return True
+    return False
+
+
+def prescription_history_api_access_required(view_func):
+    """
+    Decorator for JSON prescription past-history API endpoints.
+    Always returns JSON errors (never HTML redirects) and allows both
+    `add_prescription` and `prescription_scheduling` module users.
+    """
+    @wraps(view_func)
+    def wrapper(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return JsonResponse({
+                'success': False,
+                'error': 'Authentication required. Please log in again.'
+            }, status=401)
+        if _user_can_view_prescription_history(request.user):
+            return view_func(request, *args, **kwargs)
+        return JsonResponse({
+            'success': False,
+            'error': 'You do not have permission to view prescription history.'
+        }, status=403)
+    return wrapper
+
+
+def prescription_history_download_access_required(view_func):
+    """
+    Decorator for prescription history PDF/Excel downloads.
+    Allows both `add_prescription` and `prescription_scheduling` module users.
+    """
+    @wraps(view_func)
+    def wrapper(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect('authentication:login')
+        if _user_can_view_prescription_history(request.user):
+            return view_func(request, *args, **kwargs)
+        return HttpResponseForbidden('You do not have permission to download prescription history.')
+    return wrapper

@@ -393,33 +393,339 @@ def get_patient_details_api(request):
     
 
 # -----------------------
-# Patient history API (PatientHistory model)
+# Patient history API (live Scheduling + local Bookings + PatientHistory fallback)
 # -----------------------
+def _normalize_reg_variants(pat_reg_no):
+    """Return deduplicated string variants for matching patient registration numbers."""
+    raw = str(pat_reg_no or '').strip()
+    if not raw:
+        return []
+    digits = ''.join(ch for ch in raw if ch.isdigit())
+    variants = [raw]
+    if digits:
+        variants.append(digits)
+        stripped = digits.lstrip('0') or '0'
+        variants.append(stripped)
+        if len(digits) <= 6:
+            for pad in (4, 5, 6):
+                variants.append(digits.zfill(pad))
+    return list(dict.fromkeys(v for v in variants if v))
+
+
+def _get_patient_current_visit_info(pat_reg_no):
+    """
+    Fetch (current_visit_date, pat_name) from therapy_db.[dbo].[Registration].
+    Returns (datetime.date | None, str).
+    """
+    digits = ''.join(ch for ch in str(pat_reg_no or '').strip() if ch.isdigit())
+    if not digits:
+        return None, ""
+    try:
+        reg_row = (
+            Registration.objects.using('therapy_db')
+            .filter(pat_reg_no=int(digits))
+            .values('pat_visit_date', 'pat_name')
+            .first()
+        )
+        if reg_row:
+            v_date = reg_row.get('pat_visit_date')
+            if v_date is not None:
+                v_date = v_date.date() if hasattr(v_date, 'date') else v_date
+            p_name = (reg_row.get('pat_name') or '').strip()
+            return v_date, p_name
+    except Exception as e:
+        print(f"[WARN] _get_patient_current_visit_info failed for {pat_reg_no}: {e}")
+    return None, ""
+
+
+def _to_date(val):
+    if val is None:
+        return None
+    if hasattr(val, 'date') and callable(val.date):
+        try:
+            return val.date()
+        except Exception:
+            pass
+    if isinstance(val, date):
+        return val
+    try:
+        return datetime.strptime(str(val).strip()[:10], '%Y-%m-%d').date()
+    except Exception:
+        return None
+
+
+def _clean_treatment_key(name):
+    s = str(name or '').lstrip('*').strip().lower()
+    return ''.join(ch for ch in s if ch.isalnum())
+
+
 def patient_history_api(request):
     """
-    Return all treatment history rows from PatientHistory for a given patient reg no.
+    Return previous-visit treatment history rows for a given patient reg no.
+    Combines:
+      1. Live hospital SQL Server `iptherapy_db.[dbo].[Scheduling]` (previous visits before current visit date)
+      2. Local Django `Sheduling.Booking` / `TherapyAllocation` (previous visits recorded in this app)
+      3. Local `Patient.PatientHistory` table (legacy fallback for dates not covered above)
     Query param: ?pat_reg_no=XXXXX
     """
-    pat_reg_no = request.GET.get('pat_reg_no')
+    from django.db import connections
+    from django.utils import timezone
+
+    pat_reg_no = (request.GET.get('pat_reg_no') or '').strip()
     if not pat_reg_no:
         return JsonResponse({'error': 'Registration number is required'}, status=400)
 
     try:
-        qs = PatientHistory.objects.filter(preg_no=str(pat_reg_no)).order_by('-date', '-id')
+        reg_variants = _normalize_reg_variants(pat_reg_no)
+        if not reg_variants:
+            return JsonResponse({'error': 'Registration number is required'}, status=400)
+
+        current_visit_date, fallback_pat_name = _get_patient_current_visit_info(pat_reg_no)
+        today_local = timezone.localdate()
+
         history = []
+        sched_dates = set()
+        sched_date_treatments = {}  # date -> set of cleaned treatment keys
+        seen_entries = set()
+        admit_dates_found = set()
+        synthetic_id = -1
+
+        # 1. Live SQL Server iptherapy_db.[dbo].[Scheduling]
+        try:
+            placeholders = ', '.join(['%s'] * len(reg_variants))
+            sql = f"""
+                SELECT TDate, Therapy_Name, Therapist_Name, Therapist_Code,
+                       Pat_Room_No, TRoom_No, Admit_Date, Pat_Name
+                FROM [dbo].[Scheduling]
+                WHERE LTRIM(RTRIM(PReg_No)) IN ({placeholders})
+                  AND LOWER(LTRIM(RTRIM(ISNULL(Active, '')))) <> 'no'
+                ORDER BY TDate DESC
+            """
+            with connections['iptherapy_db'].cursor() as cursor:
+                cursor.execute(sql, reg_variants)
+                rows = cursor.fetchall()
+
+            for row in rows:
+                t_date = _to_date(row[0])
+                if not t_date:
+                    continue
+                admit_date = _to_date(row[6])
+                if admit_date and admit_date.year <= 1900:
+                    admit_date = None
+
+                # Exclude current visit rows (for IP) or today/future rows (for OP)
+                if current_visit_date is not None:
+                    if admit_date is not None and admit_date >= current_visit_date:
+                        continue
+                    if t_date >= current_visit_date:
+                        continue
+                else:
+                    if t_date >= today_local:
+                        continue
+
+                raw_treatment = str(row[1] or '').strip()
+                raw_therapist_name = str(row[2] or '').strip()
+                therapist_code = str(row[3] or '').strip()
+                room_no = str(row[4] or '').strip()
+                t_room = str(row[5] or '').strip()
+                pat_name = str(row[7] or '').strip() or fallback_pat_name
+
+                is_bathing = raw_treatment.startswith('*') or raw_therapist_name.endswith('*')
+                clean_th_name = raw_therapist_name.rstrip('*').strip()
+                treatment = raw_treatment
+                if is_bathing and treatment and not treatment.startswith('*'):
+                    treatment = '*' + treatment
+
+                dedup_key = (
+                    t_date,
+                    treatment.lower(),
+                    therapist_code.upper(),
+                    clean_th_name.lower(),
+                )
+                if dedup_key in seen_entries:
+                    continue
+                seen_entries.add(dedup_key)
+
+                sched_dates.add(t_date)
+                sched_date_treatments.setdefault(t_date, set()).add(_clean_treatment_key(treatment))
+                if admit_date:
+                    admit_dates_found.add(admit_date)
+
+                history.append({
+                    "id": synthetic_id,
+                    "preg_no": pat_reg_no,
+                    "pat_name": pat_name,
+                    "date": t_date.isoformat(),
+                    "admit_date": admit_date.isoformat() if admit_date else None,
+                    "treatment": treatment,
+                    "therapist_name": clean_th_name,
+                    "therapist_code": therapist_code,
+                    "room_no": room_no,
+                    "t_room": t_room,
+                })
+                synthetic_id -= 1
+        except Exception as sched_err:
+            print(f"[WARN] patient_history_api iptherapy_db.Scheduling lookup failed for {pat_reg_no}: {sched_err}")
+
+        # 2. Local Django Sheduling.Booking / TherapyAllocation (previous visits recorded in this app)
+        local_dates = set()
+        try:
+            from Sheduling.models import Booking
+            cutoff_date = current_visit_date if current_visit_date is not None else today_local
+            bookings_qs = (
+                Booking.objects.filter(
+                    allocation__patient__pat_reg_no__in=reg_variants,
+                    date__lt=cutoff_date,
+                )
+                .exclude(status__in=['cancelled', 'failed'])
+                .select_related('allocation', 'allocation__patient', 'room')
+                .prefetch_related('assignments__therapist', 'nurse_assignments__nurse')
+                .order_by('-date', '-id')
+            )
+            if current_visit_date is not None:
+                bookings_qs = bookings_qs.filter(allocation__from_date__lt=current_visit_date)
+
+            for b in bookings_qs:
+                b_date = b.date
+                if not b_date:
+                    continue
+
+                raw_tname = (b.snapshot_therapy_name or b.allocation.therapy_name or '').strip()
+                t_key = _clean_treatment_key(raw_tname)
+
+                # If live Scheduling already has rows on this date, skip duplicates / draft-only rows
+                if b_date in sched_dates:
+                    if b.status == 'draft':
+                        continue
+                    existing_keys = sched_date_treatments.get(b_date, set())
+                    if any(
+                        t_key and ek and (t_key == ek or t_key[:8] == ek[:8] or t_key in ek or ek in t_key)
+                        for ek in existing_keys
+                    ):
+                        continue
+
+                pat_obj = b.allocation.patient
+                pat_name = (getattr(pat_obj, 'pat_name', None) or '').strip() or fallback_pat_name
+                pat_room = (getattr(pat_obj, 'pat_room_no', None) or '').strip()
+                t_room = b.room.room_no if b.room else ''
+
+                assigned_therapists = [
+                    a for a in b.assignments.all()
+                    if getattr(a, 'status', '') == 'assigned' and getattr(a, 'therapist', None)
+                ]
+                assigned_nurses = [
+                    na for na in b.nurse_assignments.all()
+                    if getattr(na, 'status', '') == 'assigned' and getattr(na, 'nurse', None)
+                ]
+
+                if assigned_therapists:
+                    for asgn in assigned_therapists:
+                        th = asgn.therapist
+                        th_name = (getattr(th, 'therapist_name', '') or '').strip()
+                        th_code = (getattr(th, 'therapist_code', '') or '').strip()
+                        role_str = (getattr(asgn, 'role', '') or '').lower()
+                        is_bath = 'bath' in role_str
+                        treatment_disp = f"*{raw_tname}" if (is_bath and raw_tname and not raw_tname.startswith('*')) else raw_tname
+
+                        dedup_key = (b_date, treatment_disp.lower(), th_code.upper(), th_name.lower())
+                        if dedup_key in seen_entries:
+                            continue
+                        seen_entries.add(dedup_key)
+                        local_dates.add(b_date)
+
+                        history.append({
+                            "id": b.id,
+                            "preg_no": pat_reg_no,
+                            "pat_name": pat_name,
+                            "date": b_date.isoformat(),
+                            "admit_date": None,
+                            "treatment": treatment_disp,
+                            "therapist_name": th_name,
+                            "therapist_code": th_code,
+                            "room_no": pat_room,
+                            "t_room": t_room,
+                        })
+                elif assigned_nurses:
+                    for na in assigned_nurses:
+                        n_name = (getattr(na.nurse, 'nurse_name', '') or '').strip()
+                        n_code = (getattr(na.nurse, 'nurse_code', '') or '').strip()
+                        dedup_key = (b_date, raw_tname.lower(), n_code.upper(), n_name.lower())
+                        if dedup_key in seen_entries:
+                            continue
+                        seen_entries.add(dedup_key)
+                        local_dates.add(b_date)
+
+                        history.append({
+                            "id": b.id,
+                            "preg_no": pat_reg_no,
+                            "pat_name": pat_name,
+                            "date": b_date.isoformat(),
+                            "admit_date": None,
+                            "treatment": raw_tname,
+                            "therapist_name": n_name,
+                            "therapist_code": n_code,
+                            "room_no": pat_room,
+                            "t_room": t_room,
+                        })
+                elif raw_tname:
+                    # Include therapist-less / internal / draft-only past sessions when date isn't in Scheduling
+                    dedup_key = (b_date, raw_tname.lower(), '', '')
+                    if dedup_key not in seen_entries:
+                        seen_entries.add(dedup_key)
+                        local_dates.add(b_date)
+                        history.append({
+                            "id": b.id,
+                            "preg_no": pat_reg_no,
+                            "pat_name": pat_name,
+                            "date": b_date.isoformat(),
+                            "admit_date": None,
+                            "treatment": raw_tname,
+                            "therapist_name": "",
+                            "therapist_code": "",
+                            "room_no": pat_room,
+                            "t_room": t_room,
+                        })
+        except Exception as local_err:
+            print(f"[WARN] patient_history_api local Booking lookup failed for {pat_reg_no}: {local_err}")
+
+        # 3. Fallback: Patient.PatientHistory (for dates not already covered by live Scheduling or local Bookings)
+        covered_dates = sched_dates | local_dates
+        qs = PatientHistory.objects.filter(preg_no__in=reg_variants).order_by('-date', '-id')
+        if current_visit_date is not None:
+            qs = qs.filter(date__lt=current_visit_date)
         for row in qs:
+            if row.date and row.date in covered_dates:
+                continue
+            raw_th_name = (row.therapist_name or '').strip()
+            clean_th_name = raw_th_name.rstrip('*').strip()
+            treatment = (row.treatment or '').strip()
+            if raw_th_name.endswith('*') and treatment and not treatment.startswith('*'):
+                treatment = '*' + treatment
             history.append({
                 "id": row.id,
                 "preg_no": row.preg_no,
-                "pat_name": row.pat_name or "",
+                "pat_name": (row.pat_name or '').strip() or fallback_pat_name,
                 "date": row.date.isoformat() if row.date else None,
-                "treatment": row.treatment or "",
-                "therapist_name": row.therapist_name or "",
-                "therapist_code": row.therapist_code or "",
-                "room_no": row.room_no or "",
-                "t_room": row.t_room or "",
+                "admit_date": None,
+                "treatment": treatment,
+                "therapist_name": clean_th_name,
+                "therapist_code": (row.therapist_code or '').strip(),
+                "room_no": (row.room_no or '').strip(),
+                "t_room": (row.t_room or '').strip(),
             })
-        return JsonResponse({"history": history})
+
+        # Sort newest first
+        history.sort(key=lambda item: item.get('date') or '', reverse=True)
+
+        previous_doa_display = ""
+        if admit_dates_found:
+            latest_past_admit = max(admit_dates_found)
+            previous_doa_display = latest_past_admit.strftime('%d/%m/%Y')
+
+        return JsonResponse({
+            "history": history,
+            "previous_doa": previous_doa_display,
+        })
     except Exception as e:
         print(f"[ERROR] patient_history_api failed for {pat_reg_no}: {e}")
         import traceback
