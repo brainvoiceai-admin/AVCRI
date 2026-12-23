@@ -215,10 +215,13 @@ def _can_fallback_outside_preferred_pool(
         # Genuinely on leave / deputed / omitted / inactive on-call -> fallback allowed for this slot
         if avail_ctx.is_on_leave(t):
             continue
+        # Mapped to a different shift that excludes this slot (e.g. morning-shift therapist at 2:30 PM) -> cannot work this slot
+        if avail_ctx.is_shift_blocked(t):
+            continue
         # If only bathing slots remain and this therapist cannot bathe, they can't fulfill the role
         if only_bathing_slots_left and not getattr(t, 'is_bathing_therapist', False):
             continue
-        # Therapist is active, eligible, and NOT on leave (e.g. booked/capped/shift-blocked) -> block fallback
+        # Therapist is active, eligible, and NOT on leave/off-shift (e.g. booked/capped) -> block fallback
         return False
 
     return True
@@ -677,9 +680,14 @@ def allocate_therapists(
                             grade_score = 1
                             break
 
-            bath_score = 0 if (needs_bathing and getattr(t, 'is_bathing_therapist', False)) else 1
+            bath_allocated_now = sum(1 for a in allocated if getattr(a, 'is_bathing_therapist', False))
+            bath_still_needed_ht = max(0, num_bathing_needed - bath_allocated_now)
+            bath_score = 0 if (bath_still_needed_ht > 0 and getattr(t, 'is_bathing_therapist', False)) else 1
             pref_score = 0 if (preferred_preference_codes and t.therapist_code in preferred_preference_codes) else 1
-            candidates.append((pref_score, grade_score, bath_score, category_sessions, total_sessions, getattr(t, 'id', 0), t))
+            if bath_still_needed_ht > 0:
+                candidates.append((pref_score, bath_score, grade_score, category_sessions, total_sessions, getattr(t, 'id', 0), t))
+            else:
+                candidates.append((pref_score, grade_score, bath_score, category_sessions, total_sessions, getattr(t, 'id', 0), t))
 
         if not candidates:
             return None
@@ -698,10 +706,13 @@ def allocate_therapists(
                 from Sheduling.preferred_therapist_service import pick_bathing_therapists_from_roster
 
                 picker_kwargs = dict(
-                    count=num_bathing_needed,
+                    count=bath_slots_remaining,
                     is_vip=(is_vip or has_preferred_pool) and config.allow_vip_displacement,
                     exclude_therapist_codes=_get_vip_displacement_exclusions(),
                     patient_id=patient_id,
+                    desired_gender=desired_gender,
+                    skip_codes=exclusion_set,
+                    exclude_therapist_ids=same_patient_booked_ids,
                 )
                 if config.pass_therapy_name_to_bathing_picker:
                     picker_kwargs['therapy_name'] = avail_ctx.th_code_req or avail_ctx.th_name_req
@@ -992,26 +1003,39 @@ def allocate_therapists(
                 ht = _pick_helping_therapist()
                 if ht:
                     continuity_codes = set(last_therapists or [])
+                    current_bath_cnt = sum(1 for a in allocated if getattr(a, 'is_bathing_therapist', False))
+                    ht_is_bath = bool(getattr(ht, 'is_bathing_therapist', False))
+
+                    def _safe_to_replace(cand_t):
+                        if num_bathing_needed > 0 and getattr(cand_t, 'is_bathing_therapist', False) and not ht_is_bath:
+                            return (current_bath_cnt - 1) >= num_bathing_needed
+                        return True
+
                     replaced = False
                     for idx in range(len(allocated) - 1, -1, -1):
                         cand = allocated[idx]
                         cand_code = getattr(cand, 'therapist_code', None)
-                        if cand_code not in continuity_codes:
+                        if cand_code not in continuity_codes and _safe_to_replace(cand):
                             allocated[idx] = ht
                             replaced = True
                             break
-                    if not replaced and len(allocated) > 0:
-                        allocated[-1] = ht
-                    _log_helping_therapist_allocation(
-                        enabled=config.create_audit_logs,
-                        patient_id=patient_id,
-                        therapist=ht,
-                        date=date,
-                        time_slot=time_slot,
-                        therapy_requirements=therapy_requirements,
-                        reason_for_fallback="Guarantee Helping Therapist inclusion on reschedule",
-                        shortage_condition=f"Replaced regular therapist with Helping Therapist {ht.therapist_code} on {date} slot {time_slot}",
-                    )
+                    if not replaced:
+                        for idx in range(len(allocated) - 1, -1, -1):
+                            if _safe_to_replace(allocated[idx]):
+                                allocated[idx] = ht
+                                replaced = True
+                                break
+                    if replaced:
+                        _log_helping_therapist_allocation(
+                            enabled=config.create_audit_logs,
+                            patient_id=patient_id,
+                            therapist=ht,
+                            date=date,
+                            time_slot=time_slot,
+                            therapy_requirements=therapy_requirements,
+                            reason_for_fallback="Guarantee Helping Therapist inclusion on reschedule",
+                            shortage_condition=f"Replaced regular therapist with Helping Therapist {ht.therapist_code} on {date} slot {time_slot}",
+                        )
     else:
         # Scheduling mode: helping therapist fallback only on shortage
         shortage = total_required - len(allocated)

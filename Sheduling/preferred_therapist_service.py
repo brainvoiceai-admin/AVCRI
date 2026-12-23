@@ -562,6 +562,9 @@ def pick_bathing_therapists_from_roster(
     exclude_therapist_codes=None,
     therapy_name=None,
     patient_id=None,
+    desired_gender=None,
+    skip_codes=None,
+    exclude_therapist_ids=None,
 ):
     """
     Pick up to `count` bathing therapists from the patient's preferred roster in strict priority order:
@@ -579,6 +582,15 @@ def pick_bathing_therapists_from_roster(
     primary_code = str(roster_info.get('primary_bathing_code') or '').strip()
     secondary_code = str(roster_info.get('secondary_bathing_code') or '').strip()
     unpref_set = {str(c).strip() for c in (roster_info.get('unpreferred_codes_set') or set()) if str(c).strip()}
+    skip_set = {str(c).strip() for c in (skip_codes or []) if str(c).strip()}
+    excl_ids = {tid for tid in (exclude_therapist_ids or []) if tid is not None}
+    norm_gender = str(desired_gender or '').strip().lower()
+    if norm_gender.startswith('f'):
+        norm_gender = 'female'
+    elif norm_gender.startswith('m'):
+        norm_gender = 'male'
+    else:
+        norm_gender = ''
     roster_codes_list = [str(c).strip() for c in (roster_info.get('therapist_codes') or []) if str(c).strip()]
 
     curr_excl = set()
@@ -609,23 +621,32 @@ def pick_bathing_therapists_from_roster(
     for code, role, require_bathing_flag in candidates:
         if len(picked) >= desired_count:
             break
-        if code in unpref_set:
+        if code in unpref_set or code in skip_set:
             continue
         qs = TherapistMaster.objects.filter(therapist_code=code, is_active=True)
         if require_bathing_flag:
             qs = qs.filter(is_bathing_therapist=True)
         cand = qs.first()
-        if not cand or cand.id in picked_ids:
+        if not cand or cand.id in picked_ids or cand.id in excl_ids:
             continue
+        if norm_gender:
+            t_gen = str(getattr(cand, 'therapist_gender', '') or '').strip().lower()
+            if t_gen and not t_gen.startswith(norm_gender[0]):
+                continue
         if therapy_name and is_therapist_omitted_for_treatment(cand, therapy_name):
             continue
         bath_max_sessions = None if is_vip else 6
         if is_vip and slot and not is_therapist_available(
             cand, target_date, slot, exclude_booking_id, exclude_visit_id, therapy_name=therapy_name, max_sessions=bath_max_sessions
         ):
-            displace_non_vip_therapist_for_slot(
-                cand, target_date, slot, exclude_therapist_codes=curr_excl, vip_patient=patient_id
-            )
+            # Only attempt displacement when therapist is genuinely working (not on leave/deputed/shift-blocked)
+            if is_therapist_available(
+                cand, target_date, slot=None, exclude_booking_id=exclude_booking_id, exclude_visit_id=exclude_visit_id,
+                therapy_name=therapy_name, max_sessions=None,
+            ):
+                displace_non_vip_therapist_for_slot(
+                    cand, target_date, slot, exclude_therapist_codes=curr_excl, vip_patient=patient_id
+                )
         if is_therapist_available(
             cand, target_date, slot, exclude_booking_id, exclude_visit_id, therapy_name=therapy_name, max_sessions=bath_max_sessions
         ):
@@ -633,6 +654,99 @@ def pick_bathing_therapists_from_roster(
             picked_ids.add(cand.id)
 
     return picked
+
+
+def can_acquire_roster_therapist(
+    therapist_code,
+    target_date,
+    slot,
+    therapy_name=None,
+    desired_gender=None,
+    max_sessions=6,
+    exclude_visit_id=None,
+):
+    """
+    Return True if `therapist_code` is either directly available at `(target_date, slot)`
+    or can be preempted from a non-VIP, non-preferred-roster booking at that slot.
+    """
+    if not therapist_code:
+        return False
+    code_str = str(therapist_code).strip()
+    cand = TherapistMaster.objects.filter(therapist_code=code_str, is_active=True).first()
+    if not cand:
+        return False
+    if desired_gender:
+        norm_g = str(desired_gender).strip().lower()
+        t_gen = str(getattr(cand, 'therapist_gender', '') or '').strip().lower()
+        if norm_g and t_gen and not t_gen.startswith(norm_g[0]):
+            return False
+    # Check non-slot availability (weekly off, emergency leave, deputation, omission)
+    if not is_therapist_available(
+        cand, target_date, slot=None, exclude_visit_id=exclude_visit_id, therapy_name=therapy_name, max_sessions=None
+    ):
+        return False
+    # Directly available?
+    if is_therapist_available(
+        cand, target_date, slot=slot, exclude_visit_id=exclude_visit_id, therapy_name=therapy_name, max_sessions=max_sessions
+    ):
+        return True
+    # Check shift eligibility at slot
+    if slot:
+        try:
+            from allocation_engine.core.primitives.shift_utils import (
+                _shift_enforcement_enabled,
+                _shift_eligibility_sets_for_slot,
+            )
+            if _shift_enforcement_enabled():
+                mapped_ids, eligible_ids = _shift_eligibility_sets_for_slot(slot)
+                if cand.id in mapped_ids and cand.id not in eligible_ids:
+                    return False
+        except Exception:
+            pass
+        try:
+            from allocation_engine.core.allocators.therapist_availability import is_therapist_reserved_for_vip
+            if is_therapist_reserved_for_vip(cand, target_date, slot):
+                return False
+        except Exception:
+            pass
+        from Sheduling.vip_service import is_patient_vip
+        conf_qs = TherapistBooking.objects.filter(
+            therapist=cand, date=target_date, time_slot=slot, status='BOOKED'
+        )
+        if exclude_visit_id:
+            vid = exclude_visit_id.id if hasattr(exclude_visit_id, 'id') else exclude_visit_id
+            conf_qs = conf_qs.exclude(visit_id=vid)
+        conf_list = list(conf_qs.select_related('visit', 'visit__patient'))
+        if conf_list:
+            for c_tb in conf_list:
+                c_pat = getattr(getattr(c_tb, 'visit', None), 'patient', None)
+                if is_patient_vip(c_pat) or is_patient_vip(c_tb.patient_id):
+                    return False
+                c_roster = get_active_preferred_roster(c_pat or c_tb.patient_id)
+                if c_roster and code_str in c_roster.get('therapist_codes_set', set()):
+                    return False
+            # Displacing 1 slot reduces daily count by 1
+            if max_sessions is not None:
+                sess_qs = TherapistBooking.objects.filter(
+                    therapist=cand, date=target_date, status='BOOKED'
+                )
+                if exclude_visit_id:
+                    vid = exclude_visit_id.id if hasattr(exclude_visit_id, 'id') else exclude_visit_id
+                    sess_qs = sess_qs.exclude(visit_id=vid)
+                if sess_qs.count() - len(conf_list) >= max_sessions:
+                    return False
+            return True
+    # Not booked at slot -> check daily session cap
+    if max_sessions is not None:
+        sess_qs = TherapistBooking.objects.filter(
+            therapist=cand, date=target_date, status='BOOKED'
+        )
+        if exclude_visit_id:
+            vid = exclude_visit_id.id if hasattr(exclude_visit_id, 'id') else exclude_visit_id
+            sess_qs = sess_qs.exclude(visit_id=vid)
+        if sess_qs.count() >= max_sessions:
+            return False
+    return True
 
 
 def pick_bathing_therapist_from_roster(roster_info, target_date, slot=None, exclude_booking_id=None, exclude_visit_id=None, is_vip=False, exclude_therapist_codes=None, therapy_name=None, patient_id=None):
@@ -1782,7 +1896,94 @@ def _auto_reschedule_displaced_booking(
         active_ids.discard(conf_booking.pk)
 
 
-def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, exclude_therapist_codes=None, vip_patient=None):
+def can_displace_therapist_for_slot(therapist_obj, target_date, slot_obj, caller_priority_ranks=None):
+    """
+    Read-only check (zero DB writes) for whether therapist_obj can be displaced
+    from an existing booking at (target_date, slot_obj) for a higher-priority caller.
+    """
+    from Patient.models import TherapistBooking
+    from Sheduling.models import Booking
+    from masters.models import TherapistMaster, SlotMaster
+    from Sheduling.vip_service import is_patient_vip
+    from allocation_engine.core.allocators.prioritization import (
+        get_patient_category_priority,
+        get_patient_priority_ranks,
+    )
+
+    if isinstance(therapist_obj, str):
+        therapist_master = TherapistMaster.objects.filter(therapist_code=therapist_obj, is_active=True).first()
+    elif hasattr(therapist_obj, 'therapist_code'):
+        therapist_master = TherapistMaster.objects.filter(therapist_code=therapist_obj.therapist_code).first() or therapist_obj
+    else:
+        therapist_master = therapist_obj
+    if not therapist_master:
+        return False
+
+    slot_master = None
+    if isinstance(slot_obj, SlotMaster):
+        slot_master = slot_obj
+    elif isinstance(slot_obj, int):
+        slot_master = SlotMaster.objects.filter(pk=slot_obj).first() or SlotMaster.objects.filter(slot_number=slot_obj).first()
+    elif isinstance(slot_obj, str):
+        slot_master = SlotMaster.objects.filter(slot_name=slot_obj).first()
+    if not slot_master:
+        slot_master = slot_obj
+
+    tb_qs = TherapistBooking.objects.filter(
+        therapist=therapist_master,
+        date=target_date,
+        time_slot=slot_master,
+        status='BOOKED',
+    ).select_related('visit', 'visit__patient')
+
+    active_conflicts = []
+    for tb_row in tb_qs:
+        if tb_row.visit and getattr(tb_row.visit, 'status', None) == 'cancelled':
+            continue
+        if tb_row.visit:
+            has_active_bk = Booking.objects.filter(
+                allocation=tb_row.visit,
+                date=target_date,
+                timeslot=slot_master,
+            ).exclude(status__in=['cancelled', 'failed']).exists()
+            if not has_active_bk and Booking.objects.filter(allocation=tb_row.visit, date=target_date).exists():
+                continue
+        active_conflicts.append(tb_row)
+
+    if not active_conflicts:
+        return True
+
+    conflict_tb = active_conflicts[0]
+    conf_pat = getattr(getattr(conflict_tb, 'visit', None), 'patient', None)
+    if not conf_pat and conflict_tb.patient_id:
+        from Sheduling.models import PatientSnapshot
+        conf_pat = PatientSnapshot.objects.filter(pat_reg_no=str(conflict_tb.patient_id)).first()
+        if not conf_pat and str(conflict_tb.patient_id).isdigit():
+            conf_pat = PatientSnapshot.objects.filter(id=int(conflict_tb.patient_id)).first()
+
+    conf_is_vip = bool(is_patient_vip(conf_pat) or is_patient_vip(conflict_tb.patient_id))
+    conf_roster = get_active_preferred_roster(conf_pat or conflict_tb.patient_id)
+    conf_has_this_pref = bool(conf_roster and therapist_master.therapist_code in conf_roster.get('therapist_codes_set', set()))
+
+    if caller_priority_ranks is None:
+        if conf_is_vip or conf_has_this_pref:
+            return False
+        return True
+
+    conf_alloc = getattr(conflict_tb, 'visit', None)
+    conf_cat = get_patient_category_priority(conf_pat, allocation=conf_alloc)
+    conf_ranks = get_patient_priority_ranks(
+        conf_cat,
+        has_preferred=bool(conf_roster and conf_roster.get('therapist_codes_set')),
+        is_vip=conf_is_vip,
+        allocation=conf_alloc,
+    )
+    if conf_has_this_pref and caller_priority_ranks[0] >= conf_ranks[0]:
+        return False
+    return tuple(caller_priority_ranks) < tuple(conf_ranks)
+
+
+def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, exclude_therapist_codes=None, vip_patient=None, caller_priority_ranks=None):
     """
     If therapist_obj is booked by a non-VIP patient at target_date + slot_obj:
     Displace the therapist from the non-VIP booking and assign an alternative available therapist
@@ -1840,7 +2041,6 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
             if not has_active_bk and Booking.objects.filter(
                 allocation=tb_row.visit,
                 date=target_date,
-                timeslot=slot_master,
             ).exists():
                 tb_row.delete()
                 continue
@@ -1859,14 +2059,34 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
         if not conf_pat and str(conflict_tb.patient_id).isdigit():
             conf_pat = PatientSnapshot.objects.filter(id=int(conflict_tb.patient_id)).first()
 
-    if is_patient_vip(conf_pat) or is_patient_vip(conflict_tb.patient_id):
-        # Conflicting patient is also VIP, cannot displace
-        return False
-
+    conf_is_vip = bool(is_patient_vip(conf_pat) or is_patient_vip(conflict_tb.patient_id))
     conf_roster = get_active_preferred_roster(conf_pat or conflict_tb.patient_id)
-    if conf_roster and therapist_master.therapist_code in conf_roster.get('therapist_codes_set', set()):
-        # Conflicting patient holds this therapist in their own preferred roster, cannot displace
-        return False
+    conf_has_this_pref = bool(conf_roster and therapist_master.therapist_code in conf_roster.get('therapist_codes_set', set()))
+
+    if caller_priority_ranks is not None:
+        from allocation_engine.core.allocators.prioritization import (
+            get_patient_category_priority,
+            get_patient_priority_ranks,
+        )
+        conf_alloc = getattr(conflict_tb, 'visit', None)
+        conf_cat = get_patient_category_priority(conf_pat, allocation=conf_alloc)
+        conf_ranks = get_patient_priority_ranks(
+            conf_cat,
+            has_preferred=bool(conf_roster and conf_roster.get('therapist_codes_set')),
+            is_vip=conf_is_vip,
+            allocation=conf_alloc,
+        )
+        if conf_has_this_pref and caller_priority_ranks[0] >= conf_ranks[0]:
+            return False
+        if tuple(caller_priority_ranks) >= tuple(conf_ranks):
+            return False
+    else:
+        if conf_is_vip:
+            # Conflicting patient is also VIP, cannot displace
+            return False
+        if conf_has_this_pref:
+            # Conflicting patient holds this therapist in their own preferred roster, cannot displace
+            return False
 
     from django.db.models import Q
 
@@ -1916,11 +2136,24 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
 
     if conf_booking:
         other_ba_codes = BookingAssignment.objects.filter(
-            booking=conf_booking
+            booking=conf_booking,
+            status='assigned',
         ).exclude(
             therapist__therapist_code=therapist_master.therapist_code
         ).values_list('therapist__therapist_code', flat=True)
         excl_set.update(str(c).strip() for c in other_ba_codes if c)
+
+    # Also avoid assigning an unpreferred therapist to the displaced patient
+    if conf_pat or conflict_tb.patient_id:
+        try:
+            from Sheduling.preference_views import get_active_patient_therapist_preferences
+            _, conf_unpref = get_active_patient_therapist_preferences(conf_pat or conflict_tb.patient_id)
+            if conf_unpref:
+                excl_set.update(str(c).strip() for c in conf_unpref if c)
+        except Exception:
+            pass
+        if conf_roster and conf_roster.get('unpreferred_codes_set'):
+            excl_set.update(str(c).strip() for c in conf_roster['unpreferred_codes_set'] if c)
 
     old_therapy_name = conflict_tb.therapy_name
     old_patient_id = conflict_tb.patient_id
@@ -1928,36 +2161,48 @@ def displace_non_vip_therapist_for_slot(therapist_obj, target_date, slot_obj, ex
     old_therapy = getattr(conflict_tb, 'therapy', None)
     treatment_for_check = old_therapy or old_therapy_name
 
-    replacement = None
-    # 1. Primary candidate search among regular active therapists
-    candidates = TherapistMaster.objects.filter(
-        is_active=True,
-        is_helping_therapist=False,
-        therapist_gender__iexact=t_gender
-    ).exclude(therapist_code__in=excl_set)
-    if is_bath:
-        candidates = candidates.filter(is_bathing_therapist=True)
+    def _find_replacement_with_cap(cap):
+        # 1. Regular active therapists (prefer bathing-qualified when is_bath)
+        if is_bath:
+            for cand in TherapistMaster.objects.filter(
+                is_active=True,
+                is_helping_therapist=False,
+                is_bathing_therapist=True,
+                therapist_gender__iexact=t_gender
+            ).exclude(therapist_code__in=excl_set):
+                if cand.id != therapist_master.id and str(cand.therapist_code).strip() not in excl_set and is_therapist_available(cand, target_date, slot_master, therapy_name=treatment_for_check, max_sessions=cap):
+                    return cand
 
-    for cand in candidates:
-        if cand.id == therapist_master.id or str(cand.therapist_code).strip() in excl_set:
-            continue
-        if is_therapist_available(cand, target_date, slot_master, therapy_name=treatment_for_check):
-            replacement = cand
-            break
+        # 2. Any regular active therapist of same gender
+        for cand in TherapistMaster.objects.filter(
+            is_active=True,
+            is_helping_therapist=False,
+            therapist_gender__iexact=t_gender
+        ).exclude(therapist_code__in=excl_set):
+            if cand.id != therapist_master.id and str(cand.therapist_code).strip() not in excl_set and is_therapist_available(cand, target_date, slot_master, therapy_name=treatment_for_check, max_sessions=cap):
+                return cand
 
-    # 2. If no replacement found with bath requirement, try any active therapist of same gender
-    if not replacement:
-        for cand in TherapistMaster.objects.filter(is_active=True, is_helping_therapist=False, therapist_gender__iexact=t_gender).exclude(therapist_code__in=excl_set):
-            if cand.id != therapist_master.id and str(cand.therapist_code).strip() not in excl_set and is_therapist_available(cand, target_date, slot_master, therapy_name=treatment_for_check):
-                replacement = cand
-                break
+        # 3. Helping Therapists (prefer bathing-qualified when is_bath)
+        if is_bath:
+            for cand in TherapistMaster.objects.filter(
+                is_active=True,
+                is_helping_therapist=True,
+                is_bathing_therapist=True,
+                therapist_gender__iexact=t_gender
+            ).exclude(therapist_code__in=excl_set):
+                if cand.id != therapist_master.id and str(cand.therapist_code).strip() not in excl_set and is_therapist_available(cand, target_date, slot_master, therapy_name=treatment_for_check, max_sessions=cap):
+                    return cand
 
-    # 3. If still no regular therapist found, try Helping Therapists
-    if not replacement:
-        for cand in TherapistMaster.objects.filter(is_active=True, is_helping_therapist=True, therapist_gender__iexact=t_gender).exclude(therapist_code__in=excl_set):
-            if cand.id != therapist_master.id and str(cand.therapist_code).strip() not in excl_set and is_therapist_available(cand, target_date, slot_master, therapy_name=treatment_for_check):
-                replacement = cand
-                break
+        for cand in TherapistMaster.objects.filter(
+            is_active=True,
+            is_helping_therapist=True,
+            therapist_gender__iexact=t_gender
+        ).exclude(therapist_code__in=excl_set):
+            if cand.id != therapist_master.id and str(cand.therapist_code).strip() not in excl_set and is_therapist_available(cand, target_date, slot_master, therapy_name=treatment_for_check, max_sessions=cap):
+                return cand
+        return None
+
+    replacement = _find_replacement_with_cap(5) or _find_replacement_with_cap(6)
 
     was_draft_booking = bool(conf_booking and conf_booking.status == 'draft')
     before_slot = getattr(conf_booking, 'timeslot', None) or slot_master
@@ -2291,13 +2536,23 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
         # Check if currently assigned codes already match the preferred roster perfectly
         already_optimal = False
         if len(current_codes) >= needed_total and set(current_codes).issubset(set(roster_codes)) and not set(current_codes).intersection(unpref_set):
-            # Check bathing therapist optimality: if primary is available, is primary assigned?
             if not needs_bathing:
                 already_optimal = True
-            elif primary_code in current_bath_codes and len(current_bath_codes) >= req_bath_cnt:
-                already_optimal = True
-            elif not is_therapist_available(primary_code, b_date, slot, max_sessions=max_sess) and secondary_code in current_bath_codes and len(current_bath_codes) >= req_bath_cnt:
-                already_optimal = True
+            elif len(current_bath_codes) >= req_bath_cnt:
+                # Verify all acquirable designated bathing therapists (Primary, and Secondary if req_bath_cnt >= 2)
+                # are already assigned as bathing therapists — including ones currently held by non-VIP patients!
+                expected_designated = [
+                    c for c in (primary_code, secondary_code)
+                    if c and c not in unpref_set and can_acquire_roster_therapist(
+                        c, b_date, slot,
+                        therapy_name=therapy_name,
+                        desired_gender=desired_gender,
+                        max_sessions=max_sess,
+                        exclude_visit_id=allocation.id,
+                    )
+                ][:req_bath_cnt]
+                if set(expected_designated).issubset(set(current_bath_codes)):
+                    already_optimal = True
 
         if already_optimal:
             continue
@@ -2324,6 +2579,8 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
                 is_vip=True,
                 exclude_therapist_codes=list(roster_codes),
                 therapy_name=therapy_name,
+                patient_id=reg_str,
+                desired_gender=desired_gender,
             )
             for b_cand, _ in picked_bath_list:
                 if len(allocated_therapists) >= needed_total:
@@ -2455,11 +2712,12 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
             allocated_therapists = [t for t in allocated_therapists if not is_therapist_omitted_for_treatment(t, therapy_name)]
 
         if len(allocated_therapists) >= needed_total:
-            if not allocated_bathing_set and needs_bathing:
+            if needs_bathing and len(allocated_bathing_set) < req_bath_cnt:
                 selected_bath = select_bathing_therapists_from_assigned(
                     allocated_therapists,
                     num_bathing_required=req_bath_cnt,
                     preferred_roster_info=pref_roster,
+                    primary_bathing=next(iter(allocated_bathing_set), None) if allocated_bathing_set else None,
                 )
                 allocated_bathing_set = set(selected_bath)
 
@@ -2532,10 +2790,25 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
                 reassigned_count += 1
                 continue
         else:
-            if other_vip_conflict_exists and is_vip_booking:
-                booking.status = 'failed'
-                booking.failure_reason = 'Preferred therapist is assigned to another VIP patient at this slot. Change slot to reschedule.'
-                booking.save(update_fields=['status', 'failure_reason'])
+            if other_vip_conflict_exists:
+                from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
+                vip_msg = 'Preferred therapist is assigned to another VIP patient at this slot. Change slot to reschedule.'
+                cleanup_failed_booking_resources(booking, failure_reason=vip_msg)
+                if not is_vip_booking and (has_run_for_date or existing_tbs or booking.status in ('scheduled', 'failed')):
+                    try:
+                        from allocation_engine.rescheduling.visit_rescheduler import expand_therapies_for_visit
+                        resched_tasks = expand_therapies_for_visit(allocation.id, b_date, create_bookings=True)
+                        booking.refresh_from_db()
+                        moved_to_alt_slot = bool(booking.timeslot_id and booking.timeslot_id != slot.id)
+                        if moved_to_alt_slot and isinstance(resched_tasks, list) and any(t.get('status') == 'BOOKED' for t in resched_tasks):
+                            booking.status = 'scheduled'
+                            booking.failure_reason = ''
+                            booking.save(update_fields=['status', 'failure_reason'])
+                        else:
+                            cleanup_failed_booking_resources(booking, failure_reason=vip_msg)
+                    except Exception as resched_err:
+                        print(f"[WARN] Reschedule fallback failed for booking {booking.pk}: {resched_err}")
+                        cleanup_failed_booking_resources(booking, failure_reason=vip_msg)
             elif has_run_for_date or existing_tbs or booking.status in ('scheduled', 'failed'):
                 from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
                 cleanup_failed_booking_resources(booking, failure_reason="insufficient_therapists_available")

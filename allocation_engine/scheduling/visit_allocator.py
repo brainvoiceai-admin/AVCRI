@@ -100,7 +100,7 @@ def create_therapist_booking_safe(therapist, date, time_slot, therapy_name, pati
     )
 
 
-def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None, therapy_code=None, excluded_rooms=None):
+def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, patient_id=None, patient_staying_room=None, patient=None, is_wheelchair=False, booking_id=None, therapy_code=None, excluded_rooms=None, allow_room_displacement=False, create_bookings=True):
     return _allocate_treatment_room_core(
         date=date,
         time_slot=time_slot,
@@ -109,10 +109,12 @@ def allocate_treatment_room(date, time_slot, last_room=None, therapy_name=None, 
         patient_id=patient_id,
         patient_staying_room=patient_staying_room,
         patient=patient,
-        booking_id=booking_id,
         is_wheelchair=is_wheelchair,
+        booking_id=booking_id,
         therapy_code=therapy_code,
         excluded_rooms=excluded_rooms,
+        allow_room_displacement=allow_room_displacement,
+        create_bookings=create_bookings,
         config=SCHEDULING_ROOM_CONFIG,
     )
 
@@ -594,14 +596,91 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         is_hard = is_hard_treatment(allocation, therapy_name=therapy_name, therapy_code=getattr(allocation, 'therapy_code', None))
         if is_hard:
             slot_session = get_slot_session(query_slot or canonical_slot)
-            if slot_session and patient_id and patient_has_hard_treatment_in_session(
-                patient_id=patient_id,
-                target_date=target_date,
-                session=slot_session,
-                exclude_booking_id=booking_id,
-                exclude_allocation_id=therapy_allocation_id,
-                in_memory_tasks=tasks
-            ):
+            has_hard_conflict = bool(
+                slot_session and patient_id and patient_has_hard_treatment_in_session(
+                    patient_id=patient_id,
+                    target_date=target_date,
+                    session=slot_session,
+                    exclude_booking_id=booking_id,
+                    exclude_allocation_id=therapy_allocation_id,
+                    in_memory_tasks=tasks
+                )
+            )
+            if has_hard_conflict and create_bookings:
+                try:
+                    from allocation_engine.core.allocators.prioritization import (
+                        get_patient_category_priority,
+                        get_patient_priority_ranks,
+                        has_patient_preferred_therapist,
+                    )
+                    from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
+                    from Sheduling.vip_service import is_patient_vip
+
+                    caller_pat = getattr(allocation, 'patient', None)
+                    caller_vip = bool(is_patient_vip(caller_pat) or getattr(booking, 'is_vip', False) or getattr(allocation, 'is_vip', False))
+                    caller_has_pref = has_patient_preferred_therapist(caller_pat, pid_hint=patient_id)
+                    caller_cat = get_patient_category_priority(caller_pat, allocation=allocation, bookings=[booking])
+                    caller_ranks = get_patient_priority_ranks(
+                        caller_cat,
+                        has_preferred=caller_has_pref,
+                        is_vip=caller_vip,
+                        allocation=allocation,
+                        bookings=[booking],
+                    )
+                    pat_reg_no = getattr(caller_pat, 'pat_reg_no', None) if caller_pat else None
+                    occ_qs = Booking.objects.filter(
+                        date=target_date,
+                        status__in=['scheduled', 'allocated', 'BOOKED'],
+                    ).exclude(allocation__status='cancelled').exclude(pk=booking_id).exclude(allocation_id=therapy_allocation_id)
+                    if pat_reg_no:
+                        occ_qs = occ_qs.filter(allocation__patient__pat_reg_no=pat_reg_no)
+                    else:
+                        occ_qs = occ_qs.filter(allocation__patient_id=patient_id)
+                    occ_hard_bks = []
+                    can_displace_all = True
+                    for occ_bk in occ_qs.select_related('allocation', 'allocation__patient', 'timeslot'):
+                        occ_alloc = occ_bk.allocation
+                        if not occ_alloc:
+                            continue
+                        occ_sess = get_slot_session(occ_bk.timeslot or getattr(occ_alloc, 'timeslot', None))
+                        if occ_sess != slot_session:
+                            continue
+                        occ_th_name = occ_bk.snapshot_therapy_name or occ_alloc.therapy_name
+                        occ_th_code = getattr(occ_alloc, 'therapy_code', None)
+                        if not is_hard_treatment(occ_alloc, therapy_name=occ_th_name, therapy_code=occ_th_code):
+                            continue
+                        occ_pat = getattr(occ_alloc, 'patient', None)
+                        occ_vip = bool(is_patient_vip(occ_pat) or getattr(occ_bk, 'is_vip', False) or getattr(occ_alloc, 'is_vip', False))
+                        occ_has_pref = has_patient_preferred_therapist(occ_pat)
+                        occ_cat = get_patient_category_priority(occ_pat, allocation=occ_alloc, bookings=[occ_bk])
+                        occ_ranks = get_patient_priority_ranks(
+                            occ_cat,
+                            has_preferred=occ_has_pref,
+                            is_vip=occ_vip,
+                            allocation=occ_alloc,
+                            bookings=[occ_bk],
+                        )
+                        if tuple(caller_ranks) < tuple(occ_ranks):
+                            occ_hard_bks.append(occ_bk)
+                        else:
+                            can_displace_all = False
+                            break
+                    if can_displace_all and occ_hard_bks:
+                        for occ_bk in occ_hard_bks:
+                            print(f"[HARD SESSION PRIORITY] Displacing lower-priority booking {occ_bk.pk} ({occ_bk.allocation.therapy_name}) for booking {booking_id} ({therapy_name})")
+                            cleanup_failed_booking_resources(occ_bk, failure_reason="hard_treatment_same_session_conflict")
+                        has_hard_conflict = patient_has_hard_treatment_in_session(
+                            patient_id=patient_id,
+                            target_date=target_date,
+                            session=slot_session,
+                            exclude_booking_id=booking_id,
+                            exclude_allocation_id=therapy_allocation_id,
+                            in_memory_tasks=tasks
+                        )
+                except Exception as _disp_err:
+                    print(f"[HARD SESSION PRIORITY] Displacement check error: {_disp_err}")
+
+            if has_hard_conflict:
                 reason = "hard_treatment_same_session_conflict"
                 print(f"[CONTINUITY PASS2] Booking {booking_id}: SKIPPING due to hard_treatment_same_session_conflict for patient {patient_id} in {slot_session} session on {target_date}")
                 try:
@@ -907,13 +986,29 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                         for t in assigned_continuity
                         if getattr(t, 'id', None)
                     }
+                    # Compute remaining bathing therapist count after PASS 1 (supports >=2 bathing, e.g. wheelchair)
+                    req_bath_total = int(
+                        getattr(booking, 'bathing_therapists_count', 0)
+                        or getattr(allocation, 'bathing_therapists_count', 0)
+                        or therapy_req.get('bathing_therapists_count', 0)
+                        or (1 if needs_bath_flag else 0)
+                    )
+                    pass1_bath_objs = continuity_assigned.get('bath_assigned_list')
+                    if pass1_bath_objs is None:
+                        pass1_bath_objs = [result_bath_assigned] if result_bath_assigned else []
+                    # Only keep Pass-1 bathing objects that survived displacement check
+                    kept_ids = {getattr(t, 'id', None) for t in assigned_continuity}
+                    kept_bath_count = sum(1 for bt in pass1_bath_objs if getattr(bt, 'id', None) in kept_ids)
+                    remaining_bath_needed = max(0, req_bath_total - kept_bath_count) if needs_bath_flag else 0
+                    remaining_req['bathing_therapists_count'] = remaining_bath_needed
+
                     # Allocate remaining therapists (prefer from-start who are available)
                     additional_therapists = allocate_therapists(
                         target_date,
                         allocate_slot,
                         remaining_req,
                         last_therapists=last_therapists_for_remaining,
-                        needs_bathing=needs_bath_flag and (result_bath_assigned is None),  # Only if no bathing therapist yet
+                        needs_bathing=needs_bath_flag and (remaining_bath_needed > 0),
                         patient_gender=pat_sex,
                         avoid_therapists=continuity_codes_to_avoid if continuity_codes_to_avoid else None,
                         patient_id=pat_reg_id,
@@ -1247,7 +1342,21 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     retry_req = dict(remaining_req) if 'remaining_req' in locals() else dict(therapy_req)
                     retry_last = locals().get('last_therapists_for_remaining')
                     retry_avoid = locals().get('continuity_codes_to_avoid')
-                    retry_bath = bool(needs_bath_flag and not continuity_assigned.get('bath_assigned'))
+                    retry_req_bath_total = int(
+                        getattr(booking, 'bathing_therapists_count', 0)
+                        or getattr(allocation, 'bathing_therapists_count', 0)
+                        or therapy_req.get('bathing_therapists_count', 0)
+                        or (1 if needs_bath_flag else 0)
+                    )
+                    retry_kept_ids = {getattr(t, 'id', None) for t in candidate_therapists}
+                    retry_pass1_bath = continuity_assigned.get('bath_assigned_list')
+                    if retry_pass1_bath is None:
+                        b1 = continuity_assigned.get('bath_assigned')
+                        retry_pass1_bath = [b1] if b1 else []
+                    retry_kept_bath = sum(1 for bt in retry_pass1_bath if getattr(bt, 'id', None) in retry_kept_ids)
+                    retry_remaining_bath = max(0, retry_req_bath_total - retry_kept_bath) if needs_bath_flag else 0
+                    retry_req['bathing_therapists_count'] = retry_remaining_bath
+                    retry_bath = bool(needs_bath_flag and retry_remaining_bath > 0)
                     extra_cands = allocate_therapists(
                         target_date,
                         allocate_slot,
@@ -1568,10 +1677,22 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         # For special treatments: identify a senior therapist with available senior-tag capacity
         if requires_senior_tag:
             senior_candidates = []
+            designated_bath_codes = set()
+            if preferred_roster_info and (getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0) or 0) >= 2:
+                for _bc in (preferred_roster_info.get('primary_bathing_code'), preferred_roster_info.get('secondary_bathing_code')):
+                    if _bc:
+                        designated_bath_codes.add(str(_bc).strip())
             for t in assigned_therapists:
                 grade_name = getattr(getattr(t, 'therapist_grade', None), 'name', '') if hasattr(t, 'therapist_grade') else ''
                 if 'Senior' in grade_name:
                     senior_candidates.append((t, grade_name))
+            if senior_candidates and designated_bath_codes:
+                non_designated = [
+                    (t, g) for t, g in senior_candidates
+                    if str(getattr(t, 'therapist_code', '') or '').strip() not in designated_bath_codes
+                ]
+                if non_designated:
+                    senior_candidates = non_designated
             if senior_candidates:
                 from math import inf
                 best = None
@@ -1924,6 +2045,8 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     is_wheelchair=is_wc,
                     booking_id=booking_id,
                     therapy_code=alloc_therapy_code,
+                    allow_room_displacement=True,
+                    create_bookings=create_bookings,
                 )
             except Exception:
                 room_candidate = None

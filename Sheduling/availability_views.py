@@ -6,6 +6,9 @@ from django.views.decorators.csrf import csrf_exempt
 from django.db.models import Q
 from datetime import datetime, date, timedelta, time as dt_time
 import json
+import logging
+import threading
+import time
 
 from .models import (
     TherapyAllocation, Booking, BookingItem, BookingAssignment, 
@@ -16,6 +19,38 @@ from Patient.models import TherapistBooking, RoomBooking
 from authentication.models import CustomUser
 
 MAX_DAILY_SESSIONS = 6
+
+logger = logging.getLogger(__name__)
+
+_HRMS_SYNC_STATE_LOCK = threading.Lock()
+_HRMS_SYNC_DATE_LOCKS: dict[str, threading.Lock] = {}
+_HRMS_SYNC_TIMESTAMPS: dict[str, float] = {}
+_HRMS_SYNC_TTL_SECONDS = 3.0
+
+
+def _sync_hrms_leave_for_date(target_date: date) -> None:
+    """
+    Sync approved leave records from HRMS into EmergencyLeave for target_date.
+    Uses a per-date lock and short TTL so concurrent slot requests for the same date
+    share one HRMS API call instead of firing 20+ duplicate requests.
+    Fails open on network/API errors so availability checks still work with cached DB data.
+    """
+    date_str = target_date.strftime('%Y-%m-%d')
+    with _HRMS_SYNC_STATE_LOCK:
+        date_lock = _HRMS_SYNC_DATE_LOCKS.setdefault(date_str, threading.Lock())
+
+    with date_lock:
+        now = time.monotonic()
+        last_synced = _HRMS_SYNC_TIMESTAMPS.get(date_str)
+        if last_synced is not None and (now - last_synced) < _HRMS_SYNC_TTL_SECONDS:
+            return
+        try:
+            import api
+            api.enable_django_for_scheduling()
+            api.get_employees_on_leave_and_save(target_date=date_str, save_to_db=True)
+            _HRMS_SYNC_TIMESTAMPS[date_str] = time.monotonic()
+        except Exception as exc:
+            logger.warning("HRMS leave sync failed for %s: %s", date_str, exc)
 
 
 def _normalize_gender_display(raw_gender):
@@ -163,27 +198,37 @@ def _get_inactive_patient_exclusion_sets(
     return inactive_reg_nos, inactive_alloc_ids
 
 
-def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
+def _get_active_therapist_booking_rows(target_date, therapist_ids=None):
     """
-    Inspect TherapistBooking rows on target_date (status='BOOKED') while ignoring
+    Return active TherapistBooking rows on target_date (status='BOOKED') while ignoring
     stale rows belonging to cancelled TherapyAllocations, failed/cancelled/moved Bookings,
     or inactive/discharged patients.
-    Standalone bookings (visit=None) and visits with no Booking rows on target_date
-    (for active patients) are preserved as active.
-
-    Returns:
-        (booked_in_slot_ids: set[int], daily_counts: dict[int, int])
     """
-    tb_rows = list(
+    qs = (
         TherapistBooking.objects.filter(
             date=target_date,
             status='BOOKED',
         )
         .exclude(visit__status='cancelled')
-        .values('id', 'therapist_id', 'time_slot_id', 'visit_id', 'visit__patient__pat_reg_no')
+    )
+    if therapist_ids is not None:
+        if not therapist_ids:
+            return []
+        qs = qs.filter(therapist_id__in=therapist_ids)
+
+    tb_rows = list(
+        qs.values(
+            'id',
+            'therapist_id',
+            'time_slot_id',
+            'time_slot__slot_time',
+            'time_slot__slot_name',
+            'visit_id',
+            'visit__patient__pat_reg_no',
+        )
     )
     if not tb_rows:
-        return set(), {}
+        return []
 
     visit_ids = {row['visit_id'] for row in tb_rows if row['visit_id'] is not None}
     allocs_with_bookings_on_date = set()
@@ -216,10 +261,7 @@ def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
         target_date, alloc_reg_pairs, max_cache_age=5
     )
 
-    booked_in_slot_ids = set()
-    slots_per_therapist = {}
-    target_slot_id = slot_master.pk if slot_master is not None else None
-
+    active_rows = []
     for row in tb_rows:
         vid = row['visit_id']
         ts_id = row['time_slot_id']
@@ -231,10 +273,31 @@ def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
                 if (vid, ts_id) not in active_alloc_slots and vid not in active_alloc_noslot:
                     # Stale TherapistBooking left behind by a failed/cancelled/rescheduled Booking
                     continue
-
-        tid = row['therapist_id']
-        if tid is None:
+        if row['therapist_id'] is None:
             continue
+        active_rows.append(row)
+
+    return active_rows
+
+
+def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
+    """
+    Inspect active TherapistBooking rows on target_date (status='BOOKED').
+
+    Returns:
+        (booked_in_slot_ids: set[int], daily_counts: dict[int, int])
+    """
+    active_rows = _get_active_therapist_booking_rows(target_date)
+    if not active_rows:
+        return set(), {}
+
+    booked_in_slot_ids = set()
+    slots_per_therapist = {}
+    target_slot_id = slot_master.pk if slot_master is not None else None
+
+    for row in active_rows:
+        tid = row['therapist_id']
+        ts_id = row['time_slot_id']
         if target_slot_id is not None and ts_id == target_slot_id:
             booked_in_slot_ids.add(tid)
 
@@ -243,6 +306,41 @@ def _get_active_therapist_bookings_for_date(target_date, slot_master=None):
 
     daily_counts = {tid: len(slot_keys) for tid, slot_keys in slots_per_therapist.items()}
     return booked_in_slot_ids, daily_counts
+
+
+def _get_scheduled_slots_by_therapist_for_date(target_date, therapist_ids):
+    """
+    Return {therapist_id: list[(slot_time, slot_label)]} for active scheduled bookings
+    on target_date, ordered by slot_time and deduplicated per slot.
+    """
+    active_rows = _get_active_therapist_booking_rows(target_date, therapist_ids=therapist_ids)
+    if not active_rows:
+        return {}
+
+    seen_per_therapist = {}
+    slots_by_therapist = {}
+    for row in active_rows:
+        tid = row['therapist_id']
+        ts_id = row['time_slot_id']
+        slot_time = row.get('time_slot__slot_time')
+        slot_name = row.get('time_slot__slot_name')
+        dedup_key = ts_id if ts_id is not None else f"tb:{row['id']}"
+        if dedup_key in seen_per_therapist.setdefault(tid, set()):
+            continue
+        seen_per_therapist[tid].add(dedup_key)
+
+        if slot_time is not None:
+            label = slot_time.strftime('%I:%M %p').lstrip('0')
+        elif slot_name:
+            label = str(slot_name)
+        else:
+            label = 'Scheduled Slot'
+        slots_by_therapist.setdefault(tid, []).append((slot_time, label))
+
+    for tid, items in slots_by_therapist.items():
+        items.sort(key=lambda item: (item[0] is None, item[0]))
+
+    return slots_by_therapist
 
 
 @login_required
@@ -338,6 +436,9 @@ def get_available_therapists_api(request):
                 pk__in=recurring_leave_therapist_ids
             )
             
+            # Sync latest approved leave records from HRMS before querying EmergencyLeave
+            _sync_hrms_leave_for_date(target_date)
+
             # Emergency leave check:
             # - If slot is specified: exclude only therapists on leave for that specific slot.
             # - If no slot (whole-day summary total): exclude only FULL-DAY emergency leaves;
@@ -348,28 +449,45 @@ def get_available_therapists_api(request):
                     to_date__gte=target_date
                 )
             )
-            if slot_master:
-                active_leaves = [el for el in emergency_leave_qs if el.is_slot_on_leave(target_date, slot_master)]
-            else:
-                active_leaves = [el for el in emergency_leave_qs if not _is_half_day_only_on_date(el, target_date)]
-                half_day_leaves = [el for el in emergency_leave_qs if _is_half_day_only_on_date(el, target_date)]
-                half_day_therapist_ids = {el.therapist_id for el in half_day_leaves if el.therapist_id}
-                hd_emp_codes = {el.employee_code for el in half_day_leaves if el.employee_code}
-                if hd_emp_codes:
-                    half_day_therapist_ids |= set(
-                        TherapistMaster.objects.filter(
-                            employee_code__in=hd_emp_codes,
-                            is_active=True,
-                        ).values_list('id', flat=True)
-                    )
-
-            em_therapist_ids = set(el.therapist_id for el in active_leaves if el.therapist_id)
-            em_emp_codes = set(el.employee_code for el in active_leaves if el.employee_code)
-            if em_emp_codes:
-                em_by_code = set(
-                    TherapistMaster.objects.filter(employee_code__in=em_emp_codes).values_list('id', flat=True)
+            missing_code_set = {
+                el.employee_code for el in emergency_leave_qs
+                if not el.therapist_id and el.employee_code
+            }
+            code_to_tid = {}
+            if missing_code_set:
+                code_to_tid = dict(
+                    TherapistMaster.objects.filter(
+                        employee_code__in=missing_code_set,
+                        is_active=True,
+                    ).values_list('employee_code', 'id')
                 )
-                em_therapist_ids |= em_by_code
+
+            def _el_tid(el):
+                return el.therapist_id or code_to_tid.get(el.employee_code)
+
+            if slot_master:
+                em_therapist_ids = {
+                    tid for el in emergency_leave_qs
+                    if el.is_slot_on_leave(target_date, slot_master)
+                    for tid in [_el_tid(el)] if tid
+                }
+            else:
+                sessions_by_tid = {}
+                for el in emergency_leave_qs:
+                    tid = _el_tid(el)
+                    if not tid:
+                        continue
+                    if not _is_half_day_only_on_date(el, target_date):
+                        sessions_by_tid.setdefault(tid, set()).add('Full')
+                    else:
+                        sessions_by_tid.setdefault(tid, set()).add(_get_half_day_session_label(el))
+
+                em_therapist_ids = set()
+                for tid, sess in sessions_by_tid.items():
+                    if 'Full' in sess or ('Forenoon' in sess and 'Afternoon' in sess):
+                        em_therapist_ids.add(tid)
+                    else:
+                        half_day_therapist_ids.add(tid)
 
             if em_therapist_ids:
                 available_therapists = available_therapists.exclude(pk__in=em_therapist_ids)
@@ -607,8 +725,12 @@ def get_therapists_on_leave_api(request):
                     entry['from_date'] = from_date_str
                 if to_date_str and (not entry['to_date'] or to_date_str > entry['to_date']):
                     entry['to_date'] = to_date_str
-                # Any full-day leave/week-off/deputation supersedes half-day status
+                # Any full-day leave/week-off/deputation supersedes half-day status,
+                # and Forenoon + Afternoon half-day leaves on the same date combine into full-day leave.
                 if not is_half_day:
+                    entry['is_half_day'] = False
+                    entry['half_day_session'] = None
+                elif entry['is_half_day'] and {entry['half_day_session'], half_day_session} == {'Forenoon', 'Afternoon'}:
                     entry['is_half_day'] = False
                     entry['half_day_session'] = None
 
@@ -638,6 +760,9 @@ def get_therapists_on_leave_api(request):
 
         # 2. Emergency leaves (active therapists only; flag half-day leaves explicitly)
         if include_leave:
+            # Sync latest approved leave records from HRMS before querying EmergencyLeave
+            _sync_hrms_leave_for_date(target_date)
+
             emergency_leave_query = EmergencyLeave.objects.filter(
                 from_date__lte=target_date,
                 to_date__gte=target_date,
@@ -696,13 +821,40 @@ def get_therapists_on_leave_api(request):
                     is_half_day=False,
                 )
 
+        scheduled_slots_by_therapist = (
+            _get_scheduled_slots_by_therapist_for_date(target_date, list(leaves_by_therapist.keys()))
+            if leaves_by_therapist
+            else {}
+        )
+
         leave_data = []
         for entry in leaves_by_therapist.values():
             entry.pop('_reasons', None)
+            scheduled_slots = scheduled_slots_by_therapist.get(entry['id'], [])
+            conflict_slots = []
+            if scheduled_slots:
+                if not entry['is_half_day']:
+                    conflict_slots = [label for _, label in scheduled_slots]
+                else:
+                    hd_session = (entry.get('half_day_session') or '').strip()
+                    for slot_time, label in scheduled_slots:
+                        if hd_session == 'Forenoon':
+                            if slot_time is None or EmergencyLeave.is_forenoon_slot(slot_time):
+                                conflict_slots.append(label)
+                        elif hd_session == 'Afternoon':
+                            if slot_time is None or not EmergencyLeave.is_forenoon_slot(slot_time):
+                                conflict_slots.append(label)
+                        else:
+                            conflict_slots.append(label)
+
+            entry['has_scheduled_conflict'] = bool(conflict_slots)
+            entry['scheduled_conflict_count'] = len(conflict_slots)
+            entry['scheduled_conflict_slots'] = conflict_slots
             leave_data.append(entry)
 
         full_day_count = sum(1 for item in leave_data if not item['is_half_day'])
         half_day_count = sum(1 for item in leave_data if item['is_half_day'])
+        scheduled_conflict_count = sum(1 for item in leave_data if item['has_scheduled_conflict'])
         
         return JsonResponse({
             'success': True,
@@ -710,6 +862,7 @@ def get_therapists_on_leave_api(request):
             'total_count': len(leave_data),
             'full_day_count': full_day_count,
             'half_day_count': half_day_count,
+            'scheduled_conflict_count': scheduled_conflict_count,
         })
         
     except Exception as e:

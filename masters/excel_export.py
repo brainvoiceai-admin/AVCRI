@@ -319,7 +319,7 @@ def _collect_master_rows(canonical_key):
     if canonical_key == "therapist":
         qs = (
             TherapistMaster.objects.select_related("therapist_grade", "user", "therapist_profile")
-            .prefetch_related("leaves")
+            .prefetch_related("leaves", "shift_mappings__shift")
             .all()
             .order_by("therapist_name")
         )
@@ -335,6 +335,7 @@ def _collect_master_rows(canonical_key):
             "On-Call Status",
             "Deputed",
             "Leave Days",
+            "Shift",
             "Status",
             "Username",
             "Email",
@@ -345,6 +346,14 @@ def _collect_master_rows(canonical_key):
         for t in qs:
             leaves = list(t.leaves.all())
             leave_days = ", ".join(l.leave_day_name for l in leaves) if leaves else "None"
+            active_shifts = sorted(
+                {
+                    sm.shift.shift_name
+                    for sm in t.shift_mappings.all()
+                    if sm.is_active and sm.shift and sm.shift.is_active
+                }
+            )
+            shift_str = ", ".join(active_shifts) if active_shifts else "None"
             rows.append([
                 t.therapist_code,
                 t.therapist_name,
@@ -357,6 +366,7 @@ def _collect_master_rows(canonical_key):
                 ("ON" if t.on_call_status else "OFF") if t.is_on_call else "N/A",
                 _fmt_bool(t.is_deputed),
                 leave_days,
+                shift_str,
                 _fmt_status(t.is_active),
                 t.user.username if t.user else "N/A",
                 t.user.email if t.user else "N/A",

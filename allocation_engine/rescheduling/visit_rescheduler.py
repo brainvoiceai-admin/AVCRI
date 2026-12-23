@@ -138,7 +138,7 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
             })
         return tasks
 
-    bookings_qs = Booking.objects.filter(allocation_id=therapy_allocation_id, date=target_date)
+    bookings_qs = Booking.objects.filter(allocation_id=therapy_allocation_id, date=target_date).exclude(status='cancelled')
     if not bookings_qs.exists():
         return {"error": f"No Booking rows found for allocation {therapy_allocation_id} on {target_date.isoformat()}."}
 
@@ -228,7 +228,9 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                 booking_continuity_map[booking.pk] = None
                 continue
             try:
-                continuity_result = assign_continuity_therapists_pass1(booking, alloc, target_date, locked_therapist_slots)
+                continuity_result = assign_continuity_therapists_pass1(
+                    booking, alloc, target_date, locked_therapist_slots, create_bookings=create_bookings
+                )
                 if continuity_result.get('success'):
                     booking_continuity_map[booking.pk] = continuity_result
                     print(f"[RESCHEDULE PASS1] Built continuity for booking {booking.pk}: {len(continuity_result.get('assigned_therapists', []))} therapists")
@@ -478,6 +480,28 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
             print(f"[SLOT RESTRICTION] Skipping preferred slot attempt (reason={reason}). Will try alternate slots where applicable.")
         else:
             task, success, reason = attempt_allocate_slot(allocation, booking, target_date, canonical_pref, therapy_req, needs_room_flag, needs_bath_flag, used_slots, create_bookings, patient_id, last_allocation, AllocationAttempt, allow_helping_fallback=allow_helping_fallback)
+            # If preferred/registered slot failed WITH continuity (e.g. Pass 1 locked a non-bathing
+            # or mismatched continuity therapist), retry the same slot WITHOUT continuity so it matches
+            # reschedule_options_api Tier-2 preview behavior.
+            if not success and (last_therapists_from_continuity or continuity_assigned):
+                if create_bookings:
+                    try:
+                        TherapistBooking.objects.filter(
+                            visit=allocation,
+                            date=target_date,
+                            status='BOOKED',
+                        ).delete()
+                    except Exception:
+                        pass
+                last_allocation_no_cont = {'therapists': [], 'continuity_assigned': {}, 'history_checked': True}
+                task_nc, success_nc, reason_nc = attempt_allocate_slot(
+                    allocation, booking, target_date, canonical_pref, therapy_req,
+                    needs_room_flag, needs_bath_flag, used_slots, create_bookings,
+                    patient_id, last_allocation_no_cont, AllocationAttempt,
+                    allow_helping_fallback=allow_helping_fallback,
+                )
+                if success_nc:
+                    task, success, reason = task_nc, success_nc, reason_nc
         
         if success:
             tasks.append(task)
@@ -616,6 +640,15 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                             print(f"[DEBUG Reschedule] Alternate slot {sv} WITH continuity failed: {reason2}")
                     
                     if allocated_here:
+                        if create_bookings and booking.timeslot_id:
+                            try:
+                                TherapistBooking.objects.filter(
+                                    visit=allocation,
+                                    date=target_date,
+                                    status='BOOKED',
+                                ).exclude(time_slot_id=booking.timeslot_id).delete()
+                            except Exception:
+                                pass
                         continue
                     else:
                         print(f"[DEBUG Reschedule] [FAIL] All alternate slots WITH continuity failed. Trying WITHOUT continuity...")

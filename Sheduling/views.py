@@ -279,6 +279,38 @@ def _summarize_allocation_bookings(allocation, bookings=None):
     return status_counts, status_summary, overall_status
 
 
+_EXT_DB_UNREACHABLE_UNTIL = {}
+
+
+def _is_external_db_reachable(alias, timeout=1.0):
+    """Fast TCP check for external SQL Server aliases so offline/dev reloads don't block 15s+ per alias."""
+    import socket
+    import time as _time
+    from django.conf import settings as _dj_settings
+
+    cfg = (_dj_settings.DATABASES or {}).get(alias) or {}
+    host = (cfg.get('HOST') or '').strip()
+    if not host:
+        return True
+    try:
+        port = int(cfg.get('PORT') or 1433)
+    except Exception:
+        port = 1433
+
+    cache_key = (host, port)
+    now = _time.monotonic()
+    if _EXT_DB_UNREACHABLE_UNTIL.get(cache_key, 0) > now:
+        return False
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            _EXT_DB_UNREACHABLE_UNTIL.pop(cache_key, None)
+            return True
+    except OSError:
+        _EXT_DB_UNREACHABLE_UNTIL[cache_key] = now + 60.0
+        return False
+
+
 def _refresh_patient_staying_rooms(reg_nos):
     """
     Refresh PatientSnapshot.pat_room_no for the given patient reg nos from external source tables.
@@ -303,26 +335,27 @@ def _refresh_patient_staying_rooms(reg_nos):
 
         # Preferred: Treatment table (has Pat_Room_No as string).
         # Must use iptherapy_db (same source used by room search API).
-        try:
-            from MySql_Data_pull.models import Treatment
-            rows = list(
-                Treatment.objects.using('iptherapy_db')
-                .filter(Pat_Reg_No__in=reg_nos)
-                .values('Pat_Reg_No', 'Pat_Room_No')
-            )
-            for r in rows:
-                k = str(r.get('Pat_Reg_No') or '').strip()
-                v = r.get('Pat_Room_No')
-                if k and v is not None and str(v).strip() != '':
-                    room_by_reg[k] = str(v).strip()
-            if rows:
-                source = 'Treatment'
-        except Exception:
-            pass
+        if _is_external_db_reachable('iptherapy_db'):
+            try:
+                from MySql_Data_pull.models import Treatment
+                rows = list(
+                    Treatment.objects.using('iptherapy_db')
+                    .filter(Pat_Reg_No__in=reg_nos)
+                    .values('Pat_Reg_No', 'Pat_Room_No')
+                )
+                for r in rows:
+                    k = str(r.get('Pat_Reg_No') or '').strip()
+                    v = r.get('Pat_Room_No')
+                    if k and v is not None and str(v).strip() != '':
+                        room_by_reg[k] = str(v).strip()
+                if rows:
+                    source = 'Treatment'
+            except Exception:
+                pass
 
         # Fallback: Registration table (pat_room_no is numeric; only works for numeric reg nos).
         # Use therapy_db alias explicitly to stay aligned with patient/room searches.
-        if not room_by_reg:
+        if not room_by_reg and _is_external_db_reachable('therapy_db'):
             try:
                 from MySql_Data_pull.models import Registration
                 numeric_regs = []
@@ -348,7 +381,7 @@ def _refresh_patient_staying_rooms(reg_nos):
             except Exception:
                 pass
 
-        if not room_by_reg:
+        if not room_by_reg and _is_external_db_reachable('therapy_db'):
             return {'success': True, 'updated': 0, 'source': source}
 
         # Normalize room display consistently with the rest of the app
@@ -1383,10 +1416,18 @@ def therapy_entry(request):
                 except Exception:
                     pass
                 
-                # Clear room assignments, ensure timeslot is set, and set status to draft
-                # The algorithm will allocate room and therapists fresh
-                # Make sure timeslot is set from allocation (needed for algorithm)
-                update_dict = {'status': 'draft', 'room': None}
+                # Clear room assignments, sync allocation fields (wheelchair, bathing count, vip, vamanam, name),
+                # ensure timeslot is set, and set status to draft so the algorithm allocates fresh with latest settings.
+                update_dict = {
+                    'status': 'draft',
+                    'room': None,
+                    'failure_reason': '',
+                    'is_wheelchair': bool(getattr(allocation, 'is_wheelchair', False)),
+                    'bathing_therapists_count': int(getattr(allocation, 'bathing_therapists_count', 0) or 0),
+                    'is_vip': bool(getattr(allocation, 'is_vip', False)),
+                    'vamanam_timing': getattr(allocation, 'vamanam_timing', None),
+                    'snapshot_therapy_name': (allocation.therapy_name or '')[:255],
+                }
                 if allocation.timeslot:
                     update_dict['timeslot'] = allocation.timeslot
                 resumed_bookings.update(**update_dict)
@@ -1456,7 +1497,7 @@ def therapy_entry(request):
                     from .models import FinalScheduleRun
                     from final_allocation import expand_therapies_for_visit
                     for d in daterange(parse_date(resume_from), parse_date(resume_to)):
-                        if FinalScheduleRun.objects.filter(run_date=d).exists():
+                        if FinalScheduleRun.objects.filter(run_date=d, status=FinalScheduleRun.Status.SUCCESS).exists():
                             try:
                                 # Debug: Check booking state before calling algorithm
                                 booking_check = Booking.objects.filter(allocation=allocation, date=d).first()
@@ -1770,6 +1811,7 @@ def therapy_entry(request):
                 eff_th_name = (payload.get('therapy_name') or allocation.therapy_name or '').strip()
                 requires_bathing = _therapy_requires_bathing(eff_th_code, eff_th_name)
 
+                lock_upto_date, first_editable_date = _schedule_lock_upto_date()
                 if 'is_wheelchair' in payload:
                     wc_bool = bool(payload['is_wheelchair'])
                     allocation.is_wheelchair = wc_bool
@@ -1780,7 +1822,11 @@ def therapy_entry(request):
                     b_count = 0 if (not wc_bool or requires_bathing is False) else raw_b_count
                     allocation.bathing_therapists_count = b_count
                     if wc_bool != old_is_wheelchair or b_count != old_bathing_count:
-                        Booking.objects.filter(allocation=allocation, status='draft').update(
+                        Booking.objects.filter(
+                            allocation=allocation,
+                            date__gte=first_editable_date,
+                            status__in=['draft', 'cancelled', 'failed'],
+                        ).update(
                             is_wheelchair=wc_bool,
                             bathing_therapists_count=b_count
                         )
@@ -1793,7 +1839,11 @@ def therapy_entry(request):
                     b_count = 0 if (not allocation.is_wheelchair or requires_bathing is False) else raw_b_count
                     if b_count != old_bathing_count:
                         allocation.bathing_therapists_count = b_count
-                        Booking.objects.filter(allocation=allocation, status='draft').update(
+                        Booking.objects.filter(
+                            allocation=allocation,
+                            date__gte=first_editable_date,
+                            status__in=['draft', 'cancelled', 'failed'],
+                        ).update(
                             bathing_therapists_count=b_count
                         )
                 if new_timeslot is not None:
@@ -1986,7 +2036,7 @@ def therapy_entry(request):
 
                         # Only run allocation for dates where FinalScheduleRun exists.
                         # If final schedule has not run for this date, keep as draft (no room/therapist allocation).
-                        if not FinalScheduleRun.objects.filter(run_date=d).exists():
+                        if not FinalScheduleRun.objects.filter(run_date=d, status=FinalScheduleRun.Status.SUCCESS).exists():
                             try:
                                 day_booking_ids = list(day_bookings.values_list('id', flat=True))
                                 BookingAssignment.objects.filter(booking_id__in=day_booking_ids).update(status='released')
@@ -2129,7 +2179,7 @@ def therapy_entry(request):
                         if d <= lock_upto_date:
                             continue
                         # Check if Final Schedule has already run for this date
-                        if FinalScheduleRun.objects.filter(run_date=d).exists():
+                        if FinalScheduleRun.objects.filter(run_date=d, status=FinalScheduleRun.Status.SUCCESS).exists():
                             # Check if booking exists (create if it doesn't)
                             booking = Booking.objects.filter(allocation=allocation, date=d).first()
                             if not booking:
@@ -2696,7 +2746,7 @@ def therapy_entry(request):
                             # Skip locked past dates (< today).
                             if single_date <= lock_upto_date:
                                 continue
-                            if FinalScheduleRun.objects.filter(run_date=single_date).exists():
+                            if FinalScheduleRun.objects.filter(run_date=single_date, status=FinalScheduleRun.Status.SUCCESS).exists():
                                 dates_with_final_schedule.append(single_date)
                         
                         # Process each date that has Final Schedule run
@@ -5265,7 +5315,7 @@ def allocate_therapy(request):
                     any_succeeded = False
                     any_failed = False
                     for d in daterange(from_date, to_date):
-                        if FinalScheduleRun.objects.filter(run_date=d).exists():
+                        if FinalScheduleRun.objects.filter(run_date=d, status=FinalScheduleRun.Status.SUCCESS).exists():
                             try:
                                 result = bulk_allocate_for_date(d.strftime('%Y-%m-%d'))
                                 try:
@@ -6092,8 +6142,8 @@ def final_schedule_status_api(request):
         return JsonResponse({'error': 'invalid date'}, status=400)
 
     from .models import FinalScheduleRun
-    already = FinalScheduleRun.objects.filter(run_date=target_date).exists()
     run = FinalScheduleRun.objects.filter(run_date=target_date).first()
+    already = bool(run and run.status == FinalScheduleRun.Status.SUCCESS)
     return JsonResponse({
         'date': date_str,
         'already_run': bool(already),
@@ -6137,8 +6187,8 @@ def final_schedule_api(request):
                     'error': 'Final Schedule is not available for past dates. Please select today or a future date.',
                 }, status=400)
 
-            # Check marker table
-            if FinalScheduleRun.objects.filter(run_date=target_date).exists():
+            # Check marker table (only a successful run locks Final Schedule for this date)
+            if FinalScheduleRun.objects.filter(run_date=target_date, status=FinalScheduleRun.Status.SUCCESS).exists():
                 return JsonResponse({
                     'error': 'Final Schedule has already been run for this date. New therapies will be automatically scheduled when added.',
                     'already_run': True,
@@ -7381,15 +7431,20 @@ def _is_therapist_shortage_failure(reason_text):
     rl = str(reason_text).lower()
     keywords = (
         "insufficient_therapists",
+        "insufficient therapists",
         "therapist shortage",
         "shortage",
         "preferred therapist",
         "therapist_unavailable",
         "therapist unavailable",
+        "therapist_unavailability",
+        "no therapist",
+        "no_therapist",
         "bathing_therapist_unavailable",
         "therapist_already_booked",
         "no_slot_available",
         "all slots failed",
+        "all_slots_failed",
         "therapists unavailable",
     )
     return any(k in rl for k in keywords)
@@ -7493,6 +7548,7 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
         needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
         patient_id=patient_id, last_allocation=dummy_reg_alloc,
         AllocationAttempt=None, allow_helping_fallback=False,
+        allow_grade_substitution=False,
     )
     is_valid = _valid(task, ok)
     if not is_valid and has_cont:
@@ -7501,6 +7557,7 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
             needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
             patient_id=patient_id, last_allocation=empty_alloc,
             AllocationAttempt=None, allow_helping_fallback=False,
+            allow_grade_substitution=False,
         )
         if _valid(task2, ok2):
             is_valid = True
@@ -7512,11 +7569,17 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
 
     primary_reason = str(reason or existing_reason or 'allocation_failed')
     if _is_therapist_shortage_failure(primary_reason):
+        from allocation_engine.rules.upcoming_slot import is_slot_upcoming_for_reschedule
+        if not is_slot_upcoming_for_reschedule(target_date, canonical_reg_slot):
+            if 'already finished' not in primary_reason.lower():
+                return f'{primary_reason} (Registered time slot has already finished)'
+            return primary_reason
         ht_task, ht_ok, ht_reason = attempt_allocate_slot(
             allocation, booking, target_date, canonical_reg_slot, therapy_req,
             needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
             patient_id=patient_id, last_allocation=dummy_reg_alloc,
             AllocationAttempt=None, allow_helping_fallback=True,
+            allow_grade_substitution=False,
         )
         ht_valid = _valid(ht_task, ht_ok)
         if not ht_valid and has_cont:
@@ -7525,6 +7588,7 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
                 needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
                 patient_id=patient_id, last_allocation=empty_alloc,
                 AllocationAttempt=None, allow_helping_fallback=True,
+                allow_grade_substitution=False,
             )
             if _valid(ht_task2, ht_ok2):
                 ht_task, ht_valid = ht_task2, True
@@ -7550,6 +7614,8 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
         if 0 < ht_found_cnt < req_total and any(t.get('is_helping') for t in ht_found_list):
             short_by = req_total - ht_found_cnt
             return f'{primary_reason} — Helping therapist available (total {ht_found_cnt}/{req_total}, still {short_by} short)'
+        if 'bathing_therapist_unavailable' in ht_r.lower():
+            return f'{primary_reason} (Available helping therapist is not bathing-capable)'
         if 'helping therapist' not in primary_reason.lower():
             return f'{primary_reason} (Helping therapist not available in registered slot)'
     return primary_reason
@@ -7624,7 +7690,11 @@ def reschedule_options_api(request):
         if not target_date:
             return JsonResponse({'error': 'Invalid date format. Use YYYY-MM-DD.'}, status=400)
             
-        booking = Booking.objects.filter(allocation=allocation, date=target_date).first()
+        booking = (
+            Booking.objects.filter(allocation=allocation, date=target_date, status='failed').order_by('-id').first()
+            or Booking.objects.filter(allocation=allocation, date=target_date).exclude(status='cancelled').order_by('-id').first()
+            or Booking.objects.filter(allocation=allocation, date=target_date).first()
+        )
         failure_reason = (booking.failure_reason if booking else "") or (allocation.status if allocation else "")
         
         # Determine if failure is due to therapist shortage or unavailability
@@ -7899,6 +7969,7 @@ def reschedule_options_api(request):
                         last_allocation=dummy_registered_allocation,
                         AllocationAttempt=None,
                         allow_helping_fallback=False,
+                        allow_grade_substitution=False,
                     )
                     if not reg_ok and (dummy_last_allocation.get('therapists') or dummy_last_allocation.get('continuity_assigned')):
                         _, reg_ok, reg_reason = attempt_allocate_slot(
@@ -7915,6 +7986,7 @@ def reschedule_options_api(request):
                             last_allocation={'therapists': [], 'continuity_assigned': {}, 'history_checked': True},
                             AllocationAttempt=None,
                             allow_helping_fallback=False,
+                            allow_grade_substitution=False,
                         )
                     if not reg_ok and reg_reason:
                         reg_slot_live_reason = str(reg_reason)
@@ -8188,7 +8260,11 @@ def reschedule_therapy_api(request):
                 return JsonResponse({'error': 'Invalid date format. Use YYYY-MM-DD.'}, status=400)
 
             # Check if there's an existing booking for this date
-            booking = Booking.objects.filter(allocation=allocation, date=target_date).first()
+            booking = (
+            Booking.objects.filter(allocation=allocation, date=target_date, status='failed').order_by('-id').first()
+            or Booking.objects.filter(allocation=allocation, date=target_date).exclude(status='cancelled').order_by('-id').first()
+            or Booking.objects.filter(allocation=allocation, date=target_date).first()
+        )
 
             # Option C: Available Grades (Mandatory 1 Senior) or Senior Therapist Swap
             if reschedule_mode in ('direct_available_grades', 'senior_swap'):
@@ -8290,6 +8366,7 @@ def reschedule_therapy_api(request):
             except Exception:
                 pass
             
+            booking_existed = bool(booking and booking.pk)
             if not booking:
                 # Create booking if it doesn't exist (for rescheduling)
                 booking = Booking.objects.create(
@@ -8319,9 +8396,13 @@ def reschedule_therapy_api(request):
                 if isinstance(tasks, dict) and "error" in tasks:
                     # Algorithm returned an error
                     err_msg = str(tasks['error'] or 'allocation_failed')[:512]
-                    if booking and booking.status == 'failed':
-                        booking.failure_reason = err_msg
-                        booking.save(update_fields=['failure_reason', 'updated_at'])
+                    if booking_existed and booking:
+                        if target_slot_obj and before_slot is not None:
+                            booking.timeslot = before_slot
+                        booking.room = before_room
+                        if booking.status == 'failed':
+                            booking.failure_reason = err_msg
+                        booking.save(update_fields=['timeslot', 'room', 'failure_reason', 'updated_at'])
                     return JsonResponse({
                         'success': False,
                         'error': tasks['error'],
@@ -8560,6 +8641,7 @@ def reschedule_all_failed_api(request):
             by_patient[pid].append(b)
 
         from final_allocation import get_patient_category_priority
+        from allocation_engine.core.allocators.prioritization import get_patient_priority_ranks
         def _has_pref_for_resched(pat):
             if not pat:
                 return False
@@ -8585,16 +8667,25 @@ def reschedule_all_failed_api(request):
         def _resched_patient_priority(item):
             _, bks = item
             first_pat = getattr(bks[0].allocation, 'patient', None) if bks else None
-            roster_rank = 0 if _has_pref_for_resched(first_pat) else 1
-            # Preferred therapist (0) before category: 0 = Wheelchair, 1 = Dhara & Pizhichil, 2 = Normal
-            return (roster_rank, get_patient_category_priority(first_pat, bookings=bks))
+            cat_rank = get_patient_category_priority(first_pat, bookings=bks)
+            # Priority order: Wheelchair -> Preferred Therapist -> VIP -> Vamanam -> Dhara & Pizhichil -> Normal
+            return get_patient_priority_ranks(
+                cat_rank,
+                has_preferred=_has_pref_for_resched(first_pat),
+                is_vip=any(is_patient_vip(b) for b in bks),
+                bookings=bks,
+            )
 
         ordered_failed_allocations = []
         seen_alloc_ids = set()
         for pid, bookings in sorted(by_patient.items(), key=_resched_patient_priority):
             bookings.sort(key=lambda bk: (
-                0 if _has_pref_for_resched(getattr(bk.allocation, 'patient', None)) else 1,
-                get_patient_category_priority(getattr(bk.allocation, 'patient', None), allocation=bk.allocation),
+                *get_patient_priority_ranks(
+                    get_patient_category_priority(getattr(bk.allocation, 'patient', None), allocation=bk.allocation),
+                    has_preferred=_has_pref_for_resched(getattr(bk.allocation, 'patient', None)),
+                    is_vip=is_patient_vip(bk),
+                    allocation=bk.allocation,
+                ),
                 getattr(bk.allocation, 'from_date', filter_date),
             ))
             for bk in bookings:

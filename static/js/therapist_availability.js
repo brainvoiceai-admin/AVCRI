@@ -496,7 +496,7 @@
         .then(response => response.json())
         .then(data => {
           if (data.success) {
-            displayTherapistsOnLeave(data.leaves, data.total_count);
+            displayTherapistsOnLeave(data.leaves, data.total_count, data.full_day_count, data.half_day_count);
           } else {
             showError(resultDiv, data.error || 'Failed to fetch leave information');
           }
@@ -512,12 +512,15 @@
         });
     }
 
-    function displayTherapistsOnLeave(leaves, totalCount) {
+    function displayTherapistsOnLeave(leaves, totalCount, fullDayCount, halfDayCount) {
       const resultDiv = document.getElementById('therapistLeaves');
+      const halfDaySummary = (typeof halfDayCount === 'number' && halfDayCount > 0)
+        ? ` <span style="font-size:0.8em;font-weight:500;color:#6b7280;">(${fullDayCount || 0} Full-Day, ${halfDayCount} Half-Day)</span>`
+        : '';
       
       if (leaves.length > 0) {
         resultDiv.innerHTML = `
-          <h3><i class="fas fa-list"></i> Therapists on Leave (${totalCount})</h3>
+          <h3><i class="fas fa-list"></i> Therapists on Leave (${totalCount})${halfDaySummary}</h3>
           <ul class="therapist-list">
             ${leaves.map(t => {
               // Get gender from API response (should be 'Male', 'Female', or 'Unknown')
@@ -548,9 +551,25 @@
               const dateRange = (t.from_date && t.to_date && t.from_date !== t.to_date)
                 ? ` (${escapeHtml(t.from_date)} to ${escapeHtml(t.to_date)})`
                 : '';
+
+              const hasConflict = Boolean(t.has_scheduled_conflict && t.scheduled_conflict_count > 0);
+              const conflictSlotsText = Array.isArray(t.scheduled_conflict_slots) && t.scheduled_conflict_slots.length
+                ? `: ${t.scheduled_conflict_slots.map(s => escapeHtml(s)).join(', ')}`
+                : '';
+              const conflictHighlightStyle = hasConflict
+                ? ' style="background:#fef2f2;border:1.5px solid #ef4444;border-left:5px solid #dc2626;"'
+                : '';
+              const conflictBadgeHtml = hasConflict
+                ? `<div style="margin-top:6px;">
+                     <span class="leave-badge" style="background:#fee2e2;color:#b91c1c;border:1px solid #fca5a5;font-weight:600;display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:6px;">
+                       <i class="fas fa-exclamation-triangle"></i>
+                       Treatment Scheduled (${t.scheduled_conflict_count} slot${t.scheduled_conflict_count > 1 ? 's' : ''}${conflictSlotsText})
+                     </span>
+                   </div>`
+                : '';
               
               return `
-              <li class="therapist-item">
+              <li class="therapist-item"${conflictHighlightStyle}>
                 <div class="therapist-avatar ${genderClass}">
                   ${avatarLetter}
                 </div>
@@ -563,6 +582,7 @@
                     ${t.reason ? ` • ${escapeHtml(t.reason)}` : ''}
                     ${t.leave_day_name ? ` • ${escapeHtml(t.leave_day_name)}` : ''}
                   </div>
+                  ${conflictBadgeHtml}
                 </div>
               </li>
             `;

@@ -374,6 +374,9 @@ def assign_continuity_therapists_pass1(
 
     has_preferred_pool = bool(preferred_roster_info and preferred_roster_info.get('therapist_codes_set'))
     allow_preferred_mutation = bool((is_vip or has_preferred_pool) and create_bookings)
+    desired_gender = resolve_desired_gender(patient_gender, patient_age)
+    req_bath_cnt = getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0) or 0
+    num_bath_needed = req_bath_cnt if req_bath_cnt > 0 else (1 if needs_bath_flag else 0)
 
     if has_preferred_pool:
         roster_set = preferred_roster_info['therapist_codes_set']
@@ -395,28 +398,17 @@ def assign_continuity_therapists_pass1(
         if needs_bath_flag:
             try:
                 from Sheduling.preferred_therapist_service import pick_bathing_therapists_from_roster
-                req_bath_cnt = getattr(booking, 'bathing_therapists_count', 0) or getattr(allocation, 'bathing_therapists_count', 0) or 0
-                num_bath_needed = req_bath_cnt if req_bath_cnt > 0 else 1
-                if config.expand_preferred_roster_therapists:
-                    picked_bath_list = pick_bathing_therapists_from_roster(
-                        preferred_roster_info,
-                        target_date,
-                        slot_master,
-                        count=num_bath_needed,
-                        is_vip=allow_preferred_mutation,
-                        therapy_name=current_therapy_name or therapy_code,
-                        patient_id=pat_reg_no or patient_id,
-                    )
-                else:
-                    picked_bath_list = pick_bathing_therapists_from_roster(
-                        preferred_roster_info,
-                        target_date,
-                        slot_master,
-                        count=num_bath_needed,
-                        is_vip=allow_preferred_mutation,
-                        therapy_name=current_therapy_name or therapy_code,
-                        patient_id=pat_reg_no or patient_id,
-                    )
+                picked_bath_list = pick_bathing_therapists_from_roster(
+                    preferred_roster_info,
+                    target_date,
+                    slot_master,
+                    count=num_bath_needed,
+                    is_vip=allow_preferred_mutation,
+                    therapy_name=current_therapy_name or therapy_code,
+                    patient_id=pat_reg_no or patient_id,
+                    desired_gender=desired_gender,
+                    skip_codes=unpreferred_codes,
+                )
                 if picked_bath_list:
                     previous_bathing_therapist = picked_bath_list[0][0]
                     insert_pos = 0
@@ -776,33 +768,35 @@ def assign_continuity_therapists_pass1(
 
         locked_therapist_slots.add(lock_key)
 
-    # Assign bathing therapist
+    # Assign bathing therapist(s) from assigned_continuity in strict priority order
+    # (Primary -> Secondary -> other bathing-qualified therapists)
+    pass1_bath_set = set()
     if needs_bath_flag and assigned_continuity:
         if has_preferred_pool:
             try:
-                from Sheduling.preferred_therapist_service import pick_bathing_therapist_from_roster
-                pass1_bath_excl = set()
-                pass1_bath_excl.update(preferred_roster_info.get('therapist_codes', []))
-                pass1_bath_excl.update(
-                    getattr(a, 'therapist_code', '')
-                    for a in assigned_continuity
-                    if getattr(a, 'therapist_code', None)
+                from Sheduling.preferred_therapist_service import select_bathing_therapists_from_assigned
+                pass1_bath_set = select_bathing_therapists_from_assigned(
+                    assigned_continuity,
+                    num_bathing_required=num_bath_needed,
+                    preferred_roster_info=preferred_roster_info,
+                    primary_bathing=previous_bathing_therapist,
                 )
-                for (tid, sid) in locked_therapist_slots:
-                    if sid == getattr(slot_master, 'id', None):
-                        t_lock = TherapistMaster.objects.filter(id=tid).first()
-                        if t_lock and t_lock.therapist_code:
-                            pass1_bath_excl.add(t_lock.therapist_code)
-                picked_bath, _ = pick_bathing_therapist_from_roster(
-                    preferred_roster_info,
-                    target_date,
-                    slot_master,
-                    is_vip=allow_preferred_mutation,
-                    exclude_therapist_codes=pass1_bath_excl,
-                    patient_id=pat_reg_no or patient_id,
+                p_code = str(preferred_roster_info.get('primary_bathing_code') or '').strip()
+                s_code = str(preferred_roster_info.get('secondary_bathing_code') or '').strip()
+                primary_match = next(
+                    (t for t in pass1_bath_set if str(getattr(t, 'therapist_code', '') or '').strip() == p_code),
+                    None,
                 )
-                if picked_bath and picked_bath in assigned_continuity:
-                    result['bath_assigned'] = picked_bath
+                secondary_match = next(
+                    (t for t in pass1_bath_set if str(getattr(t, 'therapist_code', '') or '').strip() == s_code),
+                    None,
+                )
+                if primary_match:
+                    result['bath_assigned'] = primary_match
+                elif secondary_match:
+                    result['bath_assigned'] = secondary_match
+                elif pass1_bath_set:
+                    result['bath_assigned'] = next(iter(pass1_bath_set))
             except Exception as e:
                 print(f"[CONTINUITY PASS1] Error resolving preferred roster bathing therapist: {e}")
 
@@ -814,16 +808,24 @@ def assign_continuity_therapists_pass1(
                     if getattr(t, 'is_bathing_therapist', False):
                         result['bath_assigned'] = t
                         break
+        if result.get('bath_assigned') and result['bath_assigned'] not in pass1_bath_set:
+            pass1_bath_set.add(result['bath_assigned'])
 
     # Check for senior tag assignment (special treatments)
     requires_senior_tag = is_treatment_requiring_senior_tag(therapy_name)
     if requires_senior_tag and assigned_continuity:
         senior_candidates = []
         bath_assigned = result.get('bath_assigned')
+        protected_bath = pass1_bath_set if pass1_bath_set else ({bath_assigned} if bath_assigned else set())
         for t in assigned_continuity:
             grade_name = get_therapist_grade_name(t)
-            if 'Senior' in grade_name and t != bath_assigned:
+            if 'Senior' in grade_name and t not in protected_bath:
                 senior_candidates.append((t, grade_name))
+        if not senior_candidates and len(protected_bath) > 1:
+            for t in assigned_continuity:
+                grade_name = get_therapist_grade_name(t)
+                if 'Senior' in grade_name and t != bath_assigned:
+                    senior_candidates.append((t, grade_name))
 
         if senior_candidates:
             best = None
@@ -846,7 +848,7 @@ def assign_continuity_therapists_pass1(
     if assigned_continuity and create_bookings:
         locked_assigned = []
         for t in assigned_continuity:
-            is_bath = t == result['bath_assigned']
+            is_bath = (t in pass1_bath_set) if pass1_bath_set else (t == result['bath_assigned'])
             try:
                 tb_obj, _tb_created = create_therapist_booking_safe(
                     t, target_date, slot_master, therapy_name, patient_id, allocation, is_bathing=is_bath
@@ -861,8 +863,9 @@ def assign_continuity_therapists_pass1(
                 dec_grade = decremented_grade_by_therapist.get(getattr(t, 'id', id(t)))
                 if dec_grade and dec_grade in grade_map:
                     grade_map[dec_grade] += 1
+                pass1_bath_set.discard(t)
                 if result.get('bath_assigned') == t:
-                    result['bath_assigned'] = None
+                    result['bath_assigned'] = next(iter(pass1_bath_set), None)
                 if result.get('senior_therapist') == t:
                     result['senior_therapist'] = None
                 continue
@@ -871,7 +874,13 @@ def assign_continuity_therapists_pass1(
 
         final_assigned = locked_assigned
 
+    bath_assigned_list = [t for t in final_assigned if t in pass1_bath_set]
+    if not bath_assigned_list and result.get('bath_assigned') in final_assigned:
+        bath_assigned_list = [result['bath_assigned']]
+    remaining_bath_needed = max(0, num_bath_needed - len(bath_assigned_list)) if needs_bath_flag else 0
+
     result['assigned_therapists'] = final_assigned
+    result['bath_assigned_list'] = bath_assigned_list
     result['remaining_requirements'] = {
         "super_senior": grade_map.get("Super Senior Therapist", 0),
         "senior": grade_map.get("Senior Therapist", 0),
@@ -881,7 +890,7 @@ def assign_continuity_therapists_pass1(
         "therapy_category": therapy_req.get("therapy_category", None),
         "therapy_code": therapy_req.get("therapy_code") or therapy_code or getattr(allocation, 'therapy_code', None),
         "therapy_name": therapy_req.get("therapy_name") or therapy_name or getattr(allocation, 'therapy_name', None),
-        "bathing_therapists_count": therapy_req.get("bathing_therapists_count", 0),
+        "bathing_therapists_count": remaining_bath_needed,
     }
     result['success'] = len(final_assigned) > 0
     return result
