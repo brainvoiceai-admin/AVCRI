@@ -85,7 +85,16 @@ class Command(BaseCommand):
         parser.add_argument(
             '--clear-previous',
             action='store_true',
-            help='Delete all existing therapy scheduling data before importing the target date.',
+            help=(
+                'Delete therapy scheduling data on or before --date (<= target_date) before '
+                'importing target_date from Rudra, while preserving all future allocations, '
+                'bookings, and items (> target_date) cleanly as draft.'
+            ),
+        )
+        parser.add_argument(
+            '--clear-all',
+            action='store_true',
+            help='Delete ALL therapy scheduling data (including future dates > target_date) before importing.',
         )
         parser.add_argument(
             '--dry-run',
@@ -129,11 +138,12 @@ class Command(BaseCommand):
             raise CommandError("Invalid --date format. Use YYYY-MM-DD.")
 
         clear_previous = bool(options['clear_previous'])
+        clear_all = bool(options['clear_all'])
         dry_run = bool(options['dry_run'])
 
         self.stdout.write(
             f"=== SQL Server Scheduling Sync | target_date={target_date} | "
-            f"clear_previous={clear_previous} | dry_run={dry_run} ==="
+            f"clear_previous={clear_previous} | clear_all={clear_all} | dry_run={dry_run} ==="
         )
 
         # ------------------------------------------------------------------
@@ -595,8 +605,8 @@ class Command(BaseCommand):
             for u in stats['therapist_unmatched']:
                 self.stdout.write(f"    {u}")
 
-        if clear_previous:
-            self.stdout.write("\n--- TABLES TO CLEAR (PRESCRIPTIONS & PATIENTSNAPSHOT PRESERVED) ---")
+        if clear_all:
+            self.stdout.write("\n--- TABLES TO CLEAR COMPLETELY (--clear-all; PRESCRIPTIONS & PATIENTSNAPSHOT PRESERVED) ---")
             self.stdout.write(
                 f"  TherapyAllocation={TherapyAllocation.objects.count()}, "
                 f"Booking={Booking.objects.count()}, "
@@ -613,6 +623,38 @@ class Command(BaseCommand):
                 f"PrescriptionAllocation={PrescriptionAllocation.objects.count()}, "
                 f"PrescriptionScheduling={PrescriptionScheduling.objects.count()}"
             )
+        elif clear_previous:
+            future_alloc_ids = set(
+                Booking.objects.filter(date__gt=target_date).values_list('allocation_id', flat=True)
+            )
+            future_alloc_ids.update(
+                TherapyAllocation.objects.filter(to_date__gt=target_date, status='draft').values_list('id', flat=True)
+            )
+            allocs_to_clear = TherapyAllocation.objects.exclude(id__in=future_alloc_ids).count()
+            bookings_to_clear = Booking.objects.filter(date__lte=target_date).count()
+            future_bookings_kept = Booking.objects.filter(date__gt=target_date).count()
+            future_items_kept = BookingItem.objects.filter(booking__date__gt=target_date).count()
+            self.stdout.write(f"\n--- CLEAR <= {target_date} (FUTURE > {target_date} KEPT AS DRAFT) ---")
+            self.stdout.write(
+                f"  TO CLEAR (<= {target_date}): "
+                f"TherapyAllocation={allocs_to_clear}, "
+                f"Booking={bookings_to_clear}, "
+                f"RoomBooking={RoomBooking.objects.filter(date__lte=target_date).count()}, "
+                f"TherapistBooking={TherapistBooking.objects.filter(date__lte=target_date).count()}, "
+                f"TherapistContinuityPlan={TherapistContinuityPlan.objects.filter(date__lte=target_date).count()}, "
+                f"FinalScheduleRun={FinalScheduleRun.objects.filter(run_date__lte=target_date).count()}"
+            )
+            self.stdout.write(
+                f"  PRESERVED FUTURE (> {target_date}, kept as draft): "
+                f"TherapyAllocation={len(future_alloc_ids)}, "
+                f"Booking={future_bookings_kept}, "
+                f"BookingItem={future_items_kept}"
+            )
+            self.stdout.write(
+                f"  PRESERVED ALWAYS: PatientSnapshot={PatientSnapshot.objects.count()}, "
+                f"PrescriptionAllocation={PrescriptionAllocation.objects.count()}, "
+                f"PrescriptionScheduling={PrescriptionScheduling.objects.count()}"
+            )
 
         if dry_run:
             self.stdout.write(self.style.SUCCESS("\n[DRY RUN] No changes were written to the database."))
@@ -625,7 +667,7 @@ class Command(BaseCommand):
         rx_sched_before = PrescriptionScheduling.objects.count()
 
         with transaction.atomic():
-            if clear_previous:
+            if clear_all:
                 RoomBooking.objects.all().delete()
                 TherapistBooking.objects.all().delete()
                 BookingCancellations.objects.all().delete()
@@ -644,6 +686,54 @@ class Command(BaseCommand):
                 Booking.objects.all().delete()
                 TherapyAllocation.objects.all().delete()
                 FinalScheduleRun.objects.all().delete()
+            elif clear_previous:
+                # 1. Clear all scheduling & booking records for dates <= target_date
+                RoomBooking.objects.filter(date__lte=target_date).delete()
+                TherapistBooking.objects.filter(date__lte=target_date).delete()
+                BookingCancellations.objects.filter(date__lte=target_date).delete()
+                AllocationAttempt.objects.filter(date__lte=target_date).delete()
+
+                TherapistContinuityPlan.objects.filter(date__lte=target_date).delete()
+                BookingRescheduleHistory.objects.filter(booking__date__lte=target_date).delete()
+                SchedulingAuditLog.objects.filter(schedule_date__lte=target_date).delete()
+                HelpingTherapistAllocationLog.objects.filter(date__lte=target_date).delete()
+                # Deleting Booking(date <= target_date) cascades only to BookingAssignment,
+                # BookingNurseAssignment, and BookingItem belonging to those <= target_date bookings.
+                Booking.objects.filter(date__lte=target_date).delete()
+                FinalScheduleRun.objects.filter(run_date__lte=target_date).delete()
+
+                # 2. Ensure future dates (> target_date) stay intact and clean as draft
+                RoomBooking.objects.filter(date__gt=target_date).delete()
+                TherapistBooking.objects.filter(date__gt=target_date).delete()
+                TherapistContinuityPlan.objects.filter(date__gt=target_date).delete()
+                FinalScheduleRun.objects.filter(run_date__gt=target_date).delete()
+                BookingAssignment.objects.filter(booking__date__gt=target_date).delete()
+                BookingNurseAssignment.objects.filter(booking__date__gt=target_date).delete()
+                Booking.objects.filter(date__gt=target_date).exclude(status='cancelled').update(
+                    status='draft',
+                    room=None,
+                    therapist_note='',
+                    failure_reason='',
+                )
+
+                # 3. Delete only TherapyAllocations with NO surviving future bookings (> target_date)
+                keep_alloc_ids = set(
+                    Booking.objects.filter(date__gt=target_date).values_list('allocation_id', flat=True)
+                )
+                keep_alloc_ids.update(
+                    TherapyAllocation.objects.filter(to_date__gt=target_date, status='draft').values_list('id', flat=True)
+                )
+                stale_alloc_qs = TherapyAllocation.objects.exclude(id__in=keep_alloc_ids)
+                CancellationRequest.objects.filter(allocation__in=stale_alloc_qs).delete()
+                AllocationChange.objects.filter(allocation__in=stale_alloc_qs).delete()
+                TherapyNotification.objects.filter(therapy_allocation__in=stale_alloc_qs).delete()
+                stale_alloc_qs.delete()
+
+                # Keep surviving non-cancelled future allocations in draft state
+                if keep_alloc_ids:
+                    TherapyAllocation.objects.filter(id__in=keep_alloc_ids).exclude(status='cancelled').update(
+                        status='draft',
+                    )
             else:
                 # Re-running for same date without --clear-previous: clean target_date only
                 # (preserve multi-day draft TherapyAllocations covering other dates)
