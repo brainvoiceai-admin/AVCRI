@@ -596,14 +596,86 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
         is_hard = is_hard_treatment(allocation, therapy_name=therapy_name, therapy_code=getattr(allocation, 'therapy_code', None))
         if is_hard:
             slot_session = get_slot_session(query_slot or canonical_slot)
-            if slot_session and patient_id and patient_has_hard_treatment_in_session(
-                patient_id=patient_id,
-                target_date=target_date,
-                session=slot_session,
-                exclude_booking_id=booking_id,
-                exclude_allocation_id=therapy_allocation_id,
-                in_memory_tasks=tasks
-            ):
+            has_hard_conflict = bool(
+                slot_session and patient_id and patient_has_hard_treatment_in_session(
+                    patient_id=patient_id,
+                    target_date=target_date,
+                    session=slot_session,
+                    exclude_booking_id=booking_id,
+                    exclude_allocation_id=therapy_allocation_id,
+                    in_memory_tasks=tasks
+                )
+            )
+            if has_hard_conflict and create_bookings:
+                try:
+                    from allocation_engine.core.allocators.prioritization import (
+                        get_patient_category_priority,
+                        get_patient_priority_ranks,
+                    )
+                    from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
+                    from Sheduling.vip_service import is_patient_vip
+
+                    caller_pat = getattr(allocation, 'patient', None)
+                    caller_vip = bool(is_patient_vip(caller_pat) or getattr(booking, 'is_vip', False) or getattr(allocation, 'is_vip', False))
+                    caller_cat = get_patient_category_priority(caller_pat, allocation=allocation, bookings=[booking])
+                    caller_ranks = get_patient_priority_ranks(
+                        caller_cat,
+                        is_vip=caller_vip,
+                        allocation=allocation,
+                        bookings=[booking],
+                    )
+                    pat_reg_no = getattr(caller_pat, 'pat_reg_no', None) if caller_pat else None
+                    occ_qs = Booking.objects.filter(
+                        date=target_date,
+                        status__in=['scheduled', 'allocated', 'BOOKED'],
+                    ).exclude(allocation__status='cancelled').exclude(pk=booking_id).exclude(allocation_id=therapy_allocation_id)
+                    if pat_reg_no:
+                        occ_qs = occ_qs.filter(allocation__patient__pat_reg_no=pat_reg_no)
+                    else:
+                        occ_qs = occ_qs.filter(allocation__patient_id=patient_id)
+                    occ_hard_bks = []
+                    can_displace_all = True
+                    for occ_bk in occ_qs.select_related('allocation', 'allocation__patient', 'timeslot'):
+                        occ_alloc = occ_bk.allocation
+                        if not occ_alloc:
+                            continue
+                        occ_sess = get_slot_session(occ_bk.timeslot or getattr(occ_alloc, 'timeslot', None))
+                        if occ_sess != slot_session:
+                            continue
+                        occ_th_name = occ_bk.snapshot_therapy_name or occ_alloc.therapy_name
+                        occ_th_code = getattr(occ_alloc, 'therapy_code', None)
+                        if not is_hard_treatment(occ_alloc, therapy_name=occ_th_name, therapy_code=occ_th_code):
+                            continue
+                        occ_pat = getattr(occ_alloc, 'patient', None)
+                        occ_vip = bool(is_patient_vip(occ_pat) or getattr(occ_bk, 'is_vip', False) or getattr(occ_alloc, 'is_vip', False))
+                        occ_cat = get_patient_category_priority(occ_pat, allocation=occ_alloc, bookings=[occ_bk])
+                        occ_ranks = get_patient_priority_ranks(
+                            occ_cat,
+                            is_vip=occ_vip,
+                            allocation=occ_alloc,
+                            bookings=[occ_bk],
+                        )
+                        if tuple(caller_ranks) < tuple(occ_ranks):
+                            occ_hard_bks.append(occ_bk)
+                        else:
+                            can_displace_all = False
+                            break
+                    if can_displace_all and occ_hard_bks:
+                        for occ_bk in occ_hard_bks:
+                            print(f"[HARD SESSION PRIORITY] Displacing lower-priority booking {occ_bk.pk} ({occ_bk.allocation.therapy_name}) for booking {booking_id} ({therapy_name})")
+                            cleanup_failed_booking_resources(occ_bk, failure_reason="hard_treatment_same_session_conflict")
+                        has_hard_conflict = patient_has_hard_treatment_in_session(
+                            patient_id=patient_id,
+                            target_date=target_date,
+                            session=slot_session,
+                            exclude_booking_id=booking_id,
+                            exclude_allocation_id=therapy_allocation_id,
+                            in_memory_tasks=tasks
+                        )
+                except Exception as _disp_err:
+                    print(f"[HARD SESSION PRIORITY] Displacement check error: {_disp_err}")
+
+            if has_hard_conflict:
                 reason = "hard_treatment_same_session_conflict"
                 print(f"[CONTINUITY PASS2] Booking {booking_id}: SKIPPING due to hard_treatment_same_session_conflict for patient {patient_id} in {slot_session} session on {target_date}")
                 try:

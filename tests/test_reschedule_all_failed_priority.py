@@ -182,9 +182,9 @@ class RescheduleAllFailedPriorityTests(TestCase):
         r_norm = get_patient_priority_ranks(2, has_preferred=False, is_vip=False, allocation=norm_alloc)
 
         self.assertLess(r_vip, r_pref)
-        self.assertLess(r_pref, r_wc)
-        self.assertLess(r_wc, r_vam)
-        self.assertLess(r_vam, r_vasthi)
+        self.assertLess(r_pref, r_vam)
+        self.assertLess(r_vam, r_wc)
+        self.assertLess(r_wc, r_vasthi)
         self.assertLess(r_vasthi, r_dp)
         self.assertLess(r_dp, r_norm)
 

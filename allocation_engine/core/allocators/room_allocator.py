@@ -167,14 +167,14 @@ def _try_displace_lower_priority_room(
             caller_alloc = caller_booking.allocation
             if not patient:
                 patient = getattr(caller_alloc, 'patient', None)
-            if not is_wheelchair and (
+    if not is_wheelchair:
+        if caller_booking:
+            is_wheelchair = bool(
                 getattr(caller_booking, 'is_wheelchair', False)
                 or (caller_alloc and getattr(caller_alloc, 'is_wheelchair', False))
-            ):
-                is_wheelchair = True
-
-    if not is_wheelchair and patient and getattr(patient, 'is_wheelchair', False):
-        is_wheelchair = True
+            )
+        elif patient and getattr(patient, 'is_wheelchair', False):
+            is_wheelchair = True
 
     caller_ranks = _get_patient_priority_tuple(patient, allocation=caller_alloc, booking=caller_booking)
     if caller_ranks[:5] == (1, 1, 1, 1, 1):
@@ -419,20 +419,22 @@ def _find_available_treatment_room(
                 except Exception:
                     pass
 
-    # Auto-detect wheelchair requirement from booking or patient if not explicitly passed
+    # Auto-detect wheelchair requirement from booking/allocation; only fall back to patient
+    # when no booking record is present (so unchecking wheelchair on a therapy is respected).
     if not is_wheelchair:
+        found_booking = None
         if booking_id:
             try:
                 from Sheduling.models import Booking
-                b = Booking.objects.filter(pk=booking_id).first()
-                if b and (
-                    getattr(b, 'is_wheelchair', False)
-                    or (b.allocation and getattr(b.allocation, 'is_wheelchair', False))
+                found_booking = Booking.objects.select_related('allocation').filter(pk=booking_id).first()
+                if found_booking and (
+                    getattr(found_booking, 'is_wheelchair', False)
+                    or (found_booking.allocation and getattr(found_booking.allocation, 'is_wheelchair', False))
                 ):
                     is_wheelchair = True
             except Exception:
                 pass
-        if not is_wheelchair and patient:
+        if not is_wheelchair and found_booking is None and patient:
             if getattr(patient, 'is_wheelchair', False):
                 is_wheelchair = True
 

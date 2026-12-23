@@ -136,8 +136,8 @@ def get_patient_priority_ranks(
     Return priority tuple in strict scheduling order:
       1. VIP (vip_rank=0)
       2. Preferred Therapist (roster_rank=0)
-      3. Wheelchair (wc_rank=0)
-      4. 6:30 Vamanam (vamanam_rank=0)
+      3. 6:30 Vamanam (vamanam_rank=0)
+      4. Wheelchair (wc_rank=0)
       5. 8:30 Vasthi (vasthi_rank=0)
       6. Category tier (cat_rank: 0=Wheelchair, 1=Dhara & Pizhichil, 2=Normal)
     """
@@ -146,4 +146,4 @@ def get_patient_priority_ranks(
     vip_rank = 0 if is_vip else 1
     vamanam_rank = 0 if is_vamanam_patient(allocation=allocation, bookings=bookings) else 1
     vasthi_rank = 0 if is_vasthi_patient(allocation=allocation, bookings=bookings) else 1
-    return (vip_rank, roster_rank, wc_rank, vamanam_rank, vasthi_rank, cat_rank)
+    return (vip_rank, roster_rank, vamanam_rank, wc_rank, vasthi_rank, cat_rank)
