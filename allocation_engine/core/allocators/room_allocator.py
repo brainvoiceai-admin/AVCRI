@@ -254,6 +254,12 @@ def _try_displace_lower_priority_room(
 
         occ_alloc = getattr(occ_bk, 'allocation', None)
         occ_pat = getattr(occ_alloc, 'patient', None) if occ_alloc else None
+        occ_th_name = getattr(occ_alloc, 'therapy_name', None) or getattr(occ_bk, 'snapshot_therapy_name', None)
+        occ_th_code = getattr(occ_alloc, 'therapy_code', None)
+        if is_steam_therapy_treatment(occ_th_name, therapy_code=occ_th_code) and getattr(room, 'is_steam_room', False):
+            continue
+        if is_vamanam_treatment(occ_th_name, therapy_code=occ_th_code) and getattr(room, 'is_vamanam_room', False):
+            continue
         occ_ranks = _get_patient_priority_tuple(occ_pat, allocation=occ_alloc, booking=occ_bk)
         if tuple(caller_ranks) >= tuple(occ_ranks):
             continue

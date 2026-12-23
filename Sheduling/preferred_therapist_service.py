@@ -2791,9 +2791,24 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
                 continue
         else:
             if other_vip_conflict_exists:
-                booking.status = 'failed'
-                booking.failure_reason = 'Preferred therapist is assigned to another VIP patient at this slot. Change slot to reschedule.'
-                booking.save(update_fields=['status', 'failure_reason'])
+                from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
+                vip_msg = 'Preferred therapist is assigned to another VIP patient at this slot. Change slot to reschedule.'
+                cleanup_failed_booking_resources(booking, failure_reason=vip_msg)
+                if not is_vip_booking and (has_run_for_date or existing_tbs or booking.status in ('scheduled', 'failed')):
+                    try:
+                        from allocation_engine.rescheduling.visit_rescheduler import expand_therapies_for_visit
+                        resched_tasks = expand_therapies_for_visit(allocation.id, b_date, create_bookings=True)
+                        booking.refresh_from_db()
+                        moved_to_alt_slot = bool(booking.timeslot_id and booking.timeslot_id != slot.id)
+                        if moved_to_alt_slot and isinstance(resched_tasks, list) and any(t.get('status') == 'BOOKED' for t in resched_tasks):
+                            booking.status = 'scheduled'
+                            booking.failure_reason = ''
+                            booking.save(update_fields=['status', 'failure_reason'])
+                        else:
+                            cleanup_failed_booking_resources(booking, failure_reason=vip_msg)
+                    except Exception as resched_err:
+                        print(f"[WARN] Reschedule fallback failed for booking {booking.pk}: {resched_err}")
+                        cleanup_failed_booking_resources(booking, failure_reason=vip_msg)
             elif has_run_for_date or existing_tbs or booking.status in ('scheduled', 'failed'):
                 from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
                 cleanup_failed_booking_resources(booking, failure_reason="insufficient_therapists_available")
