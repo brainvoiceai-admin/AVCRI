@@ -2790,7 +2790,7 @@ def reassign_patient_upcoming_bookings_with_roster(patient_reg_no, from_date=Non
                 reassigned_count += 1
                 continue
         else:
-            if other_vip_conflict_exists and is_vip_booking:
+            if other_vip_conflict_exists:
                 booking.status = 'failed'
                 booking.failure_reason = 'Preferred therapist is assigned to another VIP patient at this slot. Change slot to reschedule.'
                 booking.save(update_fields=['status', 'failure_reason'])

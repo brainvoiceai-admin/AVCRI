@@ -170,22 +170,26 @@ class RescheduleAllFailedPriorityTests(TestCase):
         from allocation_engine.core.allocators.prioritization import get_patient_priority_ranks
 
         vam_alloc = SimpleNamespace(therapy_name="Vamanam", therapy_code="THEB126")
+        vasthi_alloc = SimpleNamespace(therapy_name="Matra Vasthi", therapy_code="THEB998")
         norm_alloc = SimpleNamespace(therapy_name="Abhyangam", therapy_code="THEB999")
 
         r_wc = get_patient_priority_ranks(0, has_preferred=False, is_vip=False, allocation=norm_alloc)
         r_pref = get_patient_priority_ranks(2, has_preferred=True, is_vip=False, allocation=norm_alloc)
         r_vip = get_patient_priority_ranks(2, has_preferred=False, is_vip=True, allocation=norm_alloc)
         r_vam = get_patient_priority_ranks(2, has_preferred=False, is_vip=False, allocation=vam_alloc)
+        r_vasthi = get_patient_priority_ranks(2, has_preferred=False, is_vip=False, allocation=vasthi_alloc)
         r_dp = get_patient_priority_ranks(1, has_preferred=False, is_vip=False, allocation=norm_alloc)
         r_norm = get_patient_priority_ranks(2, has_preferred=False, is_vip=False, allocation=norm_alloc)
 
-        self.assertLess(r_wc, r_pref)
-        self.assertLess(r_pref, r_vip)
-        self.assertLess(r_vip, r_vam)
-        self.assertLess(r_vam, r_dp)
+        self.assertLess(r_vip, r_pref)
+        self.assertLess(r_pref, r_wc)
+        self.assertLess(r_wc, r_vam)
+        self.assertLess(r_vam, r_vasthi)
+        self.assertLess(r_vasthi, r_dp)
         self.assertLess(r_dp, r_norm)
 
     def test_room_displacement_wheelchair_moves_normal_patient_to_alternative_room(self):
+        from datetime import timedelta
         from Patient.models import TreatmentRoom, RoomBooking
         from allocation_engine.core.allocators.room_allocator import (
             allocate_treatment_room,
@@ -296,3 +300,78 @@ class RescheduleAllFailedPriorityTests(TestCase):
         self.assertTrue(can_displace_therapist_for_slot(tm, TEST_DATE, self.slot_0830, caller_priority_ranks=pref_ranks))
         norm_ranks = get_patient_priority_ranks(2, has_preferred=False, is_vip=False, allocation=a_norm)
         self.assertFalse(can_displace_therapist_for_slot(tm, TEST_DATE, self.slot_0830, caller_priority_ranks=norm_ranks))
+
+    def test_two_hard_treatments_same_patient_ordered_by_priority(self):
+        from allocation_engine.core.allocators.prioritization import (
+            get_patient_category_priority,
+            get_patient_priority_ranks,
+        )
+
+        pat = PatientSnapshot.objects.create(
+            pat_reg_no="880041", pat_name="Two Hard Pat", pat_sex="Male", pat_age="40", pat_room_no="DS-1"
+        )
+        hard_norm = TherapyAllocation.objects.create(
+            patient=pat, therapy_code="THEB999", therapy_name="Navara Kizhi",
+            timeslot=self.slot_0830, from_date=TEST_DATE, to_date=TEST_DATE, days=1, status="draft",
+        )
+        hard_dp = TherapyAllocation.objects.create(
+            patient=pat, therapy_code=self.dp_therapy.therapy_code, therapy_name=self.dp_therapy.therapy_name,
+            timeslot=self.slot_0830, from_date=TEST_DATE, to_date=TEST_DATE, days=1, status="draft",
+        )
+        hard_vasthi = TherapyAllocation.objects.create(
+            patient=pat, therapy_code="THEB997", therapy_name="Matra Vasthi",
+            timeslot=self.slot_0830, from_date=TEST_DATE, to_date=TEST_DATE, days=1, status="draft",
+        )
+        from masters.models import SlotMaster
+        from datetime import time as dt_time
+        slot_0630, _ = SlotMaster.objects.get_or_create(
+            slot_number=301,
+            defaults={"slot_time": dt_time(6, 30), "slot_name": "Slot 06:30 AM", "is_vamanam_slot": True, "is_active": True},
+        )
+        hard_vam = TherapyAllocation.objects.create(
+            patient=pat, therapy_code="THEB126", therapy_name="Vamanam",
+            timeslot=slot_0630, from_date=TEST_DATE, to_date=TEST_DATE, days=1, status="draft",
+        )
+
+        ordered = sorted(
+            [hard_norm, hard_dp, hard_vasthi, hard_vam],
+            key=lambda al: get_patient_priority_ranks(
+                get_patient_category_priority(pat, allocation=al),
+                has_preferred=False,
+                is_vip=False,
+                allocation=al,
+            ),
+        )
+        self.assertEqual([a.therapy_name for a in ordered], ["Vamanam", "Matra Vasthi", self.dp_therapy.therapy_name, "Navara Kizhi"])
+
+    def test_vasthi_room_continuity_reuses_previous_room(self):
+        from datetime import timedelta
+        from Patient.models import TreatmentRoom
+        from allocation_engine.rules.vasthi import allocate_vasthi_treatment_room
+
+        TreatmentRoom.objects.get_or_create(room_no="TR-1", defaults={"is_active": True})
+        tr2, _ = TreatmentRoom.objects.get_or_create(room_no="TR-2", defaults={"is_active": True})
+
+        pat = PatientSnapshot.objects.create(
+            pat_reg_no="880051", pat_name="Vasthi Cont Pat", pat_sex="Male", pat_age="45", pat_room_no="DS-1"
+        )
+        prev_date = TEST_DATE - timedelta(days=1)
+        prev_alloc = TherapyAllocation.objects.create(
+            patient=pat, therapy_code="THEB997", therapy_name="Kashaya Vasthi",
+            timeslot=self.slot_0830, room=tr2, from_date=prev_date, to_date=TEST_DATE, days=2, status="allocated",
+        )
+        Booking.objects.create(
+            allocation=prev_alloc, date=prev_date, timeslot=self.slot_0830,
+            room=tr2, status="scheduled", snapshot_therapy_name="Kashaya Vasthi",
+        )
+
+        chosen = allocate_vasthi_treatment_room(
+            date=TEST_DATE,
+            time_slot=self.slot_0830,
+            therapy_name="Kashaya Vasthi",
+            patient_id=pat.id,
+            patient_staying_room="DS-1",
+            patient=pat,
+        )
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.room_no, "TR-2")

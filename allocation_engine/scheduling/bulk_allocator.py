@@ -70,6 +70,7 @@ def bulk_allocate_for_date(target_date_str):
     """
     from datetime import datetime
     from Sheduling.models import TherapyAllocation, TherapistContinuityPlan
+    from Sheduling.vip_service import is_patient_vip
     
     try:
         target_date = datetime.strptime(target_date_str, '%Y-%m-%d').date()
@@ -85,6 +86,8 @@ def bulk_allocate_for_date(target_date_str):
     draft_bookings_qs = Booking.objects.filter(
         date=target_date,
         status='draft'
+    ).exclude(
+        allocation__status='cancelled'
     ).select_related('allocation', 'allocation__patient')
     
     if not draft_bookings_qs.exists():
@@ -175,7 +178,6 @@ def bulk_allocate_for_date(target_date_str):
         alloc = getattr(first_bk, 'allocation', None) if first_bk else None
         pat = getattr(alloc, 'patient', None) if alloc else None
 
-        from Sheduling.vip_service import is_patient_vip
         is_vip = is_patient_vip(pat) or getattr(first_bk, 'is_vip', False) or getattr(alloc, 'is_vip', False)
         is_op = _is_patient_op(pat)
         has_roster = _has_preferred_therapist(pat)
@@ -202,8 +204,26 @@ def bulk_allocate_for_date(target_date_str):
         by_patient.items(),
         key=_booking_priority_sort_key
     )
+    def _single_booking_priority_key(bk):
+        alloc = getattr(bk, 'allocation', None)
+        pat = getattr(alloc, 'patient', None) if alloc else None
+        is_vip = bool(
+            is_patient_vip(pat)
+            or getattr(bk, 'is_vip', False)
+            or (alloc and getattr(alloc, 'is_vip', False))
+        )
+        cat_rank = get_patient_category_priority(pat, allocation=alloc, bookings=[bk])
+        ranks = get_patient_priority_ranks(
+            cat_rank,
+            has_preferred=_has_preferred_therapist(pat),
+            is_vip=is_vip,
+            allocation=alloc,
+            bookings=[bk],
+        )
+        return (*ranks, getattr(alloc, 'from_date', target_date), bk.allocation_id or 0)
+
     for pid, bookings in sorted_by_patient:
-        bookings.sort(key=lambda bk: getattr(bk.allocation, 'from_date', target_date))
+        bookings.sort(key=_single_booking_priority_key)
         ordered_bookings.extend(bookings)
     
     # Derive the unique allocations from these ordered bookings (preserving sort order!)
@@ -309,7 +329,6 @@ def bulk_allocate_for_date(target_date_str):
     
     # Compute priority for each allocation once:
     # Wheelchair -> Preferred Therapist -> VIP -> Vamanam -> Dhara & Pizhichil -> Normal, IP over OP
-    from Sheduling.vip_service import is_patient_vip
     allocation_priorities = []
     for allocation in draft_allocations:
         patient_obj = getattr(allocation, 'patient', None)
@@ -397,12 +416,11 @@ def bulk_allocate_for_date(target_date_str):
         IP patients (op_rank=0) strictly prioritized over OP (op_rank=1).
         Patients with earlier 'from start' date get processed first so first-day therapists are assigned to them."""
         if patient_id is None:
-            return (1, 1, 1, 1, 2, 1, 3, 0, 999999)
+            return (1, 1, 1, 1, 1, 2, 1, 3, 0, 999999)
         bks = patient_bookings_map[patient_id]
         first_pat = bks[0].allocation.patient if bks else None
         cat_rank = get_patient_category_priority(first_pat, bookings=bks)
         
-        from Sheduling.vip_service import is_patient_vip
         is_vip = is_patient_vip(first_pat)
         if not is_vip and bks:
             is_vip = any(getattr(b, 'is_vip', False) or getattr(b.allocation, 'is_vip', False) for b in bks)
@@ -450,7 +468,7 @@ def bulk_allocate_for_date(target_date_str):
         # create competing PASS 1 TherapistBooking locks.
         patient_bookings.sort(
             key=lambda bk: allocation_id_to_priority.get(
-                bk.allocation_id, (1, 1, 2, 1, 3, 0)
+                bk.allocation_id, (1, 1, 1, 1, 1, 2, 1, 3, 0)
             ) + (getattr(bk.allocation, 'from_date', target_date), bk.allocation_id or 0)
         )
         claimed_slots_for_patient = set()

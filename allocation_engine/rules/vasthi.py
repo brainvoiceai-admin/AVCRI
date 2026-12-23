@@ -180,6 +180,44 @@ def allocate_vasthi_treatment_room(
                 return cand
         return None
 
+    # 0. Vasthi room continuity: reuse last_room or patient's previous Vasthi room if available
+    continuity_room_nos = []
+    if last_room:
+        lr_no = last_room if isinstance(last_room, str) else getattr(last_room, "room_no", None)
+        if lr_no:
+            continuity_room_nos.append(str(lr_no).strip())
+    pid = patient_id or (getattr(patient, "id", None) if patient else None)
+    if pid:
+        try:
+            prev_vasthi_bks = (
+                Booking.objects.filter(
+                    allocation__patient_id=pid,
+                    room__isnull=False,
+                    room__is_active=True,
+                )
+                .exclude(status="cancelled")
+                .exclude(allocation__status="cancelled")
+                .select_related("room", "allocation")
+                .order_by("-date", "-id")
+            )
+            if date:
+                prev_vasthi_bks = prev_vasthi_bks.filter(date__lt=date)
+            for pbk in prev_vasthi_bks:
+                th_name = pbk.snapshot_therapy_name or (pbk.allocation.therapy_name if pbk.allocation else None)
+                th_code = pbk.allocation.therapy_code if pbk.allocation else None
+                if is_vasthi_treatment(therapy_name=th_name, therapy_code=th_code):
+                    r_no = pbk.room.room_no
+                    if r_no and r_no not in continuity_room_nos:
+                        continuity_room_nos.append(r_no)
+                    break
+        except Exception:
+            pass
+    for cont_rno in continuity_room_nos:
+        cont_room = check_room_availability(cont_rno)
+        if cont_room:
+            print(f"[VASTHI ROOM CONTINUITY] Reusing previous Vasthi room {cont_room.room_no} for patient {pid}.")
+            return cont_room
+
     staying_room_str = str(patient_staying_room or "").strip().upper()
     is_cottage = staying_room_str.startswith("CT")
 

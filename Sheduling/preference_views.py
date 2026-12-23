@@ -618,7 +618,7 @@ def reallocate_patient_future_bookings(patient_id):
             affected_allocations.add(alloc)
 
             # Check if Final Schedule was actually run for this booking's date
-            has_final_schedule = FinalScheduleRun.objects.filter(run_date=booking.date).exists()
+            has_final_schedule = FinalScheduleRun.objects.filter(run_date=booking.date, status=FinalScheduleRun.Status.SUCCESS).exists()
 
             if not has_final_schedule:
                 # Final Schedule has NOT been run for this date -> MUST remain/be set to 'draft'

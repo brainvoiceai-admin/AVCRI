@@ -177,7 +177,7 @@ def _try_displace_lower_priority_room(
         is_wheelchair = True
 
     caller_ranks = _get_patient_priority_tuple(patient, allocation=caller_alloc, booking=caller_booking)
-    if caller_ranks[:4] == (1, 1, 1, 1):
+    if caller_ranks[:5] == (1, 1, 1, 1, 1):
         return None
 
     effective_code = therapy_code or getattr(caller_alloc, 'therapy_code', None)

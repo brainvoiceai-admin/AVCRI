@@ -148,7 +148,7 @@ def allocate_therapists_with_grade_substitution(date, time_slot, therapy_require
     )
 
 
-def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req, needs_room_flag, needs_bath_flag, used_slots, create_bookings, patient_id, last_allocation, AllocationAttempt, allow_helping_fallback=False):
+def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req, needs_room_flag, needs_bath_flag, used_slots, create_bookings, patient_id, last_allocation, AllocationAttempt, allow_helping_fallback=False, allow_grade_substitution=True):
     """
     Try to allocate room + therapists for this canonical_slot.
     Returns (task_dict, success_bool, reason_if_failed)
@@ -834,7 +834,7 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
     
     # FALLBACK: If normal allocation failed, try with aggressive grade substitution
     use_grade_substitution = False
-    if len(candidate_therapists) < req_total:
+    if allow_grade_substitution and len(candidate_therapists) < req_total:
         print(f"[RESCHEDULE FALLBACK] Normal allocation failed: found {len(candidate_therapists)}/{req_total} therapists")
         print(f"[RESCHEDULE FALLBACK] Attempting allocation with grade substitution (Senior/Super Senior can fill Junior/Trainee slots)")
         
@@ -927,7 +927,7 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                     needs_bath_flag,
                     patient_gender=pat_sex,
                     patient_id=patient_reg_no,
-                    allow_helping_fallback=True,
+                    allow_helping_fallback=allow_helping_fallback,
                     patient_age=pat_age
                 )
                 if len(candidate_therapists) < req_total:
@@ -938,7 +938,7 @@ def attempt_allocate_slot(allocation, booking, date, canonical_slot, therapy_req
                         last_therapists if last_therapists else None,
                         needs_bath_flag,
                         patient_gender=pat_sex,
-                        allow_helping_fallback=True,
+                        allow_helping_fallback=allow_helping_fallback,
                         patient_age=pat_age,
                         patient_id=patient_reg_no,
                         create_audit_logs=create_bookings,

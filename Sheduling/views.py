@@ -279,6 +279,38 @@ def _summarize_allocation_bookings(allocation, bookings=None):
     return status_counts, status_summary, overall_status
 
 
+_EXT_DB_UNREACHABLE_UNTIL = {}
+
+
+def _is_external_db_reachable(alias, timeout=1.0):
+    """Fast TCP check for external SQL Server aliases so offline/dev reloads don't block 15s+ per alias."""
+    import socket
+    import time as _time
+    from django.conf import settings as _dj_settings
+
+    cfg = (_dj_settings.DATABASES or {}).get(alias) or {}
+    host = (cfg.get('HOST') or '').strip()
+    if not host:
+        return True
+    try:
+        port = int(cfg.get('PORT') or 1433)
+    except Exception:
+        port = 1433
+
+    cache_key = (host, port)
+    now = _time.monotonic()
+    if _EXT_DB_UNREACHABLE_UNTIL.get(cache_key, 0) > now:
+        return False
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            _EXT_DB_UNREACHABLE_UNTIL.pop(cache_key, None)
+            return True
+    except OSError:
+        _EXT_DB_UNREACHABLE_UNTIL[cache_key] = now + 60.0
+        return False
+
+
 def _refresh_patient_staying_rooms(reg_nos):
     """
     Refresh PatientSnapshot.pat_room_no for the given patient reg nos from external source tables.
@@ -303,26 +335,27 @@ def _refresh_patient_staying_rooms(reg_nos):
 
         # Preferred: Treatment table (has Pat_Room_No as string).
         # Must use iptherapy_db (same source used by room search API).
-        try:
-            from MySql_Data_pull.models import Treatment
-            rows = list(
-                Treatment.objects.using('iptherapy_db')
-                .filter(Pat_Reg_No__in=reg_nos)
-                .values('Pat_Reg_No', 'Pat_Room_No')
-            )
-            for r in rows:
-                k = str(r.get('Pat_Reg_No') or '').strip()
-                v = r.get('Pat_Room_No')
-                if k and v is not None and str(v).strip() != '':
-                    room_by_reg[k] = str(v).strip()
-            if rows:
-                source = 'Treatment'
-        except Exception:
-            pass
+        if _is_external_db_reachable('iptherapy_db'):
+            try:
+                from MySql_Data_pull.models import Treatment
+                rows = list(
+                    Treatment.objects.using('iptherapy_db')
+                    .filter(Pat_Reg_No__in=reg_nos)
+                    .values('Pat_Reg_No', 'Pat_Room_No')
+                )
+                for r in rows:
+                    k = str(r.get('Pat_Reg_No') or '').strip()
+                    v = r.get('Pat_Room_No')
+                    if k and v is not None and str(v).strip() != '':
+                        room_by_reg[k] = str(v).strip()
+                if rows:
+                    source = 'Treatment'
+            except Exception:
+                pass
 
         # Fallback: Registration table (pat_room_no is numeric; only works for numeric reg nos).
         # Use therapy_db alias explicitly to stay aligned with patient/room searches.
-        if not room_by_reg:
+        if not room_by_reg and _is_external_db_reachable('therapy_db'):
             try:
                 from MySql_Data_pull.models import Registration
                 numeric_regs = []
@@ -348,7 +381,7 @@ def _refresh_patient_staying_rooms(reg_nos):
             except Exception:
                 pass
 
-        if not room_by_reg:
+        if not room_by_reg and _is_external_db_reachable('therapy_db'):
             return {'success': True, 'updated': 0, 'source': source}
 
         # Normalize room display consistently with the rest of the app
@@ -1464,7 +1497,7 @@ def therapy_entry(request):
                     from .models import FinalScheduleRun
                     from final_allocation import expand_therapies_for_visit
                     for d in daterange(parse_date(resume_from), parse_date(resume_to)):
-                        if FinalScheduleRun.objects.filter(run_date=d).exists():
+                        if FinalScheduleRun.objects.filter(run_date=d, status=FinalScheduleRun.Status.SUCCESS).exists():
                             try:
                                 # Debug: Check booking state before calling algorithm
                                 booking_check = Booking.objects.filter(allocation=allocation, date=d).first()
@@ -2003,7 +2036,7 @@ def therapy_entry(request):
 
                         # Only run allocation for dates where FinalScheduleRun exists.
                         # If final schedule has not run for this date, keep as draft (no room/therapist allocation).
-                        if not FinalScheduleRun.objects.filter(run_date=d).exists():
+                        if not FinalScheduleRun.objects.filter(run_date=d, status=FinalScheduleRun.Status.SUCCESS).exists():
                             try:
                                 day_booking_ids = list(day_bookings.values_list('id', flat=True))
                                 BookingAssignment.objects.filter(booking_id__in=day_booking_ids).update(status='released')
@@ -2146,7 +2179,7 @@ def therapy_entry(request):
                         if d <= lock_upto_date:
                             continue
                         # Check if Final Schedule has already run for this date
-                        if FinalScheduleRun.objects.filter(run_date=d).exists():
+                        if FinalScheduleRun.objects.filter(run_date=d, status=FinalScheduleRun.Status.SUCCESS).exists():
                             # Check if booking exists (create if it doesn't)
                             booking = Booking.objects.filter(allocation=allocation, date=d).first()
                             if not booking:
@@ -2713,7 +2746,7 @@ def therapy_entry(request):
                             # Skip locked past dates (< today).
                             if single_date <= lock_upto_date:
                                 continue
-                            if FinalScheduleRun.objects.filter(run_date=single_date).exists():
+                            if FinalScheduleRun.objects.filter(run_date=single_date, status=FinalScheduleRun.Status.SUCCESS).exists():
                                 dates_with_final_schedule.append(single_date)
                         
                         # Process each date that has Final Schedule run
@@ -5282,7 +5315,7 @@ def allocate_therapy(request):
                     any_succeeded = False
                     any_failed = False
                     for d in daterange(from_date, to_date):
-                        if FinalScheduleRun.objects.filter(run_date=d).exists():
+                        if FinalScheduleRun.objects.filter(run_date=d, status=FinalScheduleRun.Status.SUCCESS).exists():
                             try:
                                 result = bulk_allocate_for_date(d.strftime('%Y-%m-%d'))
                                 try:
@@ -6109,8 +6142,8 @@ def final_schedule_status_api(request):
         return JsonResponse({'error': 'invalid date'}, status=400)
 
     from .models import FinalScheduleRun
-    already = FinalScheduleRun.objects.filter(run_date=target_date).exists()
     run = FinalScheduleRun.objects.filter(run_date=target_date).first()
+    already = bool(run and run.status == FinalScheduleRun.Status.SUCCESS)
     return JsonResponse({
         'date': date_str,
         'already_run': bool(already),
@@ -6154,8 +6187,8 @@ def final_schedule_api(request):
                     'error': 'Final Schedule is not available for past dates. Please select today or a future date.',
                 }, status=400)
 
-            # Check marker table
-            if FinalScheduleRun.objects.filter(run_date=target_date).exists():
+            # Check marker table (only a successful run locks Final Schedule for this date)
+            if FinalScheduleRun.objects.filter(run_date=target_date, status=FinalScheduleRun.Status.SUCCESS).exists():
                 return JsonResponse({
                     'error': 'Final Schedule has already been run for this date. New therapies will be automatically scheduled when added.',
                     'already_run': True,
@@ -7515,6 +7548,7 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
         needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
         patient_id=patient_id, last_allocation=dummy_reg_alloc,
         AllocationAttempt=None, allow_helping_fallback=False,
+        allow_grade_substitution=False,
     )
     is_valid = _valid(task, ok)
     if not is_valid and has_cont:
@@ -7523,6 +7557,7 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
             needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
             patient_id=patient_id, last_allocation=empty_alloc,
             AllocationAttempt=None, allow_helping_fallback=False,
+            allow_grade_substitution=False,
         )
         if _valid(task2, ok2):
             is_valid = True
@@ -7544,6 +7579,7 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
             needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
             patient_id=patient_id, last_allocation=dummy_reg_alloc,
             AllocationAttempt=None, allow_helping_fallback=True,
+            allow_grade_substitution=False,
         )
         ht_valid = _valid(ht_task, ht_ok)
         if not ht_valid and has_cont:
@@ -7552,6 +7588,7 @@ def _evaluate_live_failure_reason_for_booking(booking, target_date):
                 needs_room_flag, needs_bath_flag, used_slots=[], create_bookings=False,
                 patient_id=patient_id, last_allocation=empty_alloc,
                 AllocationAttempt=None, allow_helping_fallback=True,
+                allow_grade_substitution=False,
             )
             if _valid(ht_task2, ht_ok2):
                 ht_task, ht_valid = ht_task2, True
@@ -7932,6 +7969,7 @@ def reschedule_options_api(request):
                         last_allocation=dummy_registered_allocation,
                         AllocationAttempt=None,
                         allow_helping_fallback=False,
+                        allow_grade_substitution=False,
                     )
                     if not reg_ok and (dummy_last_allocation.get('therapists') or dummy_last_allocation.get('continuity_assigned')):
                         _, reg_ok, reg_reason = attempt_allocate_slot(
@@ -7948,6 +7986,7 @@ def reschedule_options_api(request):
                             last_allocation={'therapists': [], 'continuity_assigned': {}, 'history_checked': True},
                             AllocationAttempt=None,
                             allow_helping_fallback=False,
+                            allow_grade_substitution=False,
                         )
                     if not reg_ok and reg_reason:
                         reg_slot_live_reason = str(reg_reason)

@@ -9,6 +9,7 @@ from allocation_engine.core.allocators.prioritization import (
     get_patient_category_priority,
     get_patient_priority_ranks,
     is_vamanam_patient,
+    is_vasthi_patient,
 )
 from allocation_engine.core.allocators.slot_policy import (
     allocate_treatment_slot,
@@ -43,6 +44,7 @@ __all__ = [
     'get_patient_category_priority',
     'get_patient_priority_ranks',
     'is_vamanam_patient',
+    'is_vasthi_patient',
     'get_allowed_slot_values',
     'allocate_treatment_slot',
     'RoomAllocationConfig',

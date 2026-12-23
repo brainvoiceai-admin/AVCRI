@@ -1620,6 +1620,10 @@ function executeFinalSchedule(selectedDate) {
                 if (schedDateInput && selectedDate) {
                     schedDateInput.value = selectedDate;
                 }
+                const failedDateInput = document.getElementById('failed-date');
+                if (failedDateInput && selectedDate) {
+                    failedDateInput.value = selectedDate;
+                }
                 loadTherapyData('draft', selectedDate);
                 clearDraftConflictPanel();
                 loadTherapyData('failed', selectedDate);
