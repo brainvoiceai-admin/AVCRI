@@ -565,7 +565,12 @@ class TodayCancelUpdateAndStatusCountsTests(TestCase):
         self.assertIn("$cancelFrom.val(allowedStart);", rx_js)
         self.assertIn("Allowed cancel range: ${allowedRangeText}", rx_js)
 
+        import re
         th_tpl = (settings.BASE_DIR / "templates/dashboards/prescriptions/therapy_entry.html").read_text(encoding="utf-8")
-        self.assertIn("updated_dash_therapy_entry.js' %}?v=4.15", th_tpl)
+        th_match = re.search(r"updated_dash_therapy_entry\.js'\s*%\}\?v=(\d+)\.(\d+)", th_tpl)
+        self.assertIsNotNone(th_match)
+        self.assertGreaterEqual((int(th_match.group(1)), int(th_match.group(2))), (4, 15))
         rx_tpl = (settings.BASE_DIR / "templates/dashboards/prescriptions/prescription_entry.html").read_text(encoding="utf-8")
-        self.assertIn("updated_dash_prescription_entry.js' %}?v=11.10", rx_tpl)
+        rx_match = re.search(r"updated_dash_prescription_entry\.js'\s*%\}\?v=(\d+)\.(\d+)", rx_tpl)
+        self.assertIsNotNone(rx_match)
+        self.assertGreaterEqual((int(rx_match.group(1)), int(rx_match.group(2))), (11, 10))

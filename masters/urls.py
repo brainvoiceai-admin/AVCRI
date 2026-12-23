@@ -130,6 +130,7 @@ urlpatterns = [
     # Therapist Master CRUD
     path('therapists/', views.TherapistMasterManagementView.as_view(), name='therapist_master_manage'),
     path('therapists/add/', views.TherapistMasterCreateView.as_view(), name='therapist_master_add'),
+    path('therapists/generate-code/', views.generate_therapist_code_api, name='therapist_master_generate_code'),
     path('therapists/<int:pk>/update/', views.TherapistMasterUpdateView.as_view(), name='therapist_master_update'),
     path('therapists/<int:pk>/delete/', views.therapist_master_delete, name='therapist_master_delete'),
     path('therapists/<int:pk>/enable/', views.therapist_master_enable, name='therapist_master_enable'),

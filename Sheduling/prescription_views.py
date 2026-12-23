@@ -7,7 +7,12 @@ from django.utils import timezone
 from django.db import transaction
 from django.utils.dateparse import parse_date
 from .models import PrescriptionScheduling, PrescriptionChangeLog, PrescriptionItem, PrescriptionDispatch
-from .decorators import prescription_scheduling_access_required, prescription_scheduling_api_access_required
+from .decorators import (
+    prescription_scheduling_access_required,
+    prescription_scheduling_api_access_required,
+    prescription_history_api_access_required,
+    prescription_history_download_access_required,
+)
 import json
 from datetime import datetime
 from reportlab.lib import colors
@@ -1424,27 +1429,614 @@ def log_prescription_change(patient, prescription_date, action, changed_by, befo
         description=description
     )
 
+def _rx_to_date(val):
+    if val is None:
+        return None
+    if hasattr(val, 'date') and callable(val.date):
+        try:
+            return val.date()
+        except Exception:
+            pass
+    from datetime import date as _date_cls
+    if isinstance(val, _date_cls):
+        return val
+    try:
+        return datetime.strptime(str(val).strip()[:10], '%Y-%m-%d').date()
+    except Exception:
+        return None
+
+
+def _rx_normalize_reg_variants(reg_no):
+    raw = str(reg_no or '').strip()
+    digits = ''.join(ch for ch in raw if ch.isdigit())
+    variants = [raw] if raw else []
+    if digits:
+        variants.append(digits)
+        variants.append(digits.lstrip('0') or '0')
+        if len(digits) <= 6:
+            for pad in (4, 5, 6):
+                variants.append(digits.zfill(pad))
+    return digits, list(dict.fromkeys(v for v in variants if v))
+
+
+def _rx_clean_item_code(val):
+    if val is None:
+        return ''
+    s = str(val).strip()
+    if not s:
+        return ''
+    try:
+        f = float(s)
+        if f.is_integer():
+            return str(int(f))
+    except Exception:
+        pass
+    return s
+
+
+def _rx_safe_int(val, default=0):
+    if val is None:
+        return default
+    try:
+        return int(float(str(val).strip()))
+    except Exception:
+        return default
+
+
+def _rx_lookup_doctor_name(code_str, connections_obj):
+    d_code = str(code_str or '').strip()
+    if not d_code or d_code == '0':
+        return None
+    candidates = [d_code]
+    if d_code.isdigit():
+        candidates.extend([d_code.lstrip('0') or '0', d_code.zfill(3), d_code.zfill(4)])
+    candidates = list(dict.fromkeys(c for c in candidates if c))
+    for db_name in ('therapy_db', 'iptherapy_db'):
+        try:
+            with connections_obj[db_name].cursor() as cursor:
+                placeholders = ', '.join(['%s'] * len(candidates))
+                for table_name in ('[dbo].[Doctor_Master_New]', '[dbo].[doctor_master]'):
+                    try:
+                        cursor.execute(
+                            f"SELECT Doct_Code, Doct_Name FROM {table_name} WHERE Doct_Code IN ({placeholders})",
+                            candidates,
+                        )
+                        row = cursor.fetchone()
+                        if row and row[1]:
+                            return str(row[1]).strip()
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    return None
+
+
+def _rx_build_history_from_local_allocations(reg_variants, cutoff_date, patient_doctor_name, exclude_ongoing_before=None):
+    """
+    Build latest previous-visit prescription history from local Django PrescriptionAllocation.
+    When `exclude_ongoing_before` (e.g. today_local) is provided (used when Registration's
+    current visit date is unavailable), clusters whose prescriptions are still active
+    (max_end >= exclude_ongoing_before) are treated as the current visit and excluded.
+    Returns (history_list, latest_doa_date, fallback_patient_name, fallback_doctor_name).
+    """
+    from .models import PrescriptionAllocation
+
+    qs = (
+        PrescriptionAllocation.objects.filter(
+            patient__pat_reg_no__in=reg_variants,
+            from_date__lt=cutoff_date,
+        )
+        .select_related('patient', 'allocated_by')
+        .order_by('from_date', 'created_at', 'id')
+    )
+
+    valid_allocs = []
+    for p in qs:
+        # Exclude allocations cancelled across their entire original duration before starting
+        if (
+            p.status == 'cancelled'
+            and p.cancelled_date_from
+            and p.cancelled_date_to
+            and p.from_date
+            and p.to_date
+            and p.cancelled_date_from <= p.from_date
+            and p.cancelled_date_to >= p.to_date
+        ):
+            continue
+        valid_allocs.append(p)
+
+    if not valid_allocs:
+        return [], None, None, None
+
+    # Cluster allocations into distinct visits (a gap > 21 days from previous visit's max date starts a new visit)
+    clusters = []
+    cur_cluster = []
+    cur_max_end = None
+    for p in valid_allocs:
+        p_start = p.from_date
+        p_end = p.to_date or p.from_date
+        if not cur_cluster:
+            cur_cluster = [p]
+            cur_max_end = p_end
+        else:
+            gap_days = (p_start - cur_max_end).days if (p_start and cur_max_end) else 0
+            if gap_days > 21:
+                clusters.append((cur_cluster, cur_max_end))
+                cur_cluster = [p]
+                cur_max_end = p_end
+            else:
+                cur_cluster.append(p)
+                if p_end and (cur_max_end is None or p_end > cur_max_end):
+                    cur_max_end = p_end
+    if cur_cluster:
+        clusters.append((cur_cluster, cur_max_end))
+
+    if exclude_ongoing_before is not None:
+        past_clusters = [
+            (cl, max_end) for cl, max_end in clusters
+            if max_end is not None and max_end < exclude_ongoing_before
+        ]
+        if not past_clusters:
+            return [], None, None, None
+        latest_cluster = past_clusters[-1][0]
+    else:
+        latest_cluster = clusters[-1][0]
+    latest_doa_date = min(p.from_date for p in latest_cluster if p.from_date)
+    pat_name = None
+    doc_name_fallback = patient_doctor_name
+
+    grouped = {}
+    for idx, p in enumerate(latest_cluster):
+        if not pat_name and p.patient and p.patient.pat_name:
+            pat_name = p.patient.pat_name.strip()
+        if not doc_name_fallback and p.allocated_by:
+            full_name = (p.allocated_by.get_full_name() or p.allocated_by.username or '').strip()
+            if full_name:
+                doc_name_fallback = full_name
+
+        date_str = p.from_date.isoformat() if p.from_date else ''
+        if not date_str:
+            continue
+
+        raw_groups = p.items_groups
+        if isinstance(raw_groups, str):
+            try:
+                raw_groups = json.loads(raw_groups)
+            except Exception:
+                raw_groups = []
+        if isinstance(raw_groups, dict):
+            raw_groups = [raw_groups]
+        if not isinstance(raw_groups, list):
+            raw_groups = []
+
+        items_out = []
+        for g_idx, grp in enumerate(raw_groups):
+            if not isinstance(grp, dict):
+                continue
+            grp_items = grp.get('items') or []
+            if not isinstance(grp_items, list):
+                continue
+            dosage = str(grp.get('dosage') or '').strip()
+            uom = str(grp.get('uno') or grp.get('uom') or '').strip()
+            grp_usage_parts = []
+            if p.usage and str(p.usage).strip():
+                grp_usage_parts.append(str(p.usage).strip())
+            med_usage = str(grp.get('medication_usage') or '').strip()
+            if med_usage and med_usage not in grp_usage_parts:
+                grp_usage_parts.append(med_usage)
+            usage_str = ' | '.join(grp_usage_parts) if grp_usage_parts else str(grp.get('usage') or '').strip()
+            int_ext = str(p.scope or grp.get('internal_external') or '').strip()
+
+            raw_ingreds = grp.get('ingredients') or []
+            ingred_names = []
+            if isinstance(raw_ingreds, list):
+                for ig in raw_ingreds:
+                    if isinstance(ig, dict):
+                        nm = str(ig.get('name') or ig.get('ingredient_name') or '').strip()
+                    else:
+                        nm = str(ig or '').strip()
+                    if nm and nm != '-':
+                        ingred_names.append(nm)
+            elif isinstance(raw_ingreds, str) and raw_ingreds.strip() not in ('', '-'):
+                ingred_names.append(raw_ingreds.strip())
+            ingred_str = ', '.join(dict.fromkeys(ingred_names))
+
+            for it in grp_items:
+                if isinstance(it, dict):
+                    item_name = str(it.get('item_name') or it.get('name') or it.get('item_code') or '').strip()
+                else:
+                    item_name = str(it or '').strip()
+                if not item_name:
+                    continue
+                items_out.append({
+                    'item_name': item_name,
+                    'dosage': dosage,
+                    'uom': uom,
+                    'usage': usage_str,
+                    'seq1': g_idx + 1,
+                    'ingred': ingred_str,
+                    'duration': str(p.days or ''),
+                    'int_ext': int_ext,
+                    'start_date': p.from_date.isoformat() if p.from_date else None,
+                    'end_date': p.to_date.isoformat() if p.to_date else None,
+                })
+
+        if not items_out:
+            continue
+
+        if date_str not in grouped:
+            grouped[date_str] = {'date': date_str, 'prescriptions': []}
+        grouped[date_str]['prescriptions'].append({
+            'seq': idx + 1,
+            'doctor_code': '',
+            'doctor_name': doc_name_fallback or 'N/A',
+            'items': items_out,
+        })
+
+    history_list = [grouped[d] for d in sorted(grouped.keys())]
+    return history_list, latest_doa_date, pat_name, doc_name_fallback
+
+
+def _fetch_previous_prescription_history(reg_no):
+    """
+    Shared helper to fetch the latest PAST visit's prescription history for a patient.
+    Uses `therapy_db.[dbo].[Registration].pat_visit_date` to exclude the current visit
+    accurately (so returning patients on Day 1 without current-visit rows in legacy DB
+    and OP patients both load their previous visit cleanly), and combines live
+    `iptherapy_db.[dbo].[Prescription]` with local Django `PrescriptionAllocation`
+    fallback / newer-visit support.
+
+    Returns dict:
+        {
+            'history_list': [...],
+            'previous_doa': 'DD/MM/YYYY' or '',
+            'doctor_name': str,
+            'patient_name': str,
+            'debug': dict,
+        }
+    """
+    from django.db import connections
+
+    debug_info = {}
+    clean_digits, reg_variants = _rx_normalize_reg_variants(reg_no)
+    if not clean_digits:
+        raise ValueError('Invalid registration number format')
+
+    debug_info['queried_reg_no'] = clean_digits
+    today_local = timezone.localdate()
+
+    # 1. Resolve current visit date, patient name, and registration doctor code from therapy_db
+    current_visit_date = None
+    reg_patient_name = None
+    patient_doctor_name = None
+    try:
+        with connections['therapy_db'].cursor() as cursor:
+            cursor.execute(
+                "SELECT pat_visit_date, pat_name, doctcode FROM [dbo].[Registration] WHERE pat_reg_no = %s",
+                [int(clean_digits)],
+            )
+            reg_row = cursor.fetchone()
+            if reg_row:
+                current_visit_date = _rx_to_date(reg_row[0])
+                if reg_row[1]:
+                    reg_patient_name = str(reg_row[1]).strip()
+                if reg_row[2]:
+                    patient_doctor_name = _rx_lookup_doctor_name(reg_row[2], connections)
+    except Exception as e:
+        debug_info['registration_lookup_error'] = str(e)
+
+    debug_info['current_visit_date'] = current_visit_date.isoformat() if current_visit_date else None
+
+    # 2. Fetch prescriptions from iptherapy_db.[dbo].[Prescription] (using string matching for varchar column)
+    ip_all_rows = []
+    try:
+        with connections['iptherapy_db'].cursor() as cursor:
+            placeholders = ', '.join(['%s'] * len(reg_variants))
+            query = f"""
+                SELECT *
+                FROM [dbo].[Prescription]
+                WHERE Pat_Reg_No IN ({placeholders})
+                ORDER BY Rdate DESC
+            """
+            fallback_query = f"""
+                SELECT *
+                FROM [dbo].[Prescribtion]
+                WHERE Pat_Reg_No IN ({placeholders})
+                ORDER BY Rdate DESC
+            """
+            debug_info['query'] = query
+            try:
+                cursor.execute(query, reg_variants)
+            except Exception:
+                debug_info['primary_query_failed'] = True
+                cursor.execute(fallback_query, reg_variants)
+
+            if cursor.description:
+                columns = [col[0] for col in cursor.description]
+                col_map = {col.lower(): index for index, col in enumerate(columns)}
+                raw_rows = cursor.fetchall()
+            else:
+                raw_rows = []
+                col_map = {}
+
+            def _get_col(r, *names):
+                for nm in names:
+                    idx = col_map.get(nm)
+                    if idx is not None:
+                        val = r[idx]
+                        if val is not None:
+                            return val
+                return None
+
+            for row in raw_rows:
+                raw_doc = _get_col(row, 'pres_doc_code', 'pres_doct_code')
+                doc_code = str(raw_doc).strip() if (raw_doc is not None and str(raw_doc).strip() != '0') else ''
+                doa_raw = _get_col(row, 'doa')
+                doa_d = _rx_to_date(doa_raw)
+                if doa_d and doa_d.year <= 1900:
+                    doa_d = None
+                rdate_raw = _get_col(row, 'rdate')
+                rdate_d = _rx_to_date(rdate_raw)
+
+                if not reg_patient_name:
+                    p_nm = _get_col(row, 'pat_name')
+                    if p_nm and str(p_nm).strip():
+                        reg_patient_name = str(p_nm).strip()
+
+                ip_all_rows.append({
+                    'Pres_Date': rdate_raw,
+                    'Pres_Date_date': rdate_d,
+                    'Pres_Item_Code': _rx_clean_item_code(_get_col(row, 'pres_item_code')),
+                    'Pres_Item_Dosage': str(_get_col(row, 'pres_item_dosage') or '').strip(),
+                    'Pres_Item_Uom': str(_get_col(row, 'pres_item_uom') or '').strip(),
+                    'Pres_Item_Usage': str(_get_col(row, 'pres_item_usage') or '').strip(),
+                    'Pres_Item_Seq': _get_col(row, 'pres_item_seq'),
+                    'Pres_Item_Seq1': _get_col(row, 'pres_item_seq1'),
+                    'Ingred': str(_get_col(row, 'ingred') or '').strip(),
+                    'Pres_Days': str(_get_col(row, 'pres_days', 'pres_item_days', 'pres_time_period') or '').strip(),
+                    'Pres_Doct_Code': doc_code,
+                    'Pres_Int_Ext': str(_get_col(row, 'pres_int_ext') or '').strip(),
+                    'Pres_From': _get_col(row, 'pres_from'),
+                    'Pres_To': _get_col(row, 'pres_to'),
+                    'DOA': doa_raw,
+                    'DOA_date': doa_d,
+                })
+    except Exception as e:
+        debug_info['iptherapy_fetch_error'] = str(e)
+
+    # Filter ip_all_rows to the latest PAST admission
+    ip_selected_rows = []
+    ip_latest_past_doa = None
+    if ip_all_rows:
+        unique_doas = sorted(
+            list({r['DOA_date'] for r in ip_all_rows if r.get('DOA_date') is not None}),
+            reverse=True,
+        )
+        if current_visit_date is not None:
+            # IP patient: strictly before current visit date (works even if current visit has 0 rows in legacy DB)
+            past_doas = [d for d in unique_doas if d < current_visit_date]
+            if past_doas:
+                ip_latest_past_doa = past_doas[0]
+                ip_selected_rows = [
+                    r for r in ip_all_rows
+                    if r.get('DOA_date') == ip_latest_past_doa
+                    and (r.get('Pres_Date_date') is None or r['Pres_Date_date'] < current_visit_date)
+                ]
+        else:
+            # OP patient or Registration unavailable: exclude today/future rows
+            past_doas = [d for d in unique_doas if d < today_local]
+            if past_doas:
+                ip_latest_past_doa = past_doas[0]
+                ip_selected_rows = [
+                    r for r in ip_all_rows
+                    if r.get('DOA_date') == ip_latest_past_doa
+                    and (r.get('Pres_Date_date') is None or r['Pres_Date_date'] < today_local)
+                ]
+            elif not unique_doas:
+                ip_selected_rows = [
+                    r for r in ip_all_rows
+                    if r.get('Pres_Date_date') is not None and r['Pres_Date_date'] < today_local
+                ]
+
+    # 3. Also check local Django PrescriptionAllocation for previous visit (cutoff < current_visit_date or < today)
+    local_cutoff = current_visit_date if current_visit_date is not None else today_local
+    local_history_list = []
+    local_latest_doa = None
+    local_pat_name = None
+    local_doc_name = None
+    try:
+        local_history_list, local_latest_doa, local_pat_name, local_doc_name = (
+            _rx_build_history_from_local_allocations(
+                reg_variants,
+                local_cutoff,
+                patient_doctor_name,
+                exclude_ongoing_before=(today_local if current_visit_date is None else None),
+            )
+        )
+    except Exception as e:
+        debug_info['local_allocation_fetch_error'] = str(e)
+
+    # Decide whether to use local Django allocations vs legacy iptherapy_db rows
+    use_local = False
+    if not ip_selected_rows and local_history_list:
+        use_local = True
+    elif ip_selected_rows and local_history_list and local_latest_doa:
+        # If local Django has a clearly newer previous visit (> 21 days after iptherapy_db's latest past DOA),
+        # prefer the newer Django visit.
+        if ip_latest_past_doa is None or (local_latest_doa - ip_latest_past_doa).days > 21:
+            use_local = True
+
+    if use_local:
+        debug_info['source'] = 'local_prescription_allocation'
+        doa_display = local_latest_doa.strftime('%d/%m/%Y') if local_latest_doa else ''
+        return {
+            'history_list': local_history_list,
+            'previous_doa': doa_display,
+            'doctor_name': patient_doctor_name or local_doc_name or 'N/A',
+            'patient_name': reg_patient_name or local_pat_name or 'Unknown',
+            'debug': debug_info,
+        }
+
+    if not ip_selected_rows:
+        debug_info['source'] = 'none'
+        return {
+            'history_list': [],
+            'previous_doa': '',
+            'doctor_name': patient_doctor_name or 'N/A',
+            'patient_name': reg_patient_name or 'Unknown',
+            'debug': debug_info,
+        }
+
+    debug_info['source'] = 'iptherapy_db'
+
+    # 4. Resolve item names (iptherapy_db.[dbo].[item_Master] + local masters.ItemMaster fallback)
+    item_codes = {row['Pres_Item_Code'] for row in ip_selected_rows if row.get('Pres_Item_Code')}
+    item_map = {}
+    if item_codes:
+        try:
+            with connections['iptherapy_db'].cursor() as cursor:
+                codes_list = list(item_codes)
+                placeholders = ', '.join(['%s'] * len(codes_list))
+                cursor.execute(
+                    f"SELECT item_code, item_name FROM [dbo].[item_Master] WHERE item_code IN ({placeholders})",
+                    codes_list,
+                )
+                for r in cursor.fetchall():
+                    item_map[_rx_clean_item_code(r[0])] = str(r[1] or '').strip()
+        except Exception as e:
+            debug_info['item_fetch_error'] = str(e)
+
+        missing_codes = [c for c in item_codes if c not in item_map]
+        if missing_codes:
+            try:
+                from masters.models import ItemMaster as LocalItemMaster
+                for im in LocalItemMaster.objects.filter(item_code__in=missing_codes):
+                    item_map[str(im.item_code).strip()] = str(im.item_name or '').strip()
+            except Exception:
+                pass
+
+    # 5. Resolve doctor names from doctor codes on history rows
+    doctor_codes = {row['Pres_Doct_Code'] for row in ip_selected_rows if row.get('Pres_Doct_Code')}
+    doctor_map = {}
+    if doctor_codes:
+        for db_name in ('therapy_db', 'iptherapy_db'):
+            try:
+                with connections[db_name].cursor() as cursor:
+                    doc_list = list(doctor_codes)
+                    placeholders = ', '.join(['%s'] * len(doc_list))
+                    for table_name in ('[dbo].[Doctor_Master_New]', '[dbo].[doctor_master]'):
+                        try:
+                            cursor.execute(
+                                f"SELECT Doct_Code, Doct_Name FROM {table_name} WHERE Doct_Code IN ({placeholders})",
+                                doc_list,
+                            )
+                            for r in cursor.fetchall():
+                                k = str(r[0]).strip()
+                                v = str(r[1] or '').strip()
+                                doctor_map[k] = v
+                                if k.startswith('0'):
+                                    doctor_map[k.lstrip('0')] = v
+
+                            remaining = [c for c in doc_list if str(c).strip() not in doctor_map]
+                            for c in remaining:
+                                if c.isdigit():
+                                    cursor.execute(
+                                        f"SELECT Doct_Name FROM {table_name} WHERE Doct_Code = %s",
+                                        [c.zfill(4)],
+                                    )
+                                    res = cursor.fetchone()
+                                    if res and res[0]:
+                                        doctor_map[str(c).strip()] = str(res[0]).strip()
+                        except Exception:
+                            continue
+            except Exception as e:
+                debug_info[f'doctor_fetch_error_{db_name}'] = str(e)
+
+    # 6. Group by Date (ASC) then Prescription Seq (ASC)
+    grouped_history = {}
+    first_resolved_doc = None
+    for row in ip_selected_rows:
+        rdate_d = row.get('Pres_Date_date')
+        if rdate_d:
+            date_str = rdate_d.isoformat()
+        else:
+            rdate = row.get('Pres_Date')
+            if not rdate:
+                continue
+            date_str = rdate.strftime('%Y-%m-%d') if hasattr(rdate, 'strftime') else str(rdate).split(' ')[0]
+
+        if date_str not in grouped_history:
+            grouped_history[date_str] = {'date': date_str, 'prescriptions': {}}
+
+        seq = _rx_safe_int(row.get('Pres_Item_Seq'), 0)
+        if seq not in grouped_history[date_str]['prescriptions']:
+            d_code = row.get('Pres_Doct_Code', '')
+            d_name = doctor_map.get(d_code)
+            if not d_name and d_code:
+                d_name = f"Dr. {d_code}"
+            if not d_name or d_name == 'N/A':
+                d_name = patient_doctor_name or 'N/A'
+            if not first_resolved_doc and d_name and d_name != 'N/A':
+                first_resolved_doc = d_name
+
+            grouped_history[date_str]['prescriptions'][seq] = {
+                'seq': seq,
+                'doctor_code': d_code,
+                'doctor_name': d_name,
+                'items': [],
+            }
+
+        item_code_str = row.get('Pres_Item_Code', '')
+        item_name = item_map.get(item_code_str, f"Item {item_code_str}")
+        grouped_history[date_str]['prescriptions'][seq]['items'].append({
+            'item_name': item_name,
+            'dosage': row.get('Pres_Item_Dosage') or '',
+            'uom': row.get('Pres_Item_Uom') or '',
+            'usage': row.get('Pres_Item_Usage') or '',
+            'seq1': _rx_safe_int(row.get('Pres_Item_Seq1'), 0),
+            'ingred': row.get('Ingred') or '',
+            'duration': row.get('Pres_Days') or '',
+            'int_ext': row.get('Pres_Int_Ext') or '',
+            'start_date': row.get('Pres_From'),
+            'end_date': row.get('Pres_To'),
+        })
+
+    history_list = []
+    for date_str in sorted(grouped_history.keys()):
+        date_data = grouped_history[date_str]
+        pres_list = list(date_data['prescriptions'].values())
+        pres_list.sort(key=lambda x: x['seq'])
+        history_list.append({
+            'date': date_str,
+            'prescriptions': pres_list,
+        })
+
+    doa_display = ip_latest_past_doa.strftime('%d/%m/%Y') if ip_latest_past_doa else ''
+    return {
+        'history_list': history_list,
+        'previous_doa': doa_display,
+        'doctor_name': patient_doctor_name or first_resolved_doc or 'N/A',
+        'patient_name': reg_patient_name or 'Unknown',
+        'debug': debug_info,
+    }
+
+
 @csrf_exempt
 @require_http_methods(["GET"])
-@prescription_scheduling_access_required
+@prescription_history_api_access_required
 def get_previous_prescriptions_api(request):
     """
-    API to fetch previous prescription history for a patient.
-    Now uses 'iptherapy_db' and '[dbo].[Prescription]' table which contains the full history (1.8M+ rows).
+    API to fetch previous-visit prescription history for a patient.
+    Uses live 'iptherapy_db.[dbo].[Prescription]' + local 'PrescriptionAllocation' fallback.
     """
+    debug_info = {}
     try:
-        from MySql_Data_pull.models import ItemMaster
-        from django.db import connections
-        
         patient_id = request.GET.get('patient_id')
         reg_no_param = request.GET.get('registration_no')
-        
-        debug_info = {}
-        
+
         if not patient_id and not reg_no_param:
-            return JsonResponse({'error': 'Patient ID or Registration Number required'}, status=400)
-        
-        # Determine registration number
+            return JsonResponse({'success': False, 'error': 'Patient ID or Registration Number required'}, status=400)
+
         reg_no = None
         if reg_no_param:
             reg_no = reg_no_param
@@ -1455,333 +2047,55 @@ def get_previous_prescriptions_api(request):
                 reg_no = patient.pat_reg_no
             except Exception:
                 pass
-        
+
         if not reg_no:
-            return JsonResponse({'error': 'Could not determine registration number'}, status=400)
-            
-        # Clean reg_no
+            return JsonResponse({'success': False, 'error': 'Could not determine registration number'}, status=400)
+
         try:
-            reg_no_int = int(''.join(filter(str.isdigit, str(reg_no))))
-        except ValueError:
-            return JsonResponse({'error': 'Invalid registration number format'}, status=400)
-            
-        debug_info['queried_reg_no'] = reg_no_int
-        
-        # FETCH PRESCRIPTIONS FROM IPTHERAPY_DB
-        history_rows = []
-        # UPDATED: Use iptherapy_db where the real data resides
-        with connections['iptherapy_db'].cursor() as cursor:
-            # Query the correct table: [dbo].[Prescription]
-            # Columns: Rdate, Pat_Reg_No, Pres_Item_Code, etc.
-            # Using SELECT * for simplicity to catch all potential columns, then processing in Python
-            # Try iptherapy_db first as it typically has more historical data
-            query = """
-                SELECT *
-                FROM [dbo].[Prescription] 
-                WHERE Pat_Reg_No = %s 
-                ORDER BY Rdate DESC
-            """
-            # Fallback to Prescribtion table if Prescription fails (some databases use different spelling)
-            fallback_query = """
-                SELECT *
-                FROM [dbo].[Prescribtion] 
-                WHERE Pat_Reg_No = %s 
-                ORDER BY Rdate DESC
-            """
-            debug_info['query'] = query
-            try:
-                cursor.execute(query, [reg_no_int])
-            except:
-                debug_info['primary_query_failed'] = True
-                cursor.execute(fallback_query, [reg_no_int])
+            result = _fetch_previous_prescription_history(reg_no)
+        except ValueError as ve:
+            return JsonResponse({'success': False, 'error': str(ve)}, status=400)
 
-            if cursor.description:
-                columns = [col[0] for col in cursor.description]
-                col_map = {col.lower(): index for index, col in enumerate(columns)}
-                raw_rows = cursor.fetchall()
-            else:
-                raw_rows = []
-                col_map = {}
-
-            history_rows = []
-            for row in raw_rows:
-                row_dict = {}
-                # Map known columns
-                ctx_idx = col_map.get('rdate')
-                if ctx_idx is not None: row_dict['Pres_Date'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_item_code')
-                if ctx_idx is not None: row_dict['Pres_Item_Code'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_item_dosage')
-                if ctx_idx is not None: row_dict['Pres_Item_Dosage'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_item_uom')
-                if ctx_idx is not None: row_dict['Pres_Item_Uom'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_item_usage')
-                if ctx_idx is not None: row_dict['Pres_Item_Usage'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_item_seq')
-                if ctx_idx is not None: row_dict['Pres_Item_Seq'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_item_seq1')
-                if ctx_idx is not None: row_dict['Pres_Item_Seq1'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('ingred')
-                if ctx_idx is not None: row_dict['Ingred'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_days') or col_map.get('pres_item_days') or col_map.get('pres_time_period')
-                if ctx_idx is not None: row_dict['Pres_Days'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_doc_code') or col_map.get('pres_doct_code')
-                if ctx_idx is not None: 
-                    val = row[ctx_idx]
-                    row_dict['Pres_Doct_Code'] = str(val).strip() if (val is not None and str(val).strip() != '0') else ''
-
-                ctx_idx = col_map.get('pres_int_ext')
-                if ctx_idx is not None: row_dict['Pres_Int_Ext'] = row[ctx_idx]
-
-                ctx_idx = col_map.get('pres_from')
-                if ctx_idx is not None: row_dict['Pres_From'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('pres_to')
-                if ctx_idx is not None: row_dict['Pres_To'] = row[ctx_idx]
-                
-                ctx_idx = col_map.get('doa')
-                if ctx_idx is not None: row_dict['DOA'] = row[ctx_idx]
-
-                history_rows.append(row_dict)
-
-        # Requirement: Show only the latest PAST admission (exclude current)
-        latest_past_doa_val = None
-        if history_rows:
-            # unique_doas sorted descending: [Current, Last Past, Before That, ...]
-            unique_doas = sorted(list(set(r.get('DOA') for r in history_rows if r.get('DOA'))), reverse=True)
-            
-            if len(unique_doas) > 1:
-                # Latest past admission is index 1
-                latest_past_doa_val = unique_doas[1]
-                history_rows = [r for r in history_rows if r.get('DOA') == latest_past_doa_val]
-            else:
-                # Only current admission or no DOA found
-                history_rows = []
-        
-        # If no history left after filtering current admission
-        if not history_rows:
-            return JsonResponse({'success': True, 'data': [], 'count': 0, 'debug': debug_info})
-            
-        # Get all item codes
-        item_codes = set()
-        for row in history_rows:
-            val = row.get('Pres_Item_Code')
-            if val:
-                item_codes.add(str(val))
-                
-        # Fetch Item Master details from IPTHERAPY_DB
-        item_map = {}
-        if item_codes:
-                with connections['iptherapy_db'].cursor() as cursor:
-                    try:
-                        codes_list = list(item_codes)
-                        placeholders = ', '.join(['%s'] * len(codes_list))
-                        query = f"SELECT item_code, item_name FROM [dbo].[item_Master] WHERE item_code IN ({placeholders})"
-                        
-                        cursor.execute(query, codes_list)
-                        for row in cursor.fetchall():
-                            item_map[str(row[0]).strip()] = row[1]
-                    except Exception as e:
-                        debug_info['item_fetch_error'] = str(e)
-
-        # Get all doctor codes from the history rows
-        doctor_codes = set()
-        for row in history_rows:
-            val = row.get('Pres_Doct_Code')
-            if val:
-                doctor_codes.add(str(val))
-
-        # PATIENT LEVEL DOCTOR FALLBACK (from Registration table)
-        patient_doctor_name = None
-        try:
-            with connections['therapy_db'].cursor() as cursor:
-                 reg_digits = ''.join(c for c in str(reg_no) if c.isdigit())
-                 cursor.execute("SELECT doctcode FROM [dbo].[Registration] WHERE pat_reg_no = %s", [reg_digits])
-                 reg_row = cursor.fetchone()
-                 if reg_row and reg_row[0]:
-                     d_code_f = str(reg_row[0]).strip()
-                     found_f = False
-                     for db_name in ['therapy_db', 'iptherapy_db']:
-                         if found_f: break
-                         with connections[db_name].cursor() as cursor2:
-                             for table_name in ['[dbo].[Doctor_Master_New]', '[dbo].[doctor_master]']:
-                                 try:
-                                     cursor2.execute(f"SELECT Doct_Name FROM {table_name} WHERE Doct_Code = %s", [d_code_f])
-                                     res = cursor2.fetchone()
-                                     if res:
-                                         patient_doctor_name = res[0]
-                                         found_f = True; break
-                                     if d_code_f.isdigit():
-                                         cursor2.execute(f"SELECT Doct_Name FROM {table_name} WHERE Doct_Code = %s", [d_code_f.zfill(4)])
-                                         res = cursor2.fetchone()
-                                         if res:
-                                             patient_doctor_name = res[0]
-                                             found_f = True; break
-                                 except: continue
-        except Exception as e:
-            debug_info['patient_doctor_fallback_error'] = str(e)
-
-        doctor_map = {}
-        if doctor_codes:
-            # Try therapy_db first, then iptherapy_db as fallback
-            for db_name in ['therapy_db', 'iptherapy_db']:
-                # Even if we found some, keep looking if some remain missing? 
-                # Let's just try to fill the map as much as possible.
-                with connections[db_name].cursor() as cursor:
-                    try:
-                        doc_list = list(doctor_codes)
-                        placeholders = ', '.join(['%s'] * len(doc_list))
-                        for table_name in ['[dbo].[Doctor_Master_New]', '[dbo].[doctor_master]']:
-                            try:
-                                query = f"SELECT Doct_Code, Doct_Name FROM {table_name} WHERE Doct_Code IN ({placeholders})"
-                                cursor.execute(query, doc_list)
-                                for r in cursor.fetchall():
-                                    doctor_map[str(r[0]).strip()] = r[1]
-                                    # Also store without padding if it was padded
-                                    if str(r[0]).strip().startswith('0'):
-                                        doctor_map[str(r[0]).strip().lstrip('0')] = r[1]
-                                
-                                # Check if any missing and try padding
-                                remaining = [c for c in doc_list if str(c).strip() not in doctor_map]
-                                for c in remaining:
-                                    if c.isdigit():
-                                        cursor.execute(f"SELECT Doct_Name FROM {table_name} WHERE Doct_Code = %s", [c.zfill(4)])
-                                        res = cursor.fetchone()
-                                        if res:
-                                            doctor_map[str(c).strip()] = res[0]
-                            except:
-                                continue
-                    except Exception as e:
-                        debug_info[f'doctor_fetch_error_{db_name}'] = str(e)
-                
-        # Group by Date, then by Prescription Seq (Prescription Number)
-        grouped_history = {}
-        
-        for row in history_rows:
-            rdate = row.get('Pres_Date')
-            if not rdate:
-                continue
-            
-            # handle datetime object
-            if hasattr(rdate, 'strftime'):
-                date_str = rdate.strftime('%Y-%m-%d')
-            else:
-                date_str = str(rdate).split(' ')[0]
-            
-            if date_str not in grouped_history:
-                grouped_history[date_str] = {
-                    'date': date_str,
-                    'prescriptions': {} # pres_item_seq -> { seq, doctor, items: [] }
-                }
-            
-            seq_val = row.get('Pres_Item_Seq')
-            seq = int(seq_val) if (seq_val is not None and str(seq_val).isdigit()) else 0
-            if seq not in grouped_history[date_str]['prescriptions']:
-                d_code = row.get('Pres_Doct_Code', '')
-                d_name = doctor_map.get(d_code)
-                if not d_name and d_code:
-                    d_name = f"Dr. {d_code}"
-                
-                # Use patient-level fallback if still missing
-                if not d_name or d_name == "N/A":
-                    d_name = patient_doctor_name or "N/A"
-                
-                grouped_history[date_str]['prescriptions'][seq] = {
-                    'seq': seq,
-                    'doctor_code': d_code,
-                    'doctor_name': d_name,
-                    'items': []
-                }
-            
-            item_code_str = str(row.get('Pres_Item_Code', '')).strip()
-            item_name = item_map.get(item_code_str, f"Item {item_code_str}")
-            
-            grouped_history[date_str]['prescriptions'][seq]['items'].append({
-                'item_name': item_name,
-                'dosage': row.get('Pres_Item_Dosage') or '',
-                'uom': row.get('Pres_Item_Uom') or '',
-                'usage': row.get('Pres_Item_Usage') or '',
-                'seq1': int(row.get('Pres_Item_Seq1', 0) or 0),
-                'ingred': row.get('Ingred') or '',
-                'duration': row.get('Pres_Days') or '', 
-                'int_ext': row.get('Pres_Int_Ext') or '',
-                'start_date': row.get('Pres_From'),
-                'end_date': row.get('Pres_To')
-            })
-            
-        # Convert to list and sort ASCENDING by date
-        history_list = []
-        # ASCENDING ORDER for dates
-        for date_str in sorted(grouped_history.keys()):
-            date_data = grouped_history[date_str]
-            
-            # Convert prescriptions dict to list and sort ASCENDING by seq
-            pres_list = list(date_data['prescriptions'].values())
-            pres_list.sort(key=lambda x: x['seq'])
-            
-            history_list.append({
-                'date': date_str,
-                'prescriptions': pres_list
-            })
-        
-        # Format DOA for display
-        doa_display = ""
-        if latest_past_doa_val:
-            if hasattr(latest_past_doa_val, 'strftime'):
-                doa_display = latest_past_doa_val.strftime('%d/%m/%Y')
-            else:
-                doa_display = str(latest_past_doa_val).split(' ')[0]
-        
+        debug_info = result.get('debug', {})
+        history_list = result['history_list']
         return JsonResponse({
             'success': True,
             'data': history_list,
-            'previous_doa': doa_display,
-            'doctor_name': patient_doctor_name or "N/A",
+            'previous_doa': result['previous_doa'],
+            'doctor_name': result['doctor_name'],
             'count': len(history_list),
-            'debug': debug_info
+            'debug': debug_info,
         })
-        
+
     except Exception as e:
         import traceback
         error_details = traceback.format_exc()
-        # Return 500 with JSON to help debug
         return JsonResponse({
             'success': False,
             'error': str(e),
             'traceback': error_details,
-            'debug_info': debug_info
+            'debug_info': debug_info,
         }, status=500)
 
 
 @csrf_exempt
 @require_http_methods(["GET"])
-@prescription_scheduling_access_required
+@prescription_history_download_access_required
 def download_prescription_history_api(request):
     """
-    API to download previous prescription history as PDF or Excel.
-    Now uses 'iptherapy_db' and '[dbo].[Prescription]' table which contains the full history (1.8M+ rows).
+    API to download previous-visit prescription history as PDF or Excel.
+    Uses the same shared helper as `get_previous_prescriptions_api`.
     """
     try:
-        from MySql_Data_pull.models import ItemMaster, Registration
-        from django.db import connections
-        
+        from MySql_Data_pull.models import Registration
+
         patient_id = request.GET.get('patient_id')
         reg_no_param = request.GET.get('registration_no')
         download_format = request.GET.get('format', 'pdf').lower()
-        
-        # Determine registration number
+
         reg_no = None
         patient_name = "Unknown"
-        
+
         if reg_no_param:
             reg_no = reg_no_param
         elif patient_id:
@@ -1789,252 +2103,33 @@ def download_prescription_history_api(request):
                 from .models import PatientSnapshot
                 patient = PatientSnapshot.objects.get(pk=patient_id)
                 reg_no = patient.pat_reg_no
-                patient_name = patient.pat_name
+                patient_name = patient.pat_name or "Unknown"
             except Exception:
                 pass
-        
+
         if not reg_no:
             return HttpResponse("Could not determine registration number", status=400)
 
-        # Clean reg_no
         try:
-            reg_no_int = int(''.join(filter(str.isdigit, str(reg_no))))
-        except ValueError:
-            return HttpResponse("Invalid registration number format", status=400)
+            result = _fetch_previous_prescription_history(reg_no)
+        except ValueError as ve:
+            return HttpResponse(str(ve), status=400)
 
-        # Get patient name if only reg_no provided
+        history_list = result['history_list']
+        doa_display = result['previous_doa']
+        patient_doctor_name = result['doctor_name']
+        if patient_name == "Unknown" and result.get('patient_name'):
+            patient_name = result['patient_name']
+
         if patient_name == "Unknown":
-             try:
-                # Still checking therapy_db for registration name as it's the master
-                reg_pat = Registration.objects.using('therapy_db').filter(pat_reg_no=reg_no_int).first()
-                if reg_pat:
-                    patient_name = reg_pat.pat_name
-             except:
-                 pass
-            
-        # Fetch prescriptions using raw cursor from IPTHERAPY_DB
-        history_rows = []
-        with connections['iptherapy_db'].cursor() as cursor:
-            # Query the correct table: [dbo].[Prescription]
-            query = """
-                SELECT *
-                FROM [dbo].[Prescription] 
-                WHERE Pat_Reg_No = %s 
-                ORDER BY Rdate DESC
-            """
-            fallback_query = """
-                SELECT *
-                FROM [dbo].[Prescribtion] 
-                WHERE Pat_Reg_No = %s 
-                ORDER BY Rdate DESC
-            """
             try:
-                cursor.execute(query, [reg_no_int])
-            except:
-                cursor.execute(fallback_query, [reg_no_int])
-            
-            if cursor.description:
-                columns = [col[0] for col in cursor.description]
-                col_map = {col.lower(): index for index, col in enumerate(columns)}
-                raw_rows = cursor.fetchall()
-            else:
-                raw_rows = []
-                col_map = {}
-                
-            # Process rows to normalize
-            for row in raw_rows:
-                def get_col(name):
-                    idx = col_map.get(name.lower())
-                    if idx is not None:
-                        return row[idx]
-                    return None
-                    
-                # Map dynamic columns to standard keys
-                date_val = get_col('rdate')
-                item_code = get_col('pres_item_code')
-                
-                # Format date
-                date_str = ""
-                if hasattr(date_val, 'strftime'):
-                    date_str = date_val.strftime('%Y-%m-%d')
-                elif date_val:
-                    date_str = str(date_val).split(' ')[0]
-                    
-                val = get_col('pres_doc_code') or get_col('pres_doct_code')
-                doc_code = str(val).strip() if (val is not None and str(val).strip() != '0') else ''
-                
-                history_rows.append({
-                    'Pres_Date': date_str,
-                    'Pres_Item_Code': item_code,
-                    'Pres_Item_Dosage': get_col('pres_item_dosage'),
-                    'Pres_Item_Uom': get_col('pres_item_uom'),
-                    'Pres_Item_Usage': get_col('pres_item_usage'),
-                    'Pres_Item_Seq': get_col('pres_item_seq'),
-                    'Pres_Item_Seq1': get_col('pres_item_seq1'),
-                    'Ingred': get_col('ingred'),
-                    'Pres_Days': get_col('pres_days') or get_col('pres_item_days') or get_col('pres_time_period'),
-                    'Pres_Docs_Code': doc_code,
-                    'Pres_Int_Ext': get_col('pres_int_ext'),
-                    'Pres_From': get_col('pres_from'),
-                    'Pres_To': get_col('pres_to'),
-                    'Exp_DOD': get_col('exp_dod'),
-                    'DOA': get_col('doa')
-                })
-        
-        # Requirement: Show only the latest PAST admission
-        latest_past_doa_val = None
-        if history_rows:
-            unique_doas = sorted(list(set(r.get('DOA') for r in history_rows if r.get('DOA'))), reverse=True)
-            if len(unique_doas) > 1:
-                latest_past_doa_val = unique_doas[1]
-                history_rows = [r for r in history_rows if r.get('DOA') == latest_past_doa_val]
-            else:
-                history_rows = []
-        
-        # Format DOA for display
-        doa_display = ""
-        if latest_past_doa_val:
-            if hasattr(latest_past_doa_val, 'strftime'):
-                doa_display = latest_past_doa_val.strftime('%d/%m/%Y')
-            else:
-                doa_display = str(latest_past_doa_val).split(' ')[0]
-        
-        item_codes = set()
-        for row in history_rows:
-            if row.get('Pres_Item_Code'):
-                item_codes.add(str(row['Pres_Item_Code']))
-                
-        item_map = {}
-        if item_codes:
-            with connections['iptherapy_db'].cursor() as cursor:
-                 try:
-                    codes_list = list(item_codes)
-                    placeholders = ', '.join(['%s'] * len(codes_list))
-                    query = f"SELECT item_code, item_name FROM [dbo].[item_Master] WHERE item_code IN ({placeholders})"
-                    cursor.execute(query, codes_list)
-                    for row in cursor.fetchall():
-                        item_map[str(row[0]).strip()] = row[1]
-                 except:
-                     pass
-                
-        # Get doctor names
-        doctor_codes = set()
-        for row in history_rows:
-            if row.get('Pres_Docs_Code'):
-                doctor_codes.add(str(row['Pres_Docs_Code']))
-        
-        # PATIENT LEVEL DOCTOR FALLBACK
-        patient_doctor_name = None
-        try:
-             with connections['therapy_db'].cursor() as cursor:
-                 reg_digits = ''.join(c for c in str(reg_no) if c.isdigit())
-                 cursor.execute("SELECT doctcode FROM [dbo].[Registration] WHERE pat_reg_no = %s", [reg_digits])
-                 reg_row = cursor.fetchone()
-                 if reg_row and reg_row[0]:
-                     d_code_f = str(reg_row[0]).strip()
-                     found_f = False
-                     for db_name in ['therapy_db', 'iptherapy_db']:
-                         if found_f: break
-                         with connections[db_name].cursor() as cursor2:
-                             for table_name in ['[dbo].[Doctor_Master_New]', '[dbo].[doctor_master]']:
-                                 try:
-                                     cursor2.execute(f"SELECT Doct_Name FROM {table_name} WHERE Doct_Code = %s", [d_code_f])
-                                     res = cursor2.fetchone()
-                                     if res:
-                                         patient_doctor_name = res[0]
-                                         found_f = True; break
-                                     if d_code_f.isdigit():
-                                         cursor2.execute(f"SELECT Doct_Name FROM {table_name} WHERE Doct_Code = %s", [d_code_f.zfill(4)])
-                                         res = cursor2.fetchone()
-                                         if res:
-                                             patient_doctor_name = res[0]
-                                             found_f = True; break
-                                 except: continue
-        except: pass
-
-        # Get doctor names with fallback
-        doctor_map = {}
-        if doctor_codes:
-            for db_name in ['therapy_db', 'iptherapy_db']:
-                with connections[db_name].cursor() as cursor:
-                    try:
-                        doc_list = list(doctor_codes)
-                        placeholders = ', '.join(['%s'] * len(doc_list))
-                        for table_name in ['[dbo].[Doctor_Master_New]', '[dbo].[doctor_master]']:
-                            try:
-                                query = f"SELECT Doct_Code, Doct_Name FROM {table_name} WHERE Doct_Code IN ({placeholders})"
-                                cursor.execute(query, doc_list)
-                                for r in cursor.fetchall():
-                                    doctor_map[str(r[0]).strip()] = r[1]
-                                    if str(r[0]).strip().startswith('0'):
-                                        doctor_map[str(r[0]).strip().lstrip('0')] = r[1]
-                                
-                                remaining = [c for c in doc_list if str(c).strip() not in doctor_map]
-                                for c in remaining:
-                                    if c.isdigit():
-                                        cursor.execute(f"SELECT Doct_Name FROM {table_name} WHERE Doct_Code = %s", [c.zfill(4)])
-                                        res = cursor.fetchone()
-                                        if res:
-                                            doctor_map[str(c).strip()] = res[0]
-                            except: continue
-                    except: pass
-        grouped_history = {}
-        for row in history_rows:
-            date_str = row['Pres_Date']
-            if not date_str:
-                continue
-
-            if date_str not in grouped_history:
-                grouped_history[date_str] = {
-                    'date': date_str,
-                    'prescriptions': {} # seq -> { seq, items }
-                }
-            
-            seq_val = row.get('Pres_Item_Seq')
-            seq = int(seq_val) if (seq_val is not None and str(seq_val).isdigit()) else 0
-            if seq not in grouped_history[date_str]['prescriptions']:
-                d_code = str(row.get('Pres_Doct_Code', '')).strip()
-                # If Pres_Docs_Code is empty, try fallback to the record level code (mapped earlier)
-                if not d_code or d_code == '':
-                    d_code = str(row.get('Pres_Doct_Code', '')).strip()
-                
-                d_name = doctor_map.get(d_code) or (f"Dr. {d_code}" if d_code else None)
-                if not d_name or d_name == "N/A":
-                    d_name = patient_doctor_name or "N/A"
-                
-                grouped_history[date_str]['prescriptions'][seq] = {
-                    'seq': seq,
-                    'doctor_code': d_code,
-                    'doctor_name': d_name,
-                    'items': []
-                }
-            
-            item_code_str = str(row.get('Pres_Item_Code', '')).strip()
-            item_name = item_map.get(item_code_str, f"Item {item_code_str}")
-            
-            grouped_history[date_str]['prescriptions'][seq]['items'].append({
-                'item_name': item_name,
-                'dosage': row.get('Pres_Item_Dosage') or '',
-                'uom': row.get('Pres_Item_Uom') or '',
-                'usage': row.get('Pres_Item_Usage') or '',
-                'seq1': int(row.get('Pres_Item_Seq1', 0) or 0),
-                'ingred': row.get('Ingred') or '',
-                'duration': row.get('Pres_Days') or '', 
-                'int_ext': row.get('Pres_Int_Ext') or '',
-                'start_date': row.get('Pres_From'),
-                'end_date': row.get('Pres_To')
-            })
-            
-        # Convert to list and sort ASCENDING
-        history_list = []
-        for date_str in sorted(grouped_history.keys()):
-            date_data = grouped_history[date_str]
-            pres_list = list(date_data['prescriptions'].values())
-            pres_list.sort(key=lambda x: x['seq'])
-            history_list.append({
-                'date': date_str,
-                'prescriptions': pres_list
-            })
+                clean_digits = ''.join(ch for ch in str(reg_no) if ch.isdigit())
+                if clean_digits:
+                    reg_pat = Registration.objects.using('therapy_db').filter(pat_reg_no=int(clean_digits)).first()
+                    if reg_pat and reg_pat.pat_name:
+                        patient_name = reg_pat.pat_name.strip()
+            except Exception:
+                pass
         
         if download_format == 'excel':
             import openpyxl
