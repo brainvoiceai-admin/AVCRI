@@ -611,15 +611,18 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                     from allocation_engine.core.allocators.prioritization import (
                         get_patient_category_priority,
                         get_patient_priority_ranks,
+                        has_patient_preferred_therapist,
                     )
                     from allocation_engine.core.primitives.booking_persistence import cleanup_failed_booking_resources
                     from Sheduling.vip_service import is_patient_vip
 
                     caller_pat = getattr(allocation, 'patient', None)
                     caller_vip = bool(is_patient_vip(caller_pat) or getattr(booking, 'is_vip', False) or getattr(allocation, 'is_vip', False))
+                    caller_has_pref = has_patient_preferred_therapist(caller_pat, pid_hint=patient_id)
                     caller_cat = get_patient_category_priority(caller_pat, allocation=allocation, bookings=[booking])
                     caller_ranks = get_patient_priority_ranks(
                         caller_cat,
+                        has_preferred=caller_has_pref,
                         is_vip=caller_vip,
                         allocation=allocation,
                         bookings=[booking],
@@ -648,9 +651,11 @@ def expand_therapies_for_visit(therapy_allocation_id, target_date, create_bookin
                             continue
                         occ_pat = getattr(occ_alloc, 'patient', None)
                         occ_vip = bool(is_patient_vip(occ_pat) or getattr(occ_bk, 'is_vip', False) or getattr(occ_alloc, 'is_vip', False))
+                        occ_has_pref = has_patient_preferred_therapist(occ_pat)
                         occ_cat = get_patient_category_priority(occ_pat, allocation=occ_alloc, bookings=[occ_bk])
                         occ_ranks = get_patient_priority_ranks(
                             occ_cat,
+                            has_preferred=occ_has_pref,
                             is_vip=occ_vip,
                             allocation=occ_alloc,
                             bookings=[occ_bk],

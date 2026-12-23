@@ -125,6 +125,34 @@ def is_vasthi_patient(allocation=None, bookings=None):
     return False
 
 
+def has_patient_preferred_therapist(patient, pid_hint=None):
+    """Return True if patient has an active preferred therapist roster or preference request."""
+    candidate_pids = []
+    for val in (
+        pid_hint,
+        getattr(patient, 'id', None) if patient else None,
+        getattr(patient, 'pat_reg_no', None) if patient else None,
+    ):
+        if val and val not in candidate_pids:
+            candidate_pids.append(val)
+    for pid_check in candidate_pids:
+        try:
+            from Sheduling.preferred_therapist_service import get_active_preferred_roster
+            pref_roster = get_active_preferred_roster(pid_check)
+            if pref_roster and pref_roster.get('therapist_codes'):
+                return True
+        except Exception:
+            pass
+        try:
+            from Sheduling.preference_views import get_active_patient_therapist_preferences
+            pref_p, _ = get_active_patient_therapist_preferences(pid_check)
+            if pref_p:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def get_patient_priority_ranks(
     cat_rank,
     has_preferred=False,

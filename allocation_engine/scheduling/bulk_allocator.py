@@ -183,12 +183,13 @@ def bulk_allocate_for_date(target_date_str):
         has_roster = _has_preferred_therapist(pat)
 
         # Priority order:
-        # 1. Wheelchair (wc_rank=0)
+        # 1. VIP (vip_rank=0)
         # 2. Preferred Therapist (roster_rank=0)
-        # 3. VIP (vip_rank=0)
-        # 4. Vamanam (vamanam_rank=0)
-        # 5. Category tier (Dhara & Pizhichil=1 -> Normal=2)
-        # 6. IP patients (0) before OP patients (1)
+        # 3. 6:30 Vamanam (vamanam_rank=0)
+        # 4. Wheelchair (wc_rank=0)
+        # 5. 8:30 Vasthi (vasthi_rank=0)
+        # 6. Category tier (Dhara & Pizhichil=1 -> Normal=2)
+        # 7. IP patients (0) before OP patients (1)
         cat_rank = get_patient_category_priority(pat, allocation=alloc, bookings=bookings)
         ranks = get_patient_priority_ranks(
             cat_rank,
@@ -328,7 +329,7 @@ def bulk_allocate_for_date(target_date_str):
             return (3, None)  # Error case: treat as no continuity
     
     # Compute priority for each allocation once:
-    # Wheelchair -> Preferred Therapist -> VIP -> Vamanam -> Dhara & Pizhichil -> Normal, IP over OP
+    # VIP -> Preferred Therapist -> 6:30 Vamanam -> Wheelchair -> 8:30 Vasthi -> Dhara & Pizhichil -> Normal, IP over OP
     allocation_priorities = []
     for allocation in draft_allocations:
         patient_obj = getattr(allocation, 'patient', None)
@@ -349,7 +350,7 @@ def bulk_allocate_for_date(target_date_str):
         op_rank = 1 if _is_patient_op(patient_obj) else 0  # 0=IP (strict priority), 1=OP
         allocation_priorities.append((allocation, *ranks, op_rank, priority_score, date_ordinal))
     
-    # Sort: Wheelchair -> Preferred Therapist -> VIP -> Vamanam -> Dhara Pizhichil -> Normal,
+    # Sort: VIP -> Preferred Therapist -> 6:30 Vamanam -> Wheelchair -> 8:30 Vasthi -> Dhara Pizhichil -> Normal,
     # sub-sorted by IP (op_rank=0), priority score, most recent date
     sorted_allocations = [entry[0] for entry in sorted(allocation_priorities, key=lambda x: x[1:])]
     
@@ -394,7 +395,7 @@ def bulk_allocate_for_date(target_date_str):
             # Bookings without patient - process separately
             patient_bookings_map[None].append(booking)
     
-    # Sort patients by priority (same as allocations: wc_rank, roster_rank, vip_rank, vamanam_rank, cat_rank, op_rank, priority, date_ordinal)
+    # Sort patients by priority (same as allocations: vip_rank, roster_rank, vamanam_rank, wc_rank, vasthi_rank, cat_rank, op_rank, priority, date_ordinal)
     allocation_id_to_priority = {entry[0].id: entry[1:] for entry in allocation_priorities}
     
     # Tie-breaker: earliest "from start" date in continuity plan (priority < 0).
@@ -411,8 +412,8 @@ def bulk_allocate_for_date(target_date_str):
         plan_earliest = {}
     
     def get_patient_priority(patient_id):
-        """Get (wc_rank, roster_rank, vip_rank, vamanam_rank, cat_rank, op_rank, priority_score, date_ordinal, earliest_from_start_ordinal) for sorting.
-        Priority order: Wheelchair -> Preferred Therapist -> VIP -> Vamanam -> Dhara & Pizhichil -> Normal.
+        """Get (vip_rank, roster_rank, vamanam_rank, wc_rank, vasthi_rank, cat_rank, op_rank, priority_score, date_ordinal, earliest_from_start_ordinal) for sorting.
+        Priority order: VIP -> Preferred Therapist -> 6:30 Vamanam -> Wheelchair -> 8:30 Vasthi -> Dhara & Pizhichil -> Normal.
         IP patients (op_rank=0) strictly prioritized over OP (op_rank=1).
         Patients with earlier 'from start' date get processed first so first-day therapists are assigned to them."""
         if patient_id is None:

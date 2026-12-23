@@ -76,7 +76,7 @@ def _resolve_slot_master(time_slot):
 
 
 def _get_patient_priority_tuple(patient, allocation=None, booking=None):
-    """Compute (wc_rank, roster_rank, vip_rank, vamanam_rank, cat_rank) for room displacement."""
+    """Compute (vip_rank, roster_rank, vamanam_rank, wc_rank, vasthi_rank, cat_rank) for room displacement."""
     from allocation_engine.core.allocators.prioritization import (
         get_patient_category_priority,
         get_patient_priority_ranks,
