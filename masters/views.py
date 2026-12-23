@@ -3927,7 +3927,7 @@ class TherapistMasterForm(forms.ModelForm):
     class Meta:
         model = TherapistMaster
         fields = [
-            'therapist_name', 'therapist_grade', 'employee_code', 'therapist_gender',
+            'therapist_code', 'therapist_name', 'therapist_grade', 'employee_code', 'therapist_gender',
             'is_bathing_therapist', 'is_helping_therapist', 'is_on_call', 'on_call_status',
             'on_call_start_date', 'on_call_end_date', 'is_active'
         ]
@@ -3935,7 +3935,15 @@ class TherapistMasterForm(forms.ModelForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if 'therapist_code' in self.fields:
-            self.fields['therapist_code'].widget.attrs['readonly'] = True
+            self.fields['therapist_code'].required = False
+            self.fields['therapist_code'].widget.attrs.update({
+                'class': 'form-control text-uppercase',
+                'placeholder': 'e.g. THP1355',
+                'maxlength': '20',
+                'autocomplete': 'off',
+            })
+            if not self.is_bound and (not self.instance or not self.instance.pk):
+                self.fields['therapist_code'].initial = _generate_next_therapist_code()
         if 'therapist_grade' in self.fields:
             self.fields['therapist_grade'].queryset = TherapistGrade.objects.filter(is_active=True).order_by('display_order', 'name')
             self.fields['therapist_grade'].required = True
@@ -3955,6 +3963,49 @@ class TherapistMasterForm(forms.ModelForm):
                 self.fields['therapist_gender'].initial = 'Male'
         if 'employee_code' in self.fields:
             self.fields['employee_code'].required = False  # Enforced dynamically for regular therapists
+
+    def clean_therapist_code(self):
+        import re
+        raw_code = (self.cleaned_data.get('therapist_code') or '').strip().upper()
+        if not raw_code:
+            if self.instance and self.instance.pk:
+                # Preserve existing code when a programmatic/partial POST omits therapist_code
+                if 'therapist_code' not in self.data:
+                    return self.instance.therapist_code
+                raise forms.ValidationError('Therapist code is required.')
+            return _generate_next_therapist_code()
+
+        if not re.fullmatch(r'[A-Z0-9_-]{2,20}', raw_code):
+            raise forms.ValidationError('Therapist code must be 2–20 characters using only letters, digits, hyphens, or underscores.')
+
+        # Check case-insensitive uniqueness on TherapistMaster
+        tm_qs = TherapistMaster.objects.filter(therapist_code__iexact=raw_code)
+        if self.instance and self.instance.pk:
+            tm_qs = tm_qs.exclude(pk=self.instance.pk)
+        if tm_qs.exists():
+            raise forms.ValidationError(f'Therapist code "{raw_code}" is already in use by another therapist.')
+
+        # Check active TherapistProfile records still linked to another TherapistMaster
+        if _find_conflicting_therapist_code_profiles(raw_code, instance=self.instance):
+            raise forms.ValidationError(f'Therapist code "{raw_code}" is already assigned to another therapist profile.')
+
+        # Check Patient.Therapist if occupied by a different therapist with existing bookings/leaves
+        from Patient.models import Therapist as PatientTherapist, TherapistLeave
+        from Sheduling.models import BookingAssignment
+        old_code = self.instance.therapist_code if (self.instance and self.instance.pk) else None
+        if raw_code != old_code:
+            existing_pt = PatientTherapist.objects.filter(therapist_code__iexact=raw_code).first()
+            if existing_pt:
+                has_other_refs = (
+                    BookingAssignment.objects.filter(therapist=existing_pt).exists()
+                    or TherapistLeave.objects.filter(therapist=existing_pt).exists()
+                )
+                if has_other_refs:
+                    raise forms.ValidationError(
+                        f'Therapist code "{raw_code}" is already linked to bookings/leaves for "{existing_pt.therapist_name}".'
+                    )
+
+        return raw_code
 
     def clean(self):
         cleaned_data = super().clean()
@@ -3996,6 +4047,164 @@ class TherapistMasterForm(forms.ModelForm):
             cleaned_data['employee_code'] = None
 
         return cleaned_data
+
+
+def _generate_next_therapist_code():
+    """Generate the next unused THPxxxx code across TherapistMaster, TherapistProfile, and Patient.Therapist."""
+    from authentication.models import TherapistProfile
+    from Patient.models import Therapist as PatientTherapist
+
+    existing_codes = set(
+        TherapistMaster.objects.filter(therapist_code__startswith='THP').values_list('therapist_code', flat=True)
+    )
+    existing_codes.update(
+        TherapistProfile.objects.filter(therapist_code__startswith='THP').values_list('therapist_code', flat=True)
+    )
+    existing_codes.update(
+        PatientTherapist.objects.filter(therapist_code__startswith='THP').values_list('therapist_code', flat=True)
+    )
+
+    max_number = 0
+    for code in existing_codes:
+        try:
+            suffix = str(code)[3:]
+            if suffix.isdigit():
+                number_part = int(suffix)
+                if number_part > max_number:
+                    max_number = number_part
+        except (ValueError, TypeError, AttributeError):
+            continue
+
+    next_number = max_number + 1
+    if next_number > 9999:
+        raise ValueError("Maximum therapist code limit reached (THP9999)")
+    return f"THP{next_number:04d}"
+
+
+def _find_conflicting_therapist_code_profiles(therapist_code, instance=None):
+    """Return TherapistProfile rows with matching therapist_code still linked to another TherapistMaster."""
+    if not therapist_code:
+        return []
+    from authentication.models import TherapistProfile
+    profile_qs = TherapistProfile.objects.filter(therapist_code__iexact=therapist_code)
+    if instance and instance.pk:
+        if getattr(instance, 'therapist_profile_id', None):
+            profile_qs = profile_qs.exclude(pk=instance.therapist_profile_id)
+        if getattr(instance, 'therapist_code', None):
+            profile_qs = profile_qs.exclude(therapist_code__iexact=instance.therapist_code)
+    conflicts = []
+    for prof in profile_qs:
+        has_master = TherapistMaster.objects.filter(
+            db_models.Q(therapist_profile=prof) | db_models.Q(therapist_code__iexact=prof.therapist_code)
+        )
+        if instance and instance.pk:
+            has_master = has_master.exclude(pk=instance.pk)
+        if has_master.exists():
+            conflicts.append(prof)
+    return conflicts
+
+
+def _release_orphaned_therapist_profile_code(therapist_code, keep_profile_id=None):
+    """Archive therapist_code on any orphaned TherapistProfile (no TherapistMaster) so unique constraint won't block reuse."""
+    if not therapist_code:
+        return
+    from authentication.models import TherapistProfile
+    qs = TherapistProfile.objects.filter(therapist_code__iexact=therapist_code)
+    if keep_profile_id:
+        qs = qs.exclude(pk=keep_profile_id)
+    for prof in qs:
+        has_master = TherapistMaster.objects.filter(
+            db_models.Q(therapist_profile=prof) | db_models.Q(therapist_code__iexact=prof.therapist_code)
+        ).exists()
+        if not has_master:
+            prof.therapist_code = f"ARCH_ORPHAN_{prof.pk}"
+            prof.employee_code = None
+            prof.save(update_fields=['therapist_code', 'employee_code'])
+
+
+def _rename_therapist_code_cascade(therapist_master, old_code, new_code):
+    """
+    Safely cascade a TherapistMaster.therapist_code rename across:
+      - authentication.TherapistProfile.therapist_code
+      - authentication.CustomUser.username (if it matched old_code.lower() and new username is free)
+      - Patient.Therapist (PK=therapist_code), re-pointing Sheduling.BookingAssignment & Patient.TherapistLeave.
+    Returns (username_changed: bool, username_msg: str).
+    """
+    from authentication.models import CustomUser
+    from Patient.models import Therapist as PatientTherapist, TherapistLeave
+    from Sheduling.models import BookingAssignment
+
+    if not old_code or not new_code or old_code == new_code:
+        return False, ''
+
+    # 1. Free any orphaned TherapistProfile occupying new_code
+    keep_prof_id = getattr(therapist_master, 'therapist_profile_id', None)
+    _release_orphaned_therapist_profile_code(new_code, keep_profile_id=keep_prof_id)
+
+    # 2. Update TherapistProfile.therapist_code
+    if therapist_master.therapist_profile:
+        therapist_master.therapist_profile.therapist_code = new_code
+        therapist_master.therapist_profile.save(update_fields=['therapist_code'])
+
+    # 3. Update CustomUser.username (when current username matched old_code.lower())
+    username_changed = False
+    username_msg = ''
+    user_obj = getattr(therapist_master, 'user', None)
+    if user_obj:
+        old_u_base = old_code.lower().replace(' ', '_')
+        new_u_base = new_code.lower().replace(' ', '_')
+        curr_u = (user_obj.username or '').lower()
+        if curr_u == old_u_base or curr_u.startswith(f"{old_u_base}_"):
+            taken = CustomUser.objects.filter(username__iexact=new_u_base).exclude(pk=user_obj.pk).exists()
+            if not taken:
+                old_email_match = (user_obj.email or '').lower() == f"{curr_u}@avcri.local"
+                user_obj.username = new_u_base
+                update_fields = ['username']
+                if old_email_match:
+                    user_obj.email = f"{new_u_base}@avcri.local"
+                    update_fields.append('email')
+                user_obj.save(update_fields=update_fields)
+                username_changed = True
+                username_msg = f'Login username updated to "{new_u_base}".'
+            else:
+                username_msg = f'Login username kept as "{user_obj.username}" because "{new_u_base}" is already taken.'
+
+    # 4. Update Patient.Therapist (PK=therapist_code) + re-point BookingAssignment & TherapistLeave
+    old_pt = PatientTherapist.objects.filter(therapist_code=old_code).first()
+    grade_name = (
+        therapist_master.therapist_grade.name
+        if getattr(therapist_master, 'therapist_grade', None)
+        else 'Junior'
+    )
+    PatientTherapist.objects.update_or_create(
+        therapist_code=new_code,
+        defaults={
+            'therapist_name': therapist_master.therapist_name or new_code,
+            'therapist_grade': grade_name,
+            'is_bathing_therapist': bool(getattr(therapist_master, 'is_bathing_therapist', True)),
+        },
+    )
+    BookingAssignment.objects.filter(therapist_id=old_code).update(therapist_id=new_code)
+    TherapistLeave.objects.filter(therapist_id=old_code).update(therapist_id=new_code)
+    if old_pt and not TherapistMaster.objects.filter(therapist_code=old_code).exists():
+        if (
+            not BookingAssignment.objects.filter(therapist_id=old_code).exists()
+            and not TherapistLeave.objects.filter(therapist_id=old_code).exists()
+        ):
+            old_pt.delete()
+
+    return username_changed, username_msg
+
+
+@login_required
+@_master_module_access('therapist_master_manage')
+def generate_therapist_code_api(request):
+    """Return the next auto-generated unique therapist code (THPxxxx)."""
+    try:
+        code = _generate_next_therapist_code()
+        return JsonResponse({'success': True, 'therapist_code': code})
+    except Exception as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=400)
 
 
 def _find_conflicting_therapist_profiles(employee_code, instance=None):
@@ -4112,11 +4321,7 @@ class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
     success_url = reverse_lazy('therapist_master_manage')
     
     def get_form(self, form_class=None):
-        form = super().get_form(form_class)
-        # Keep therapist_code read-only since it's auto-generated
-        if 'therapist_code' in form.fields:
-            form.fields['therapist_code'].widget.attrs['readonly'] = True
-        return form
+        return super().get_form(form_class)
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -4147,106 +4352,71 @@ class TherapistMasterCreateView(MasterReturnUrlMixin, CreateView):
     
     def form_valid(self, form):
         """Create user account and profile when creating therapist master"""
-        from authentication.models import TherapistProfile
-        
-        # Auto-generate unique therapist code by checking both tables
-        # Get existing codes from TherapistMaster
-        existing_master_codes = list(TherapistMaster.objects.filter(
-            therapist_code__startswith='THP'
-        ).values_list('therapist_code', flat=True))
-        
-        # Get existing codes from TherapistProfile
-        existing_profile_codes = list(TherapistProfile.objects.filter(
-            therapist_code__startswith='THP'
-        ).values_list('therapist_code', flat=True))
-        
-        existing_codes = set(existing_master_codes + existing_profile_codes)
-        
-        # Extract numbers from existing codes and find the highest
-        max_number = 0
-        for code in existing_codes:
-            try:
-                # Extract number part after 'THP'
-                number_part = int(code.replace('THP', ''))
-                if number_part > max_number:
-                    max_number = number_part
-            except (ValueError, AttributeError):
-                continue
-        
-        # Increment by 1
-        next_number = max_number + 1
-        
-        # Ensure it doesn't exceed 9999
-        if next_number > 9999:
-            raise ValueError("Maximum therapist code limit reached (THP9999)")
-        
-        # Generate new code
-        therapist_code = f"THP{next_number:04d}"
-        
-        # Set the auto-generated code
-        instance = form.save(commit=False)
-        instance.therapist_code = therapist_code
-        
+        from authentication.models import CustomUser, TherapistProfile
+        from django.db import transaction
+
+        therapist_code = (form.cleaned_data.get('therapist_code') or '').strip().upper() or _generate_next_therapist_code()
         therapist_name = form.cleaned_data['therapist_name']
         therapist_grade = form.cleaned_data.get('therapist_grade')
         employee_code = form.cleaned_data['employee_code']
         is_bathing_therapist = form.cleaned_data.get('is_bathing_therapist', True)
-        
-        # Generate username and email
-        username = therapist_code.lower().replace(' ', '_')
-        email = f"{username}@avcri.local"
-        
-        # Check if username exists and guarantee uniqueness
-        from authentication.models import CustomUser
-        base_username = username
-        counter = 1
-        while CustomUser.objects.filter(username=username).exists():
-            username = f"{base_username}_{counter}"
-            counter += 1
-        
-        # Split name
-        name_parts = therapist_name.split(maxsplit=1)
-        first_name = name_parts[0] if name_parts else therapist_name
-        last_name = name_parts[1] if len(name_parts) > 1 else ''
-        
-        # Create user account
-        default_password = f"{therapist_code}@{employee_code}" if employee_code else f"{therapist_code}@123"
-        user = CustomUser.objects.create_user(
-            username=username,
-            email=email,
-            password=default_password,
-            first_name=first_name,
-            last_name=last_name,
-            role='therapist'
-        )
-        
-        # Create therapist profile
-        from authentication.models import TherapistProfile
-        # Get grade name for profile (if grade is a ForeignKey)
-        grade_name = therapist_grade.name if therapist_grade else 'Junior'
-        _release_orphaned_therapist_profile_employee_code(employee_code)
-        therapist_profile = TherapistProfile.objects.create(
-            user=user,
-            therapist_code=therapist_code,
-            employee_code=employee_code or None,
-            therapist_grade=grade_name,
-            is_bathing_therapist=is_bathing_therapist
-        )
-        
-        # Link user and profile to the therapist master instance
-        instance.user = user
-        instance.therapist_profile = therapist_profile
-        instance.employee_code = employee_code or None
-        instance.is_bathing_therapist = bool(form.cleaned_data.get('is_bathing_therapist', True))
-        instance.is_helping_therapist = bool(form.cleaned_data.get('is_helping_therapist', False))
-        instance.is_active = bool(form.cleaned_data.get('is_active', True))
-        instance.is_on_call = form.cleaned_data.get('is_on_call', False)
-        instance.on_call_status = form.cleaned_data.get('on_call_status', True)
-        instance.on_call_start_date = form.cleaned_data.get('on_call_start_date')
-        instance.on_call_end_date = form.cleaned_data.get('on_call_end_date')
-        instance.save()
-        _sync_patient_therapist(instance)
-        self.object = instance
+
+        with transaction.atomic():
+            _release_orphaned_therapist_profile_code(therapist_code)
+            _release_orphaned_therapist_profile_employee_code(employee_code)
+
+            instance = form.save(commit=False)
+            instance.therapist_code = therapist_code
+
+            # Generate username and email matching therapist_code
+            username = therapist_code.lower().replace(' ', '_')
+            base_username = username
+            counter = 1
+            while CustomUser.objects.filter(username__iexact=username).exists():
+                username = f"{base_username}_{counter}"
+                counter += 1
+            email = f"{username}@avcri.local"
+
+            # Split name
+            name_parts = therapist_name.split(maxsplit=1)
+            first_name = name_parts[0] if name_parts else therapist_name
+            last_name = name_parts[1] if len(name_parts) > 1 else ''
+
+            # Create user account
+            default_password = f"{therapist_code}@{employee_code}" if employee_code else f"{therapist_code}@123"
+            user = CustomUser.objects.create_user(
+                username=username,
+                email=email,
+                password=default_password,
+                first_name=first_name,
+                last_name=last_name,
+                role='therapist'
+            )
+
+            # Create therapist profile
+            grade_name = therapist_grade.name if therapist_grade else 'Junior'
+            therapist_profile = TherapistProfile.objects.create(
+                user=user,
+                therapist_code=therapist_code,
+                employee_code=employee_code or None,
+                therapist_grade=grade_name,
+                is_bathing_therapist=is_bathing_therapist
+            )
+
+            # Link user and profile to the therapist master instance
+            instance.user = user
+            instance.therapist_profile = therapist_profile
+            instance.employee_code = employee_code or None
+            instance.is_bathing_therapist = bool(form.cleaned_data.get('is_bathing_therapist', True))
+            instance.is_helping_therapist = bool(form.cleaned_data.get('is_helping_therapist', False))
+            instance.is_active = bool(form.cleaned_data.get('is_active', True))
+            instance.is_on_call = form.cleaned_data.get('is_on_call', False)
+            instance.on_call_status = form.cleaned_data.get('on_call_status', True)
+            instance.on_call_start_date = form.cleaned_data.get('on_call_start_date')
+            instance.on_call_end_date = form.cleaned_data.get('on_call_end_date')
+            instance.save()
+            _sync_patient_therapist(instance)
+            self.object = instance
 
         if instance.is_on_call:
             raw_slot_ids = [int(sid) for sid in self.request.POST.getlist('on_call_slot_ids') if sid.isdigit()]
@@ -4333,11 +4503,7 @@ class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
     success_url = reverse_lazy('therapist_master_manage')
     
     def get_form(self, form_class=None):
-        form = super().get_form(form_class)
-        # Make therapist_code read-only since it shouldn't be changed
-        if 'therapist_code' in form.fields:
-            form.fields['therapist_code'].widget.attrs['readonly'] = True
-        return form
+        return super().get_form(form_class)
     
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -4406,26 +4572,48 @@ class TherapistMasterUpdateView(MasterReturnUrlMixin, UpdateView):
         return context
     
     def form_valid(self, form):
+        from django.db import transaction
+
         old_therapist = TherapistMaster.objects.filter(pk=self.object.pk).first()
+        old_code = getattr(old_therapist, 'therapist_code', None)
         old_on_call = getattr(old_therapist, 'is_on_call', False)
         old_on_call_status = getattr(old_therapist, 'on_call_status', True)
 
-        # Save the therapist first
-        response = super().form_valid(form)
-        self.object.refresh_from_db()
+        with transaction.atomic():
+            # Save the therapist first
+            response = super().form_valid(form)
+            self.object.refresh_from_db()
 
-        # Sync grade, employee_code and is_bathing_therapist to therapist_profile if exists
-        if self.object.therapist_profile:
-            _release_orphaned_therapist_profile_employee_code(
-                self.object.employee_code,
-                keep_profile_id=self.object.therapist_profile.pk,
-            )
-            if self.object.therapist_grade:
-                self.object.therapist_profile.therapist_grade = self.object.therapist_grade.name
-            self.object.therapist_profile.employee_code = self.object.employee_code
-            self.object.therapist_profile.is_bathing_therapist = self.object.is_bathing_therapist
-            self.object.therapist_profile.save()
-        _sync_patient_therapist(self.object)
+            # If therapist_code changed, cascade safely across profile, username, Patient.Therapist & bookings
+            if old_code and old_code != self.object.therapist_code:
+                _, username_msg = _rename_therapist_code_cascade(
+                    self.object, old_code, self.object.therapist_code
+                )
+                self.object.refresh_from_db()
+                _log_master_audit(
+                    self.request,
+                    'update',
+                    'TherapistMaster',
+                    str(self.object.pk),
+                    f'Changed Therapist Code for {self.object.therapist_name}: {old_code} -> {self.object.therapist_code}. {username_msg}',
+                )
+                messages.info(
+                    self.request,
+                    f'Therapist code updated from "{old_code}" to "{self.object.therapist_code}". {username_msg}'.strip(),
+                )
+
+            # Sync grade, employee_code and is_bathing_therapist to therapist_profile if exists
+            if self.object.therapist_profile:
+                _release_orphaned_therapist_profile_employee_code(
+                    self.object.employee_code,
+                    keep_profile_id=self.object.therapist_profile.pk,
+                )
+                if self.object.therapist_grade:
+                    self.object.therapist_profile.therapist_grade = self.object.therapist_grade.name
+                self.object.therapist_profile.employee_code = self.object.employee_code
+                self.object.therapist_profile.is_bathing_therapist = self.object.is_bathing_therapist
+                self.object.therapist_profile.save()
+            _sync_patient_therapist(self.object)
 
         # Save on-call slots if on-call
         if self.object.is_on_call:

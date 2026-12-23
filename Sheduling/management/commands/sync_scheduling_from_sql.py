@@ -32,6 +32,7 @@ SQL_THERAPY_CODE_MAP = {
     'TRY1597': 'THEB133',  # Full body Manja kizhi (3T) -> Manjal Kizhi(Full)
     'TRY1612': 'THEB054',  # Abh & NK(1) -> Abhyangam & kizhi(1) / Nk/ Ek/ PK/ MK
     'TRY1627': 'THEB150',  # Abh & NK(4) -> ABHY&NK (4)
+    'TRY1630': 'THEB130',  # Udwar&steam -> Udwarthanam & Steam
     'TRY1729': 'THEB149',  # Abh & Spl NK(2) -> ABHY & SPL NK (2)
     'TRY1929': 'THEB147',  # Kadeevasthi & Manjalkizhi(2) -> Kativasth&Manjalkizhi(2)
 }
@@ -158,16 +159,20 @@ class Command(BaseCommand):
                 for r in c.fetchall()
             }
 
-        valid_rows = [
-            r for r in raw_rows
-            if str(r[17] or '').strip().lower() != 'no' and str(r[4] or '').strip()
-        ]
+        # Keep ALL rows with a non-blank PReg_No (blank PReg_No rows are idle/free grid slots).
+        # Note: In hospital SQL Server [dbo].[Scheduling], Active='No' still marks real assigned
+        # therapists/sessions (e.g. second therapists in 2T/3T/5T treatments and single sessions),
+        # so we MUST NOT filter out Active='No'.
+        valid_rows = [r for r in raw_rows if str(r[4] or '').strip()]
+        active_no_count = sum(
+            1 for r in valid_rows if str(r[17] or '').strip().lower() == 'no'
+        )
         self.stdout.write(
             f"Fetched {len(raw_rows)} raw rows from iptherapy_db.[dbo].[Scheduling] "
-            f"-> {len(valid_rows)} valid active patient rows."
+            f"-> {len(valid_rows)} patient rows (including {active_no_count} with Active='No')."
         )
         if not valid_rows:
-            raise CommandError(f"No valid active rows found in [dbo].[Scheduling] for {target_date}.")
+            raise CommandError(f"No patient rows found in [dbo].[Scheduling] for {target_date}.")
 
         # ------------------------------------------------------------------
         # 2. Fetch patient enrichment metadata (sex, age, room, ref_id)
@@ -249,9 +254,12 @@ class Command(BaseCommand):
             cand = th_master_by_code.get(code_u)
             if cand is not None:
                 l_alpha = _norm_alpha(cand.therapist_name)
+                s_dedup = re.sub(r'(.)\1+', r'\1', s_alpha)
+                l_dedup = re.sub(r'(.)\1+', r'\1', l_alpha)
                 if s_alpha and l_alpha and (
                     s_alpha[:4] in l_alpha
                     or l_alpha[:4] in s_alpha
+                    or (len(s_dedup) >= 4 and (s_dedup[:4] in l_dedup or l_dedup[:4] in s_dedup))
                     or SequenceMatcher(None, s_alpha, l_alpha).ratio() >= 0.72
                 ):
                     return cand, ('exact_code' if cand.is_active else 'inactive_code')
@@ -274,6 +282,10 @@ class Command(BaseCommand):
                 if len(name_cands) == 1:
                     t = name_cands[0]
                     return t, f'remapped_name:{code_u}->{t.therapist_code}'
+                # 3. Final fallback: exact alpha match among inactive local masters
+                for t in local_th_masters:
+                    if not t.is_active and _norm_alpha(t.therapist_name) == s_alpha:
+                        return t, f'remapped_inactive:{code_u}->{t.therapist_code}'
 
             return None, f'unmatched:{code_u}({clean_name})'
 
@@ -328,43 +340,55 @@ class Command(BaseCommand):
         for r in valid_rows:
             preg = str(r[4]).strip()
             st_raw = str(r[6] or '').strip()
+            slot_key = _parse_slot_time(st_raw) or st_raw.upper()
             tc = str(r[11] or '').strip().upper()
             tname_clean = str(r[3] or '').strip().lstrip('*').strip()
-            troom_raw = str(r[2] or '').strip()
-            key = (preg, st_raw, tc or tname_clean.lower(), troom_raw.upper())
+            key = (preg, slot_key, tc or _norm_alnum(tname_clean))
             grouped[key].append(r)
 
         session_records = []
-        for (preg, st_raw, tc_or_nm, troom_u), srows in grouped.items():
-            pat_name = str(srows[0][9] or '').strip()
-            pat_room = str(srows[0][7] or '').strip()
-            troom_raw = str(srows[0][2] or '').strip()
-            tc = str(srows[0][11] or '').strip().upper()
-            raw_tname = str(srows[0][3] or '').strip()
+        for (preg, slot_key, tc_or_nm), srows in grouped.items():
+            pat_name = next((str(r[9] or '').strip() for r in srows if str(r[9] or '').strip()), '')
+            pat_room = next((str(r[7] or '').strip() for r in srows if str(r[7] or '').strip()), '')
+            st_raw = next((str(r[6] or '').strip() for r in srows if str(r[6] or '').strip()), '')
+            # Prefer a real treatment room over blank or 'Rm Shrt' if rows differ
+            non_blank_rooms = [str(r[2] or '').strip() for r in srows if str(r[2] or '').strip()]
+            real_rooms = [rm for rm in non_blank_rooms if 'SHRT' not in rm.upper()]
+            troom_raw = real_rooms[0] if real_rooms else (non_blank_rooms[0] if non_blank_rooms else '')
+            tc = next((str(r[11] or '').strip().upper() for r in srows if str(r[11] or '').strip()), '')
+            raw_tname = next((str(r[3] or '').strip() for r in srows if str(r[3] or '').strip()), '')
 
             th_entries = []
             seen_sql_th = set()
             for r in srows:
                 th_code = str(r[10] or '').strip().upper()
                 th_name = str(r[5] or '').strip()
+                clean_th_name = th_name.rstrip('*').strip()
                 th_grade = str(r[13] or '').strip()
                 th_sex = str(r[12] or '').strip()
                 is_bath = str(r[3] or '').strip().startswith('*') or th_name.endswith('*')
-                if not th_code:
+                is_active_no = str(r[17] or '').strip().lower() == 'no'
+                dedup_key = th_code or _norm_alpha(clean_th_name)
+                if not dedup_key:
                     continue
-                if th_code in seen_sql_th:
-                    # Upgrade bathing flag if any duplicate row had '*'
+                if dedup_key in seen_sql_th:
+                    # Upgrade bathing/active flags if any duplicate row had '*' or active
                     for te in th_entries:
-                        if te['sql_code'] == th_code and is_bath:
-                            te['is_bathing'] = True
+                        if te['dedup_key'] == dedup_key:
+                            if is_bath:
+                                te['is_bathing'] = True
+                            if not is_active_no:
+                                te['is_active_no'] = False
                     continue
-                seen_sql_th.add(th_code)
+                seen_sql_th.add(dedup_key)
                 th_entries.append({
+                    'dedup_key': dedup_key,
                     'sql_code': th_code,
-                    'sql_name': th_name.rstrip('*').strip(),
+                    'sql_name': clean_th_name,
                     'sql_grade': th_grade,
                     'sql_sex': th_sex,
                     'is_bathing': is_bath,
+                    'is_active_no': is_active_no,
                 })
 
             session_records.append({
@@ -373,6 +397,7 @@ class Command(BaseCommand):
                 'pat_name': pat_name,
                 'pat_room': pat_room,
                 'start_time_raw': st_raw,
+                'slot_key': slot_key,
                 'troom_raw': troom_raw,
                 'therapy_code_sql': tc,
                 'raw_therapy_name': raw_tname,
@@ -382,9 +407,9 @@ class Command(BaseCommand):
         # Deduplicate same-day OP+IP conversion duplicates (same slot + therapy + identical therapist set)
         by_signature = defaultdict(list)
         for idx, rec in enumerate(session_records):
-            th_sig = tuple(sorted(t['sql_code'] for t in rec['therapists']))
-            if th_sig and rec['start_time_raw'] and rec['therapy_code_sql']:
-                by_signature[(rec['start_time_raw'], rec['therapy_code_sql'], th_sig)].append(idx)
+            th_sig = tuple(sorted(t['dedup_key'] for t in rec['therapists']))
+            if th_sig and rec['slot_key'] and rec['therapy_code_sql']:
+                by_signature[(rec['slot_key'], rec['therapy_code_sql'], th_sig)].append(idx)
 
         drop_indices = set()
         merged_op_ip_notes = []
@@ -397,16 +422,16 @@ class Command(BaseCommand):
                 ip_rec = session_records[ip_idxs[0]]
                 op_rec = session_records[op_idxs[0]]
                 # Keep IP patient; inherit OP bathing flags and room if IP room collides with another session
-                op_bath = {t['sql_code'] for t in op_rec['therapists'] if t['is_bathing']}
+                op_bath = {t['dedup_key'] for t in op_rec['therapists'] if t['is_bathing']}
                 for t in ip_rec['therapists']:
-                    if t['sql_code'] in op_bath:
+                    if t['dedup_key'] in op_bath:
                         t['is_bathing'] = True
                 # Check if IP room is shared by another session in same slot while OP room is free
                 ip_room_u = ip_rec['troom_raw'].upper()
                 op_room_u = op_rec['troom_raw'].upper()
                 ip_room_collides = any(
                     j != ip_idxs[0] and j != op_idxs[0]
-                    and session_records[j]['start_time_raw'] == ip_rec['start_time_raw']
+                    and session_records[j]['slot_key'] == ip_rec['slot_key']
                     and session_records[j]['troom_raw'].upper() == ip_room_u
                     for j in range(len(session_records))
                 )
@@ -420,10 +445,12 @@ class Command(BaseCommand):
                 )
 
         final_sessions = [rec for idx, rec in enumerate(session_records) if idx not in drop_indices]
-        # Order sessions so bathing-designated sessions are processed first (priority in case of any remaining therapist conflict)
+        # Order sessions so bathing & room-locked active IP sessions win any rare SQL double-booking
         final_sessions.sort(
             key=lambda r: (
                 0 if any(t['is_bathing'] for t in r['therapists']) else 1,
+                0 if (r['troom_raw'].strip() and 'SHRT' not in r['troom_raw'].upper()) else 1,
+                0 if any(not t['is_active_no'] for t in r['therapists']) else 1,
                 0 if not r['is_op'] else 1,
                 r['start_time_raw'],
                 r['preg'],
@@ -496,6 +523,8 @@ class Command(BaseCommand):
                 stats['therapy_fallbacks'].add((th_code_res, th_name_res))
 
             resolved_therapists = []
+            seen_local_th_in_session = set()
+            skipped_conflict_names = []
             for te in rec['therapists']:
                 tm_th, th_kind = resolve_therapist(te['sql_code'], te['sql_name'])
                 if tm_th is None:
@@ -503,6 +532,8 @@ class Command(BaseCommand):
                     continue
                 if th_kind.startswith('remapped'):
                     stats['therapist_remaps'].add(f"{te['sql_code']} ({te['sql_name']}) -> {tm_th.therapist_code} ({tm_th.therapist_name})")
+                if tm_th.therapist_code in seen_local_th_in_session:
+                    continue
                 if slot_obj:
                     t_key = (tm_th.therapist_code, slot_obj.id)
                     if t_key in used_th_slots:
@@ -510,10 +541,16 @@ class Command(BaseCommand):
                             f"{tm_th.therapist_code} ({tm_th.therapist_name}) @ {rec['start_time_raw']} "
                             f"for {rec['preg']} ({rec['pat_name']})"
                         )
+                        skipped_conflict_names.append(f"{tm_th.therapist_name} ({tm_th.therapist_code})")
                         continue
                     used_th_slots.add(t_key)
+                seen_local_th_in_session.add(tm_th.therapist_code)
                 resolved_therapists.append((tm_th, te['is_bathing']))
                 stats['therapist_assignments'] += 1
+
+            if skipped_conflict_names:
+                conflict_note = f"SQL slot conflict skipped: {', '.join(skipped_conflict_names)}"
+                note = f"{note}; {conflict_note}" if note else conflict_note
 
             prepared.append({
                 'rec': rec,
@@ -609,10 +646,16 @@ class Command(BaseCommand):
                 FinalScheduleRun.objects.all().delete()
             else:
                 # Re-running for same date without --clear-previous: clean target_date only
+                # (preserve multi-day draft TherapyAllocations covering other dates)
                 RoomBooking.objects.filter(date=target_date).delete()
                 TherapistBooking.objects.filter(date=target_date).delete()
                 TherapistContinuityPlan.objects.filter(date=target_date).delete()
                 Booking.objects.filter(date=target_date).delete()
+                TherapyAllocation.objects.filter(
+                    from_date=target_date,
+                    to_date=target_date,
+                    status='allocated',
+                ).delete()
                 FinalScheduleRun.objects.filter(run_date=target_date).delete()
 
             # Upsert PatientSnapshots
