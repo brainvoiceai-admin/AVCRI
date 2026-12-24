@@ -1,0 +1,969 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Manual DB Schedule Editor (Super Admin)</title>
+    <link rel="stylesheet" href="{% static 'css/scheduling.css' %}">
+    <link rel="stylesheet" href="{% static 'css/dashboards_nav.css' %}">
+    <style>
+        .editor-shell { padding: 20px 24px; max-width: 1480px; margin: 0 auto; font-family: system-ui, -apple-system, sans-serif; }
+        .editor-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+        .editor-header h1 { margin: 0; font-size: 1.45rem; color: #0f172a; }
+        .editor-sub { font-size: 0.88rem; color: #475569; margin-top: 4px; }
+        .super-badge { background: #7c3aed; color: #fff; font-size: 0.72rem; padding: 3px 8px; border-radius: 999px; font-weight: 600; vertical-align: middle; margin-left: 8px; }
+
+        .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; background: #fff; padding: 14px 16px; border-radius: 10px; border: 1px solid #e2e8f0; margin-bottom: 14px; }
+        .toolbar-group { display: flex; flex-direction: column; gap: 4px; }
+        .toolbar-group label { font-size: 0.76rem; font-weight: 600; color: #475569; }
+        .toolbar-group input, .toolbar-group select { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.88rem; background: #fff; }
+
+        .stats-bar { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+        .stat-pill { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 6px 12px; font-size: 0.82rem; font-weight: 600; color: #334155; }
+
+        .btn { padding: 8px 14px; border-radius: 6px; border: none; cursor: pointer; font-size: 0.86rem; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+        .btn-primary { background: #2563eb; color: #fff; }
+        .btn-primary:hover { background: #1d4ed8; }
+        .btn-success { background: #059669; color: #fff; }
+        .btn-success:hover { background: #047857; }
+        .btn-secondary { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; }
+        .btn-danger { background: #dc2626; color: #fff; }
+        .btn-sm { padding: 4px 9px; font-size: 0.78rem; }
+
+        .alloc-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; margin-bottom: 12px; overflow: hidden; }
+        .alloc-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; }
+        .alloc-title { font-weight: 700; color: #0f172a; font-size: 0.95rem; }
+        .alloc-meta { font-size: 0.82rem; color: #475569; margin-top: 2px; }
+        .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.74rem; font-weight: 700; text-transform: uppercase; }
+        .badge-draft { background: #fef3c7; color: #92400e; }
+        .badge-scheduled, .badge-allocated { background: #d1fae5; color: #065f46; }
+        .badge-completed { background: #dbeafe; color: #1e40af; }
+        .badge-cancelled { background: #f1f5f9; color: #475569; }
+        .badge-failed { background: #fee2e2; color: #991b1b; }
+        .badge-vip { background: #fae8ff; color: #86198f; }
+        .badge-wc { background: #e0f2fe; color: #075985; }
+
+        .booking-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+        .booking-table th, .booking-table td { padding: 8px 12px; border-bottom: 1px solid #f1f5f9; text-align: left; }
+        .booking-table th { font-size: 0.75rem; text-transform: uppercase; color: #64748b; background: #fff; }
+        .therapist-chip { display: inline-block; background: #eef2ff; color: #3730a3; padding: 2px 7px; border-radius: 5px; font-size: 0.77rem; margin: 1px 3px 1px 0; }
+        .therapist-chip.bathing { background: #ecfeff; color: #155e75; border: 1px solid #a5f3fc; }
+
+        .modal-backdrop { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); display: none; align-items: center; justify-content: center; z-index: 2000; padding: 16px; }
+        .modal-backdrop.open { display: flex; }
+        .modal-box { background: #fff; border-radius: 12px; width: 100%; max-width: 880px; max-height: 92vh; overflow-y: auto; box-shadow: 0 20px 45px rgba(0,0,0,0.25); }
+        .modal-header { padding: 14px 20px; border-bottom: 1px solid #e2e8f0; display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; background: #fff; z-index: 5; }
+        .modal-header h2 { margin: 0; font-size: 1.1rem; }
+        .modal-body { padding: 16px 20px; }
+        .modal-footer { padding: 12px 20px; border-top: 1px solid #e2e8f0; display: flex; justify-content: flex-end; gap: 10px; position: sticky; bottom: 0; background: #fff; }
+
+        .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 14px; }
+        .form-field { display: flex; flex-direction: column; gap: 4px; }
+        .form-field label { font-size: 0.78rem; font-weight: 600; color: #334155; }
+        .form-field input, .form-field select, .form-field textarea { padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 0.86rem; }
+
+        .mode-box { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 14px; }
+        .mode-card { border: 2px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; cursor: pointer; }
+        .mode-card.active { border-color: #2563eb; background: #eff6ff; }
+        .mode-card strong { display: block; font-size: 0.88rem; color: #0f172a; }
+        .mode-card small { color: #475569; font-size: 0.77rem; }
+
+        .therapist-picker { border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; max-height: 210px; overflow-y: auto; background: #f8fafc; }
+        .therapist-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px; border-bottom: 1px solid #e2e8f0; font-size: 0.84rem; }
+        .therapist-row:last-child { border-bottom: none; }
+
+        .split-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; margin-top: 8px; }
+        .split-table th, .split-table td { border: 1px solid #e2e8f0; padding: 6px 8px; }
+        .therapy-ac-wrap { position: relative; }
+        .therapy-ac-list { position: absolute; left: 0; right: 0; top: 100%; z-index: 30; background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; max-height: 220px; overflow-y: auto; box-shadow: 0 8px 20px rgba(0,0,0,0.12); display: none; }
+        .therapy-ac-list.open { display: block; }
+        .therapy-ac-item { padding: 7px 10px; font-size: 0.84rem; cursor: pointer; border-bottom: 1px solid #f1f5f9; }
+        .therapy-ac-item:hover { background: #eff6ff; color: #1d4ed8; }
+        .alert-msg { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 0.86rem; display: none; }
+        .alert-msg.error { display: block; background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+        .alert-msg.success { display: block; background: #d1fae5; color: #065f46; border: 1px solid #6ee7b7; }
+    </style>
+</head>
+<body>
+{% include 'dashboards/nav.html' %}
+<div class="main-content">
+    <div class="editor-shell">
+        <div class="editor-header">
+            <div>
+                <h1>🛠️ Manual DB Schedule Editor <span class="super-badge">SUPER ADMIN ONLY</span></h1>
+                <div class="editor-sub">
+                    Add or edit treatments across a <strong>From Date → To Date</strong> range directly in the DB as <strong>Draft</strong> or <strong>Scheduled</strong> (with therapists &amp; room) for next-day continuity.
+                </div>
+            </div>
+            <button class="btn btn-primary" onclick="openAddModal()">+ Add Treatment (From → To)</button>
+        </div>
+
+        <div id="globalAlert" class="alert-msg"></div>
+
+        <div class="toolbar">
+            <div class="toolbar-group">
+                <label for="filterDate">Active Date (blank = all)</label>
+                <input type="date" id="filterDate" value="{{ default_date }}" onchange="loadAllocations()">
+            </div>
+            <div class="toolbar-group">
+                <label for="filterPatient">Patient Name / Reg No</label>
+                <input type="text" id="filterPatient" placeholder="Name or Reg No (Enter)" onkeydown="if(event.key==='Enter'){event.preventDefault();loadAllocations();}">
+            </div>
+            <div class="toolbar-group">
+                <label for="filterPatRoom">Patient Room</label>
+                <input type="text" id="filterPatRoom" placeholder="Staying Room (Enter)" style="width:140px;" onkeydown="if(event.key==='Enter'){event.preventDefault();loadAllocations();}">
+            </div>
+            <div class="toolbar-group">
+                <label for="filterTherapy">Therapy</label>
+                <input type="text" id="filterTherapy" placeholder="Therapy (Enter)" style="width:150px;" onkeydown="if(event.key==='Enter'){event.preventDefault();loadAllocations();}">
+            </div>
+            <div class="toolbar-group">
+                <label for="filterSlot">Slot Filter</label>
+                <select id="filterSlot" onchange="loadAllocations()">
+                    <option value="">All Slots</option>
+                </select>
+            </div>
+            <div class="toolbar-group">
+                <label for="filterRoom">Treatment Room</label>
+                <select id="filterRoom" onchange="loadAllocations()">
+                    <option value="">All Rooms</option>
+                </select>
+            </div>
+            <div class="toolbar-group">
+                <label for="filterStatus">Booking Status</label>
+                <select id="filterStatus" onchange="loadAllocations()">
+                    <option value="all">All</option>
+                    <option value="draft">Draft</option>
+                    <option value="scheduled">Scheduled</option>
+                    <option value="completed">Completed</option>
+                    <option value="cancelled">Cancelled</option>
+                    <option value="failed">Failed</option>
+                </select>
+            </div>
+            <button class="btn btn-primary" onclick="loadAllocations()">🔍 Search</button>
+            <button class="btn btn-secondary" onclick="clearDateAndReload()">All Dates</button>
+            <button class="btn btn-secondary" onclick="resetAllFilters()">Reset</button>
+        </div>
+
+        <div class="stats-bar" id="statsBar"></div>
+        <div class="toolbar" id="bulkBar" style="padding:10px 14px; justify-content:space-between; align-items:center;">
+            <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+                <label style="font-size:0.84rem; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px;">
+                    <input type="checkbox" id="selectAllBookings" onchange="toggleSelectAllBookings(this.checked)"> Select All Shown
+                </label>
+                <button class="btn btn-secondary btn-sm" onclick="bulkAction('mark_draft', 'selected')">📝 Mark Selected as Draft</button>
+                <button class="btn btn-danger btn-sm" onclick="bulkAction('delete_bookings', 'selected')">🗑️ Delete Selected</button>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                <button class="btn btn-primary btn-sm" onclick="bulkAction('mark_draft', 'date')">📝 Mark All on Active Date as Draft</button>
+            </div>
+        </div>
+        <div id="allocationsList">Loading...</div>
+    </div>
+</div>
+
+<!-- Add / Edit Allocation Modal -->
+<div class="modal-backdrop" id="allocModal">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h2 id="allocModalTitle">Add Treatment (From → To)</h2>
+            <button class="btn btn-secondary btn-sm" onclick="closeModal('allocModal')">✕</button>
+        </div>
+        <div class="modal-body">
+            <div id="allocModalAlert" class="alert-msg"></div>
+            <input type="hidden" id="editAllocId">
+
+            <div class="form-grid">
+                <div class="form-field" style="grid-column: span 2;">
+                    <label>Quick Patient Lookup (from PatientSnapshot)</label>
+                    <div style="display:flex; gap:6px;">
+                        <input type="text" id="patLookupInput" placeholder="Search Reg No or Name (Enter)..." style="flex:1;" onkeydown="if(event.key==='Enter'){event.preventDefault();lookupPatients();}">
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="lookupPatients()">Search</button>
+                    </div>
+                    <select id="patLookupResults" style="display:none; margin-top:4px;" onchange="applySelectedPatient()"></select>
+                </div>
+            </div>
+
+            <div class="form-grid">
+                <div class="form-field">
+                    <label>Patient Reg No *</label>
+                    <input type="text" id="patRegNo" placeholder="e.g. 12345 or IP001">
+                </div>
+                <div class="form-field">
+                    <label>Patient Name</label>
+                    <input type="text" id="patName" placeholder="Patient Name">
+                </div>
+                <div class="form-field">
+                    <label>Sex</label>
+                    <select id="patSex">
+                        <option value="">—</option>
+                        <option value="Male">Male</option>
+                        <option value="Female">Female</option>
+                    </select>
+                </div>
+                <div class="form-field">
+                    <label>Staying Room No</label>
+                    <input type="text" id="patRoomNo" placeholder="e.g. 101">
+                </div>
+                <div class="form-field">
+                    <label>Flags</label>
+                    <div style="display:flex; gap:12px; padding-top:6px;">
+                        <label style="font-weight:500;"><input type="checkbox" id="patVip"> VIP</label>
+                        <label style="font-weight:500;"><input type="checkbox" id="patWheelchair"> Wheelchair</label>
+                    </div>
+                </div>
+            </div>
+
+            <hr style="border:none; border-top:1px solid #e2e8f0; margin:12px 0;">
+
+            <div class="form-grid">
+                <div class="form-field">
+                    <label>Therapy * (type to search)</label>
+                    <div class="therapy-ac-wrap">
+                        <input type="text" id="therapySearchInput" placeholder="Search therapy name or code..." autocomplete="off"
+                            onfocus="renderTherapyDropdown(this.value)"
+                            oninput="onTherapyInput(this.value)">
+                        <input type="hidden" id="therapyCodeVal">
+                        <input type="hidden" id="therapyNameVal">
+                        <div class="therapy-ac-list" id="therapyAcList"></div>
+                    </div>
+                </div>
+                <div class="form-field">
+                    <label>From Date *</label>
+                    <input type="date" id="fromDate" onchange="renderSplitTable()">
+                </div>
+                <div class="form-field">
+                    <label>To Date *</label>
+                    <input type="date" id="toDate" onchange="renderSplitTable()">
+                </div>
+                <div class="form-field">
+                    <label>Time Slot</label>
+                    <select id="slotSelect"></select>
+                </div>
+                <div class="form-field">
+                    <label>Treatment Room</label>
+                    <select id="roomSelect"></select>
+                </div>
+                <div class="form-field">
+                    <label>Bathing Therapists Required</label>
+                    <input type="number" id="bathingCount" min="0" value="0">
+                </div>
+                <div class="form-field">
+                    <label>Oil Class</label>
+                    <select id="oilClassSelect">
+                        <option value="">—</option>
+                        {% for o in oil_classes %}<option value="{{ o }}">{{ o }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-field">
+                    <label>Usage</label>
+                    <select id="usageSelect">
+                        <option value="">—</option>
+                        {% for u in usage_types %}<option value="{{ u }}">{{ u }}</option>{% endfor %}
+                    </select>
+                </div>
+                <div class="form-field">
+                    <label>Procured From</label>
+                    <select id="procuredSelect">
+                        <option value="">—</option>
+                        {% for p in procured_list %}<option value="{{ p }}">{{ p }}</option>{% endfor %}
+                    </select>
+                </div>
+            </div>
+
+            <div class="form-field" style="margin-bottom:14px;">
+                <label>Notes</label>
+                <input type="text" id="allocNotes" placeholder="Optional notes...">
+            </div>
+
+            <label style="font-size:0.8rem; font-weight:700; color:#334155; display:block; margin-bottom:6px;">How should this range be saved in DB?</label>
+            <div class="mode-box">
+                <div class="mode-card active" id="modeCardDraft" onclick="selectMode('draft')">
+                    <strong>Option 1: Save Entire Range as Draft</strong>
+                    <small>Marks allocation &amp; all dates as <code>draft</code>. Tomorrow's date will appear in Draft for scheduling.</small>
+                </div>
+                <div class="mode-card" id="modeCardScheduled" onclick="selectMode('scheduled')">
+                    <strong>Option 2: Mark Scheduled with Therapists</strong>
+                    <small>Marks all dates as <code>scheduled</code> and locks Room + chosen Therapists in DB.</small>
+                </div>
+                <div class="mode-card" id="modeCardSplit" onclick="selectMode('split')">
+                    <strong>Option 3: Split Per-Date (Continuity)</strong>
+                    <small>Mark today/past as <code>scheduled</code> with therapists and tomorrow onward as <code>draft</code>.</small>
+                </div>
+            </div>
+
+            <div id="therapistPickerSection" style="display:none; margin-bottom:14px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                    <label style="font-size:0.8rem; font-weight:700; color:#334155;">
+                        Assign Therapists (for Scheduled dates)
+                    </label>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="swapBathing('therapistPickerList')">🔄 Swap Bathing</button>
+                </div>
+                <div id="therapistPickerListSummary" style="margin-bottom:6px;"></div>
+                <input type="text" id="therapistSearchInput" placeholder="Filter therapists..." oninput="filterTherapistList('therapistPickerList', this.value)" style="width:100%; padding:6px 10px; border:1px solid #cbd5e1; border-radius:6px; margin-bottom:6px;">
+                <div class="therapist-picker" id="therapistPickerList"></div>
+            </div>
+
+            <div id="splitDatesSection" style="display:none;">
+                <label style="font-size:0.8rem; font-weight:700; color:#334155; display:block;">Per-Date Status</label>
+                <table class="split-table">
+                    <thead><tr><th>Date</th><th>Status</th></tr></thead>
+                    <tbody id="splitDatesBody"></tbody>
+                </table>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-secondary" onclick="closeModal('allocModal')">Cancel</button>
+            <button class="btn btn-success" onclick="saveAllocation()">💾 Save to DB</button>
+        </div>
+    </div>
+</div>
+
+<!-- Quick Edit Single Booking Modal -->
+<div class="modal-backdrop" id="bookingModal">
+    <div class="modal-box" style="max-width:620px;">
+        <div class="modal-header">
+            <h2 id="bookingModalTitle">Edit Booking Date</h2>
+            <button class="btn btn-secondary btn-sm" onclick="closeModal('bookingModal')">✕</button>
+        </div>
+        <div class="modal-body">
+            <div id="bookingModalAlert" class="alert-msg"></div>
+            <input type="hidden" id="editBookingId">
+            <div class="form-grid">
+                <div class="form-field">
+                    <label>Status</label>
+                    <select id="bookingStatusSelect" onchange="toggleBookingTherapistSection()">
+                        <option value="draft">Draft</option>
+                        <option value="scheduled">Scheduled</option>
+                        <option value="completed">Completed</option>
+                        <option value="cancelled">Cancelled</option>
+                    </select>
+                </div>
+                <div class="form-field">
+                    <label>Time Slot</label>
+                    <select id="bookingSlotSelect"></select>
+                </div>
+                <div class="form-field">
+                    <label>Room</label>
+                    <select id="bookingRoomSelect"></select>
+                </div>
+            </div>
+            <div id="bookingTherapistSection">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                    <label style="font-size:0.8rem; font-weight:700; color:#334155;">Assigned Therapists</label>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="swapBathing('bookingTherapistList')">🔄 Swap Bathing</button>
+                </div>
+                <div id="bookingTherapistListSummary" style="margin-bottom:6px;"></div>
+                <input type="text" id="bookingTherapistSearch" placeholder="Filter therapists..." oninput="filterTherapistList('bookingTherapistList', this.value)" style="width:100%; padding:6px 10px; border:1px solid #cbd5e1; border-radius:6px; margin-bottom:6px;">
+                <div class="therapist-picker" id="bookingTherapistList"></div>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-secondary" onclick="closeModal('bookingModal')">Cancel</button>
+            <button class="btn btn-success" onclick="saveSingleBooking()">💾 Update Booking</button>
+        </div>
+    </div>
+</div>
+
+<script>
+const THERAPIES = {{ therapies_json|safe }};
+const SLOTS = {{ slots_json|safe }};
+const ROOMS = {{ rooms_json|safe }};
+const THERAPISTS = {{ therapists_json|safe }};
+const DEFAULT_DATE = "{{ default_date }}";
+
+let currentMode = 'draft';
+let cachedAllocations = [];
+let lookedUpPatients = [];
+
+function getCookie(name) {
+    const m = document.cookie.match('(^|;)\\s*' + name + '\\s*=\\s*([^;]+)');
+    return m ? m.pop() : '';
+}
+
+function showAlert(id, msg, type) {
+    const el = document.getElementById(id);
+    if (!msg) { el.className = 'alert-msg'; el.textContent = ''; return; }
+    el.className = 'alert-msg ' + (type || 'error');
+    el.textContent = msg;
+}
+
+function populateDropdowns() {
+    const slotOpts = '<option value="">-- None --</option>' + SLOTS.map(s => `<option value="${s.id}">${s.label}</option>`).join('');
+    document.getElementById('slotSelect').innerHTML = slotOpts;
+    document.getElementById('bookingSlotSelect').innerHTML = slotOpts;
+    document.getElementById('filterSlot').innerHTML = '<option value="">All Slots</option>' + SLOTS.map(s => `<option value="${s.id}">${s.label}</option>`).join('');
+
+    const roomOpts = '<option value="">-- None --</option>' + ROOMS.map(r => `<option value="${r.id}">${r.room_no}${r.room_name ? ' - ' + r.room_name : ''}</option>`).join('');
+    document.getElementById('roomSelect').innerHTML = roomOpts;
+    document.getElementById('bookingRoomSelect').innerHTML = roomOpts;
+    document.getElementById('filterRoom').innerHTML = '<option value="">All Rooms</option>' + ROOMS.map(r => `<option value="${r.id}">${r.room_no}${r.room_name ? ' - ' + r.room_name : ''}</option>`).join('');
+
+    document.getElementById('therapistSearchInput').value = '';
+    renderTherapistChecklist('therapistPickerList', []);
+    renderTherapistChecklist('bookingTherapistList', []);
+}
+
+function renderTherapyDropdown(query) {
+    const q = (query || '').trim().toLowerCase();
+    const listEl = document.getElementById('therapyAcList');
+    const matches = THERAPIES.filter(t =>
+        !q || (t.therapy_name || '').toLowerCase().includes(q) || (t.therapy_code || '').toLowerCase().includes(q)
+    ).slice(0, 60);
+    if (!matches.length) {
+        listEl.innerHTML = '<div class="therapy-ac-item" style="color:#64748b; cursor:default;">No matching therapy</div>';
+    } else {
+        listEl.innerHTML = matches.map(t =>
+            `<div class="therapy-ac-item" onmousedown="selectTherapy('${t.therapy_code.replace(/'/g, "\\'")}')"><strong>${t.therapy_name}</strong> <small style="color:#64748b;">(${t.therapy_code})</small></div>`
+        ).join('');
+    }
+    listEl.classList.add('open');
+}
+
+function onTherapyInput(val) {
+    document.getElementById('therapyCodeVal').value = '';
+    document.getElementById('therapyNameVal').value = '';
+    renderTherapyDropdown(val);
+}
+
+function selectTherapy(code) {
+    const t = THERAPIES.find(x => x.therapy_code === code);
+    if (t) {
+        document.getElementById('therapyCodeVal').value = t.therapy_code;
+        document.getElementById('therapyNameVal').value = t.therapy_name;
+        document.getElementById('therapySearchInput').value = `${t.therapy_name} (${t.therapy_code})`;
+    } else {
+        document.getElementById('therapyCodeVal').value = code || '';
+        document.getElementById('therapyNameVal').value = '';
+        document.getElementById('therapySearchInput').value = code || '';
+    }
+    document.getElementById('therapyAcList').classList.remove('open');
+}
+
+document.addEventListener('click', function(e) {
+    const wrap = document.querySelector('.therapy-ac-wrap');
+    if (wrap && !wrap.contains(e.target)) {
+        document.getElementById('therapyAcList').classList.remove('open');
+    }
+});
+
+function renderTherapistChecklist(containerId, selectedList) {
+    const selMap = {};
+    (selectedList || []).forEach(t => { selMap[t.code] = !!t.is_bathing; });
+
+    // Sort selected therapists to the top, then alphabetical by name
+    const sorted = [...THERAPISTS].sort((a, b) => {
+        const aSel = Object.prototype.hasOwnProperty.call(selMap, a.code) ? 0 : 1;
+        const bSel = Object.prototype.hasOwnProperty.call(selMap, b.code) ? 0 : 1;
+        if (aSel !== bSel) return aSel - bSel;
+        return (a.name || '').localeCompare(b.name || '');
+    });
+
+    const container = document.getElementById(containerId);
+    container.innerHTML = sorted.map(t => {
+        const isSel = Object.prototype.hasOwnProperty.call(selMap, t.code);
+        const checked = isSel ? 'checked' : '';
+        const bathChecked = selMap[t.code] ? 'checked' : '';
+        const rowBg = isSel ? 'background:#eff6ff;' : '';
+        return `
+        <div class="therapist-row" style="${rowBg}" data-search="${(t.name + ' ' + t.code + ' ' + t.grade).toLowerCase()}">
+            <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                <input type="checkbox" class="t-check" value="${t.code}" ${checked} onchange="onTherapistToggle('${containerId}', this)">
+                <span><strong>${t.name}</strong> (${t.code}) <small style="color:#64748b;">${t.sex} ${t.grade}</small></span>
+            </label>
+            <label style="font-size:0.76rem; color:#0e7490; cursor:pointer;">
+                <input type="checkbox" class="t-bath" value="${t.code}" ${bathChecked} onchange="onBathingToggle('${containerId}', this)"> Bathing
+            </label>
+        </div>`;
+    }).join('');
+    updateTherapistSummary(containerId);
+}
+
+function onTherapistToggle(containerId, cb) {
+    const row = cb.closest('.therapist-row');
+    if (row) {
+        row.style.background = cb.checked ? '#eff6ff' : '';
+        if (!cb.checked) {
+            const bath = row.querySelector('.t-bath');
+            if (bath) bath.checked = false;
+        }
+    }
+    updateTherapistSummary(containerId);
+}
+
+function onBathingToggle(containerId, bathCb) {
+    const row = bathCb.closest('.therapist-row');
+    if (row && bathCb.checked) {
+        const cb = row.querySelector('.t-check');
+        if (cb && !cb.checked) {
+            cb.checked = true;
+            row.style.background = '#eff6ff';
+        }
+    }
+    updateTherapistSummary(containerId);
+}
+
+function updateTherapistSummary(containerId) {
+    const sumEl = document.getElementById(containerId + 'Summary');
+    if (!sumEl) return;
+    const selected = collectTherapists(containerId);
+    if (!selected.length) {
+        sumEl.innerHTML = '<span style="font-size:0.78rem; color:#64748b;">No therapists selected.</span>';
+        return;
+    }
+    const nameMap = {};
+    THERAPISTS.forEach(t => { nameMap[t.code] = t.name; });
+    sumEl.innerHTML = selected.map(s =>
+        `<span class="therapist-chip ${s.is_bathing ? 'bathing' : ''}">${nameMap[s.therapist_code] || s.therapist_code} (${s.therapist_code})${s.is_bathing ? ' 🛁 Bathing' : ''}</span>`
+    ).join('');
+}
+
+function swapBathing(containerId) {
+    const rows = Array.from(document.querySelectorAll(`#${containerId} .therapist-row`))
+        .filter(r => r.querySelector('.t-check')?.checked);
+    if (!rows.length) return;
+    if (rows.length === 1) {
+        const b = rows[0].querySelector('.t-bath');
+        if (b) b.checked = !b.checked;
+        updateTherapistSummary(containerId);
+        return;
+    }
+    const bathIdx = rows.findIndex(r => r.querySelector('.t-bath')?.checked);
+    rows.forEach(r => { const b = r.querySelector('.t-bath'); if (b) b.checked = false; });
+    const nextIdx = (bathIdx + 1) % rows.length;
+    const nextBath = rows[nextIdx].querySelector('.t-bath');
+    if (nextBath) nextBath.checked = true;
+    updateTherapistSummary(containerId);
+}
+
+function filterTherapistList(containerId, query) {
+    const q = (query || '').trim().toLowerCase();
+    document.querySelectorAll(`#${containerId} .therapist-row`).forEach(row => {
+        row.style.display = !q || row.dataset.search.includes(q) ? 'flex' : 'none';
+    });
+}
+
+function collectTherapists(containerId) {
+    const out = [];
+    document.querySelectorAll(`#${containerId} .therapist-row`).forEach(row => {
+        const cb = row.querySelector('.t-check');
+        if (cb && cb.checked) {
+            const bath = row.querySelector('.t-bath');
+            out.push({ therapist_code: cb.value, is_bathing: !!(bath && bath.checked) });
+        }
+    });
+    return out;
+}
+
+function clearDateAndReload() {
+    document.getElementById('filterDate').value = '';
+    loadAllocations();
+}
+
+function resetAllFilters() {
+    document.getElementById('filterDate').value = DEFAULT_DATE;
+    document.getElementById('filterPatient').value = '';
+    document.getElementById('filterPatRoom').value = '';
+    document.getElementById('filterTherapy').value = '';
+    document.getElementById('filterSlot').value = '';
+    document.getElementById('filterRoom').value = '';
+    document.getElementById('filterStatus').value = 'all';
+    loadAllocations();
+}
+
+async function loadAllocations() {
+    const params = new URLSearchParams({
+        date: document.getElementById('filterDate').value,
+        patient: document.getElementById('filterPatient').value,
+        pat_room: document.getElementById('filterPatRoom').value,
+        therapy: document.getElementById('filterTherapy').value,
+        slot_id: document.getElementById('filterSlot').value,
+        room_id: document.getElementById('filterRoom').value,
+        status: document.getElementById('filterStatus').value,
+    });
+
+    const res = await fetch(`{% url 'manual_db_list_api' %}?${params.toString()}`);
+    const data = await res.json();
+    if (!data.success) {
+        showAlert('globalAlert', data.error || 'Failed to load data.', 'error');
+        return;
+    }
+    cachedAllocations = data.allocations || [];
+    const s = data.stats || {};
+    document.getElementById('statsBar').innerHTML = `
+        <div class="stat-pill">Allocations: ${cachedAllocations.length}</div>
+        <div class="stat-pill">Draft Bookings: ${s.draft || 0}</div>
+        <div class="stat-pill">Scheduled: ${s.scheduled || 0}</div>
+        <div class="stat-pill">Completed: ${s.completed || 0}</div>
+        <div class="stat-pill">Cancelled: ${s.cancelled || 0}</div>
+    `;
+    renderAllocations();
+}
+
+function renderAllocations() {
+    const listEl = document.getElementById('allocationsList');
+    if (!cachedAllocations.length) {
+        listEl.innerHTML = '<div class="alloc-card" style="padding:20px; text-align:center; color:#64748b;">No allocations found for the current filter.</div>';
+        return;
+    }
+    listEl.innerHTML = cachedAllocations.map(a => `
+        <div class="alloc-card">
+            <div class="alloc-head">
+                <div>
+                    <div class="alloc-title">
+                        #${a.id} — ${a.patient.pat_name || '—'} (${a.patient.pat_reg_no})
+                        ${a.is_vip ? '<span class="badge badge-vip">VIP</span>' : ''}
+                        ${a.is_wheelchair ? '<span class="badge badge-wc">Wheelchair</span>' : ''}
+                        <span class="badge badge-${a.status}">${a.status}</span>
+                    </div>
+                    <div class="alloc-meta">
+                        <strong>${a.therapy_name}</strong> (${a.therapy_code}) |
+                        Pat Room: <strong>${a.patient.pat_room_no || '—'}</strong> |
+                        Range: <strong>${a.from_date}</strong> → <strong>${a.to_date}</strong> (${a.days}d) |
+                        Default Slot: ${a.timeslot_label || '—'} | Tr Room: ${a.room_no || '—'}
+                    </div>
+                </div>
+                <div style="display:flex; gap:6px;">
+                    <button class="btn btn-secondary btn-sm" onclick="bulkAction('mark_draft', 'alloc', ${a.id})">📝 All Draft</button>
+                    <button class="btn btn-secondary btn-sm" onclick="openEditAllocModal(${a.id})">✏️ Edit Range</button>
+                    <button class="btn btn-danger btn-sm" onclick="deleteRecord(null, ${a.id})">🗑️ Delete All</button>
+                </div>
+            </div>
+            <table class="booking-table">
+                <thead>
+                    <tr>
+                        <th style="width:28px;"></th>
+                        <th>Date</th>
+                        <th>Status</th>
+                        <th>Time Slot</th>
+                        <th>Room</th>
+                        <th>Therapists</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${a.bookings.map(b => `
+                        <tr>
+                            <td><input type="checkbox" class="booking-select-cb" value="${b.id}"></td>
+                            <td><strong>${b.date}</strong></td>
+                            <td><span class="badge badge-${b.status}">${b.status}</span></td>
+                            <td>${b.timeslot_label || '—'}</td>
+                            <td>${b.room_no || '—'}</td>
+                            <td>${(b.therapists || []).map(t => `<span class="therapist-chip ${t.is_bathing ? 'bathing' : ''}">${t.name} (${t.code})${t.is_bathing ? ' 🛁' : ''}</span>`).join('') || '—'}</td>
+                            <td>
+                                ${b.status !== 'draft' ? `<button class="btn btn-secondary btn-sm" onclick="quickSetDraft(${b.id})">Draft</button>` : ''}
+                                <button class="btn btn-primary btn-sm" onclick="openBookingModal(${a.id}, ${b.id})">Edit</button>
+                                <button class="btn btn-danger btn-sm" onclick="deleteRecord(${b.id}, null)">Del</button>
+                            </td>
+                        </tr>
+                    `).join('')}
+                </tbody>
+            </table>
+        </div>
+    `).join('');
+}
+
+function selectMode(mode) {
+    currentMode = mode;
+    ['draft', 'scheduled', 'split'].forEach(m => {
+        const card = document.getElementById('modeCard' + m.charAt(0).toUpperCase() + m.slice(1));
+        if (card) card.classList.toggle('active', m === mode);
+    });
+    document.getElementById('therapistPickerSection').style.display = (mode === 'scheduled' || mode === 'split') ? 'block' : 'none';
+    document.getElementById('splitDatesSection').style.display = (mode === 'split') ? 'block' : 'none';
+    if (mode === 'split') renderSplitTable();
+}
+
+function renderSplitTable(existingMap) {
+    if (currentMode !== 'split') return;
+    const f = document.getElementById('fromDate').value;
+    const t = document.getElementById('toDate').value;
+    const body = document.getElementById('splitDatesBody');
+    if (!f || !t || t < f) { body.innerHTML = ''; return; }
+    const rows = [];
+    let cur = new Date(f + 'T00:00:00');
+    const end = new Date(t + 'T00:00:00');
+    let guard = 0;
+    while (cur <= end && guard < 90) {
+        const iso = cur.toISOString().slice(0, 10);
+        const st = (existingMap && existingMap[iso]) || (iso <= DEFAULT_DATE ? 'scheduled' : 'draft');
+        rows.push(`
+            <tr>
+                <td><strong>${iso}</strong></td>
+                <td>
+                    <select class="split-status-sel" data-date="${iso}">
+                        <option value="scheduled" ${st === 'scheduled' ? 'selected' : ''}>Scheduled</option>
+                        <option value="draft" ${st === 'draft' ? 'selected' : ''}>Draft</option>
+                        <option value="completed" ${st === 'completed' ? 'selected' : ''}>Completed</option>
+                        <option value="cancelled" ${st === 'cancelled' ? 'selected' : ''}>Cancelled</option>
+                    </select>
+                </td>
+            </tr>
+        `);
+        cur.setDate(cur.getDate() + 1);
+        guard++;
+    }
+    body.innerHTML = rows.join('');
+}
+
+function openAddModal() {
+    showAlert('allocModalAlert', '');
+    document.getElementById('allocModalTitle').textContent = 'Add Treatment (From → To)';
+    document.getElementById('editAllocId').value = '';
+    document.getElementById('patRegNo').value = '';
+    document.getElementById('patName').value = '';
+    document.getElementById('patSex').value = '';
+    document.getElementById('patRoomNo').value = '';
+    document.getElementById('patVip').checked = false;
+    document.getElementById('patWheelchair').checked = false;
+    selectTherapy('');
+    document.getElementById('fromDate').value = DEFAULT_DATE;
+    document.getElementById('toDate').value = DEFAULT_DATE;
+    document.getElementById('slotSelect').value = '';
+    document.getElementById('roomSelect').value = '';
+    document.getElementById('bathingCount').value = '0';
+    document.getElementById('oilClassSelect').value = '';
+    document.getElementById('usageSelect').value = '';
+    document.getElementById('procuredSelect').value = '';
+    document.getElementById('allocNotes').value = '';
+    document.getElementById('therapistSearchInput').value = '';
+    renderTherapistChecklist('therapistPickerList', []);
+    selectMode('draft');
+    document.getElementById('allocModal').classList.add('open');
+}
+
+function openEditAllocModal(allocId) {
+    const a = cachedAllocations.find(x => x.id === allocId);
+    if (!a) return;
+    showAlert('allocModalAlert', '');
+    document.getElementById('allocModalTitle').textContent = `Edit Allocation #${a.id} (${a.from_date} → ${a.to_date})`;
+    document.getElementById('editAllocId').value = a.id;
+    document.getElementById('patRegNo').value = a.patient.pat_reg_no;
+    document.getElementById('patName').value = a.patient.pat_name;
+    document.getElementById('patSex').value = a.patient.pat_sex;
+    document.getElementById('patRoomNo').value = a.patient.pat_room_no;
+    document.getElementById('patVip').checked = !!a.is_vip;
+    document.getElementById('patWheelchair').checked = !!a.is_wheelchair;
+    selectTherapy(a.therapy_code);
+    if (!document.getElementById('therapyNameVal').value && a.therapy_name) {
+        document.getElementById('therapyNameVal').value = a.therapy_name;
+        document.getElementById('therapySearchInput').value = `${a.therapy_name} (${a.therapy_code})`;
+    }
+    document.getElementById('fromDate').value = a.from_date;
+    document.getElementById('toDate').value = a.to_date;
+    document.getElementById('slotSelect').value = a.timeslot_id || '';
+    document.getElementById('roomSelect').value = a.room_id || '';
+    document.getElementById('bathingCount').value = a.bathing_therapists_count || 0;
+    document.getElementById('oilClassSelect').value = a.oil_class || '';
+    document.getElementById('usageSelect').value = a.usage || '';
+    document.getElementById('procuredSelect').value = a.procured_from || '';
+    document.getElementById('allocNotes').value = a.notes || '';
+
+    document.getElementById('therapistSearchInput').value = '';
+    const firstScheduled = (a.bookings || []).find(b => b.therapists && b.therapists.length);
+    renderTherapistChecklist('therapistPickerList', firstScheduled ? firstScheduled.therapists : []);
+
+    const statusMap = {};
+    (a.bookings || []).forEach(b => { statusMap[b.date] = b.status; });
+    const uniqueStatuses = new Set(Object.values(statusMap));
+    if (uniqueStatuses.size > 1) {
+        selectMode('split');
+        renderSplitTable(statusMap);
+    } else if (uniqueStatuses.has('scheduled')) {
+        selectMode('scheduled');
+    } else {
+        selectMode('draft');
+    }
+    document.getElementById('allocModal').classList.add('open');
+}
+
+async function lookupPatients() {
+    const q = document.getElementById('patLookupInput').value;
+    const res = await fetch(`{% url 'manual_db_patient_lookup_api' %}?q=${encodeURIComponent(q)}`);
+    const data = await res.json();
+    const sel = document.getElementById('patLookupResults');
+    lookedUpPatients = data.patients || [];
+    if (!lookedUpPatients.length) {
+        sel.style.display = 'none';
+        return;
+    }
+    sel.innerHTML = '<option value="">-- Pick Patient --</option>' +
+        lookedUpPatients.map((p, idx) => `<option value="${idx}">${p.pat_reg_no} — ${p.pat_name || 'No Name'} (Room: ${p.pat_room_no || '—'})</option>`).join('');
+    sel.style.display = 'block';
+}
+
+function applySelectedPatient() {
+    const idx = document.getElementById('patLookupResults').value;
+    if (idx === '') return;
+    const p = lookedUpPatients[Number(idx)];
+    if (!p) return;
+    document.getElementById('patRegNo').value = p.pat_reg_no;
+    document.getElementById('patName').value = p.pat_name || '';
+    document.getElementById('patSex').value = p.pat_sex || '';
+    document.getElementById('patRoomNo').value = p.pat_room_no || '';
+    document.getElementById('patVip').checked = !!p.is_vip;
+    document.getElementById('patWheelchair').checked = !!p.is_wheelchair;
+}
+
+async function saveAllocation() {
+    showAlert('allocModalAlert', '');
+    const dateStatuses = {};
+    if (currentMode === 'split') {
+        document.querySelectorAll('.split-status-sel').forEach(s => {
+            dateStatuses[s.dataset.date] = s.value;
+        });
+    }
+
+    const payload = {
+        allocation_id: document.getElementById('editAllocId').value || null,
+        pat_reg_no: document.getElementById('patRegNo').value,
+        pat_name: document.getElementById('patName').value,
+        pat_sex: document.getElementById('patSex').value,
+        pat_room_no: document.getElementById('patRoomNo').value,
+        is_vip: document.getElementById('patVip').checked,
+        is_wheelchair: document.getElementById('patWheelchair').checked,
+        therapy_code: document.getElementById('therapyCodeVal').value,
+        therapy_name: document.getElementById('therapyNameVal').value || document.getElementById('therapySearchInput').value,
+        from_date: document.getElementById('fromDate').value,
+        to_date: document.getElementById('toDate').value,
+        timeslot_id: document.getElementById('slotSelect').value || null,
+        room_id: document.getElementById('roomSelect').value || null,
+        bathing_therapists_count: document.getElementById('bathingCount').value || 0,
+        oil_class: document.getElementById('oilClassSelect').value,
+        usage: document.getElementById('usageSelect').value,
+        procured_from: document.getElementById('procuredSelect').value,
+        notes: document.getElementById('allocNotes').value,
+        mode: currentMode,
+        therapists: collectTherapists('therapistPickerList'),
+        date_statuses: dateStatuses,
+    };
+
+    const res = await fetch("{% url 'manual_db_save_api' %}", {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+        body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.success) {
+        showAlert('allocModalAlert', data.error || 'Failed to save.', 'error');
+        return;
+    }
+    closeModal('allocModal');
+    showAlert('globalAlert', `Saved Allocation #${data.allocation_id} (${data.status}) across ${data.saved_dates.length} date(s).`, 'success');
+    loadAllocations();
+}
+
+function openBookingModal(allocId, bookingId) {
+    const a = cachedAllocations.find(x => x.id === allocId);
+    const b = a && a.bookings.find(x => x.id === bookingId);
+    if (!b) return;
+    showAlert('bookingModalAlert', '');
+    document.getElementById('bookingModalTitle').textContent = `Edit ${a.patient.pat_name} (${b.date}) — ${a.therapy_name}`;
+    document.getElementById('editBookingId').value = b.id;
+    document.getElementById('bookingStatusSelect').value = b.status;
+    document.getElementById('bookingSlotSelect').value = b.timeslot_id || '';
+    document.getElementById('bookingRoomSelect').value = b.room_id || '';
+    document.getElementById('bookingTherapistSearch').value = '';
+    renderTherapistChecklist('bookingTherapistList', b.therapists || []);
+    toggleBookingTherapistSection();
+    document.getElementById('bookingModal').classList.add('open');
+}
+
+function toggleBookingTherapistSection() {
+    const st = document.getElementById('bookingStatusSelect').value;
+    document.getElementById('bookingTherapistSection').style.display = (st === 'scheduled' || st === 'completed') ? 'block' : 'none';
+}
+
+async function saveSingleBooking() {
+    showAlert('bookingModalAlert', '');
+    const payload = {
+        booking_id: document.getElementById('editBookingId').value,
+        status: document.getElementById('bookingStatusSelect').value,
+        timeslot_id: document.getElementById('bookingSlotSelect').value || null,
+        room_id: document.getElementById('bookingRoomSelect').value || null,
+        therapists: collectTherapists('bookingTherapistList'),
+    };
+    const res = await fetch("{% url 'manual_db_update_booking_api' %}", {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+        body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.success) {
+        showAlert('bookingModalAlert', data.error || 'Update failed.', 'error');
+        return;
+    }
+    closeModal('bookingModal');
+    showAlert('globalAlert', `Updated booking #${data.booking_id}.`, 'success');
+    loadAllocations();
+}
+
+async function deleteRecord(bookingId, allocId) {
+    if (!confirm(bookingId ? 'Delete this booking date from DB?' : 'Delete this entire allocation and all its dates from DB?')) return;
+    const res = await fetch("{% url 'manual_db_delete_api' %}", {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+        body: JSON.stringify({ booking_id: bookingId, allocation_id: allocId }),
+    });
+    const data = await res.json();
+    if (!data.success) {
+        showAlert('globalAlert', data.error || 'Delete failed.', 'error');
+        return;
+    }
+    showAlert('globalAlert', `Deleted ${data.deleted} from DB.`, 'success');
+    loadAllocations();
+}
+
+function toggleSelectAllBookings(checked) {
+    document.querySelectorAll('.booking-select-cb').forEach(cb => { cb.checked = checked; });
+}
+
+async function quickSetDraft(bookingId) {
+    await bulkAction('mark_draft', 'single', null, [bookingId]);
+}
+
+async function bulkAction(action, scope, allocId, explicitIds) {
+    let payload = { action };
+    if (scope === 'single' && explicitIds) {
+        payload.booking_ids = explicitIds;
+    } else if (scope === 'selected') {
+        const ids = Array.from(document.querySelectorAll('.booking-select-cb:checked')).map(cb => Number(cb.value));
+        if (!ids.length) { showAlert('globalAlert', 'Please check at least one booking row first.', 'error'); return; }
+        if (!confirm(`${action === 'mark_draft' ? 'Mark' : 'Delete'} ${ids.length} selected booking(s)?`)) return;
+        payload.booking_ids = ids;
+    } else if (scope === 'date') {
+        const d = document.getElementById('filterDate').value;
+        if (!d) { showAlert('globalAlert', 'Please select an Active Date first.', 'error'); return; }
+        if (!confirm(`Mark ALL bookings on ${d} as Draft and release room/therapist locks?`)) return;
+        payload.date = d;
+    } else if (scope === 'alloc' && allocId) {
+        if (!confirm(`Mark all dates of Allocation #${allocId} as Draft?`)) return;
+        payload.allocation_id = allocId;
+    }
+
+    const res = await fetch("{% url 'manual_db_bulk_action_api' %}", {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+        body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!data.success) {
+        showAlert('globalAlert', data.error || 'Bulk action failed.', 'error');
+        return;
+    }
+    const selAll = document.getElementById('selectAllBookings');
+    if (selAll) selAll.checked = false;
+    showAlert('globalAlert', `Updated ${data.count} booking(s) (${data.action}).`, 'success');
+    loadAllocations();
+}
+
+function closeModal(id) {
+    document.getElementById(id).classList.remove('open');
+}
+
+populateDropdowns();
+loadAllocations();
+</script>
+</body>
+</html>

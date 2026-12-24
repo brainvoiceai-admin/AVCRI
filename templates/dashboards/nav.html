@@ -79,7 +79,7 @@
         {% endif %}
 
         {# ---------- Administration (role/module mgmt) - super_admin only ---------- #}
-        {% if request.user.role == "super_admin" %}
+        {% if request.user.role == "super_admin" or request.user.is_superuser %}
         <div class="menu-section">
             <div class="menu-section-header" onclick="toggleSection('section-admin-tools')">
                 <span class="section-icon">🔧</span>
@@ -87,6 +87,10 @@
                 <span class="section-arrow" id="section-admin-tools-arrow">▼</span>
             </div>
             <div class="menu-subsection" id="section-admin-tools">
+                <a href="{% url 'manual_db_editor' %}" class="menu-item"
+                    data-url="{% url 'manual_db_editor' %}">
+                    <span>🛠️</span> Manual DB Schedule Editor
+                </a>
                 <a href="{% url 'authentication:role_management' %}" class="menu-item"
                     data-url="{% url 'authentication:role_management' %}">
                     <span>👤</span> Role Management
