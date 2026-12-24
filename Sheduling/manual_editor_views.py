@@ -93,42 +93,44 @@ def _clear_booking_locks(booking, allocation, target_date):
 
 def _apply_booking_locks(booking, allocation, patient, target_date, slot, room, therapy_obj, therapists_payload, target_status):
     """
-    Atomically validate conflicts and write RoomBooking, BookingAssignment,
-    and TherapistBooking for a `scheduled` or `completed` booking.
+    Atomically validate conflicts and write RoomBooking (when room is provided),
+    BookingAssignment, and TherapistBooking for a `scheduled` or `completed` booking.
     """
-    if not slot or not room:
-        raise ValueError(f"Room and Time Slot are required to mark {target_date} as {target_status}.")
+    if not slot:
+        raise ValueError(f"Time Slot is required to mark {target_date} as {target_status}.")
 
     if not therapists_payload:
         raise ValueError(f"At least one Therapist is required to mark {target_date} as {target_status}.")
 
     rb_status = 'COMPLETED' if target_status == 'completed' else 'BOOKED'
 
-    # Check RoomBooking conflict (excluding this booking)
-    room_conflict = RoomBooking.objects.filter(
-        room=room,
-        date=target_date,
-        time_slot=slot,
-        status='BOOKED',
-    ).exclude(visit=booking).first()
-    if room_conflict:
-        raise ValueError(
-            f"Room {room.room_no} is already booked on {target_date} at {_format_slot_label(slot)}."
-        )
+    # Check RoomBooking conflict (excluding this booking) only if a room is selected
+    if room:
+        room_conflict = RoomBooking.objects.filter(
+            room=room,
+            date=target_date,
+            time_slot=slot,
+            status='BOOKED',
+        ).exclude(visit=booking).first()
+        if room_conflict:
+            raise ValueError(
+                f"Room {room.room_no} is already booked on {target_date} at {_format_slot_label(slot)}."
+            )
 
     # Clear old locks for this booking before re-creating
     _clear_booking_locks(booking, allocation, target_date)
 
-    RoomBooking.objects.create(
-        room=room,
-        date=target_date,
-        time_slot=slot,
-        therapy_name=allocation.therapy_name,
-        patient_id=patient.id,
-        status=rb_status,
-        visit=booking,
-        therapy=allocation,
-    )
+    if room:
+        RoomBooking.objects.create(
+            room=room,
+            date=target_date,
+            time_slot=slot,
+            therapy_name=allocation.therapy_name,
+            patient_id=patient.id,
+            status=rb_status,
+            visit=booking,
+            therapy=allocation,
+        )
 
     seen_codes = set()
     for t_entry in therapists_payload:
@@ -689,8 +691,8 @@ def manual_db_update_booking_api(request):
             booking = Booking.objects.select_for_update().select_related('allocation', 'allocation__patient').get(id=booking_id)
             allocation = booking.allocation
             patient = allocation.patient
-            slot = SlotMaster.objects.filter(id=data.get('timeslot_id')).first() if data.get('timeslot_id') else booking.timeslot
-            room = TreatmentRoom.objects.filter(pk=data.get('room_id')).first() if data.get('room_id') else booking.room
+            slot = (SlotMaster.objects.filter(id=data.get('timeslot_id')).first() if data.get('timeslot_id') else None) if 'timeslot_id' in data else booking.timeslot
+            room = (TreatmentRoom.objects.filter(pk=data.get('room_id')).first() if data.get('room_id') else None) if 'room_id' in data else booking.room
             therapists = data.get('therapists') or []
 
             if room and slot:
