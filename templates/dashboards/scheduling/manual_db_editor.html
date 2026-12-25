@@ -156,6 +156,11 @@
                 <button class="btn btn-danger btn-sm" onclick="bulkAction('delete_bookings', 'selected')">🗑️ Delete Selected</button>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                <label for="bulkFromDate" style="font-size:0.78rem; font-weight:600; color:#475569;">From</label>
+                <input type="date" id="bulkFromDate" style="padding:5px 8px; border:1px solid #cbd5e1; border-radius:6px; font-size:0.82rem;">
+                <label for="bulkToDate" style="font-size:0.78rem; font-weight:600; color:#475569;">To</label>
+                <input type="date" id="bulkToDate" style="padding:5px 8px; border:1px solid #cbd5e1; border-radius:6px; font-size:0.82rem;">
+                <button class="btn btn-danger btn-sm" onclick="bulkRemoveDateRange()">🗑️ Remove Scheduling (From → To)</button>
                 <button class="btn btn-primary btn-sm" onclick="bulkAction('mark_draft', 'date')">📝 Mark All on Active Date as Draft</button>
             </div>
         </div>
@@ -955,6 +960,36 @@ async function bulkAction(action, scope, allocId, explicitIds) {
     const selAll = document.getElementById('selectAllBookings');
     if (selAll) selAll.checked = false;
     showAlert('globalAlert', `Updated ${data.count} booking(s) (${data.action}).`, 'success');
+    loadAllocations();
+}
+
+async function bulkRemoveDateRange() {
+    const fromDate = document.getElementById('bulkFromDate').value;
+    const toDate = document.getElementById('bulkToDate').value;
+    if (!fromDate || !toDate) {
+        showAlert('globalAlert', 'Please select both From Date and To Date to remove scheduling.', 'error');
+        return;
+    }
+    if (fromDate > toDate) {
+        showAlert('globalAlert', 'From Date cannot be after To Date.', 'error');
+        return;
+    }
+    if (!confirm(`Remove ALL scheduling data from ${fromDate} to ${toDate}?\nThis will delete all bookings and release room/therapist locks in this date range.`)) {
+        return;
+    }
+    const res = await fetch("{% url 'manual_db_bulk_action_api' %}", {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+        body: JSON.stringify({ action: 'delete_bookings', from_date: fromDate, to_date: toDate }),
+    });
+    const data = await res.json();
+    if (!data.success) {
+        showAlert('globalAlert', data.error || 'Failed to remove scheduling data.', 'error');
+        return;
+    }
+    const selAll = document.getElementById('selectAllBookings');
+    if (selAll) selAll.checked = false;
+    showAlert('globalAlert', `Removed ${data.count} booking(s) from ${fromDate} to ${toDate}.`, 'success');
     loadAllocations();
 }
 

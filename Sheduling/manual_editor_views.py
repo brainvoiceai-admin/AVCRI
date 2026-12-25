@@ -778,8 +778,8 @@ def manual_db_delete_api(request):
 def manual_db_bulk_action_api(request):
     """
     Bulk actions for user-friendly DB management:
-      - action='mark_draft': set selected booking_ids (or all bookings on target date / allocation_id) to 'draft' and clear locks.
-      - action='delete_bookings': delete selected booking_ids (or all bookings on target date).
+      - action='mark_draft': set selected booking_ids (or all bookings on target date / date range / allocation_id) to 'draft' and clear locks.
+      - action='delete_bookings': delete selected booking_ids (or all bookings on target date / date range).
     """
     try:
         data = json.loads(request.body.decode('utf-8') or '{}')
@@ -791,9 +791,20 @@ def manual_db_bulk_action_api(request):
     allocation_id = data.get('allocation_id')
     date_str = (data.get('date') or '').strip()
     target_date = _parse_date(date_str)
+    from_date_str = (data.get('from_date') or '').strip()
+    to_date_str = (data.get('to_date') or '').strip()
+    from_date = _parse_date(from_date_str)
+    to_date = _parse_date(to_date_str)
 
     if action not in ('mark_draft', 'delete_bookings'):
         return JsonResponse({'success': False, 'error': 'Invalid bulk action.'}, status=400)
+
+    has_date_range = bool(from_date_str or to_date_str)
+    if has_date_range:
+        if not from_date or not to_date:
+            return JsonResponse({'success': False, 'error': 'Provide both valid From Date and To Date.'}, status=400)
+        if from_date > to_date:
+            return JsonResponse({'success': False, 'error': 'From Date cannot be after To Date.'}, status=400)
 
     qs = Booking.objects.select_related('allocation')
     if booking_ids:
@@ -802,10 +813,14 @@ def manual_db_bulk_action_api(request):
         qs = qs.filter(allocation_id=allocation_id)
         if target_date:
             qs = qs.filter(date=target_date)
+        elif has_date_range:
+            qs = qs.filter(date__gte=from_date, date__lte=to_date)
+    elif has_date_range:
+        qs = qs.filter(date__gte=from_date, date__lte=to_date)
     elif target_date:
         qs = qs.filter(date=target_date)
     else:
-        return JsonResponse({'success': False, 'error': 'Select bookings, an allocation, or a date first.'}, status=400)
+        return JsonResponse({'success': False, 'error': 'Select bookings, an allocation, a date, or a date range first.'}, status=400)
 
     try:
         affected_allocs = set()
@@ -831,16 +846,27 @@ def manual_db_bulk_action_api(request):
                 else:
                     _refresh_allocation_status(alloc)
 
-            if action == 'mark_draft' and target_date:
+            if action == 'mark_draft' and target_date and not booking_ids and not allocation_id:
                 TherapistBooking.objects.filter(date=target_date).delete()
                 RoomBooking.objects.filter(date=target_date).delete()
                 BookingAssignment.objects.filter(booking__date=target_date).delete()
                 FinalScheduleRun.objects.filter(run_date=target_date).delete()
+            elif has_date_range and not booking_ids and not allocation_id:
+                TherapistBooking.objects.filter(date__gte=from_date, date__lte=to_date).delete()
+                RoomBooking.objects.filter(date__gte=from_date, date__lte=to_date).delete()
+                BookingAssignment.objects.filter(booking__date__gte=from_date, booking__date__lte=to_date).delete()
+                FinalScheduleRun.objects.filter(run_date__gte=from_date, run_date__lte=to_date).delete()
 
             _log_manual_audit(
                 request.user,
                 f"Manual DB bulk action '{action}' on {count} booking(s)",
-                extra={'action': action, 'count': count, 'date': date_str},
+                extra={
+                    'action': action,
+                    'count': count,
+                    'date': date_str,
+                    'from_date': from_date_str,
+                    'to_date': to_date_str,
+                },
             )
 
         return JsonResponse({'success': True, 'action': action, 'count': count})
