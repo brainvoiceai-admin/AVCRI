@@ -16,6 +16,7 @@ urlpatterns = [
     path('scheduling/api/draft-update-slot/', views.draft_update_slot_api, name='draft_update_slot_api'),
     path('scheduling/api/draft-cancel-booking/', views.draft_cancel_booking_api, name='draft_cancel_booking_api'),
     path('scheduling/api/therapy-data/', views.get_therapy_data_api, name='get_therapy_data_api'),
+    path('scheduling/api/sync-version/', views.scheduling_sync_version_api, name='scheduling_sync_version_api'),
     path('scheduling/api/final-schedule/status/', views.final_schedule_status_api, name='final_schedule_status_api'),
     path('scheduling/api/reschedule-therapy/', views.reschedule_therapy_api, name='reschedule_therapy_api'),
     path('scheduling/api/reschedule-options/', views.reschedule_options_api, name='reschedule_options_api'),

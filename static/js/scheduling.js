@@ -147,6 +147,7 @@ document.addEventListener('DOMContentLoaded', function () {
     syncScheduledDateOnLoad();
     updateScheduleButtonsState();
     setTimeout(updateScheduleButtonsState, 50);
+    initSchedulingLiveSync();
 });
 
 window.addEventListener('pageshow', function (event) {
@@ -351,7 +352,7 @@ function applyPatientNameFilter(patientNameOverride = null, scheduleDateOverride
     loadTherapyData('allocated', targetDate, patientValue);
 }
 
-function loadTherapyData(status, date, patientName = '') {
+function loadTherapyData(status, date, patientName = '', options = {}) {
     const params = new URLSearchParams();
     params.append('status', status || '');
     if (date) {
@@ -363,17 +364,42 @@ function loadTherapyData(status, date, patientName = '') {
     const queryString = params.toString();
     const url = `/sheduling/scheduling/api/therapy-data/?${queryString}`;
 
-    fetch(url)
+    return fetch(url, { cache: 'no-store' })
         .then(response => response.json())
         .then(data => {
             if (data.success) {
                 updateTable(status, data.data);
-                updateStats(data.data);
+                if (options && options.skipStats) {
+                    return data;
+                }
+                if (options && options.updateOnlyOwnStat) {
+                    updateSingleStat(status, data.data.length);
+                } else {
+                    updateStats(data.data);
+                }
             }
+            return data;
         })
         .catch(error => {
-            console.error('Error loading therapy data:', error);
+            if (!(options && options.silent)) {
+                console.error('Error loading therapy data:', error);
+            }
+            return null;
         });
+}
+
+function updateSingleStat(status, count) {
+    const targetId =
+        status === 'draft'
+            ? 'draft-count'
+            : status === 'failed'
+                ? 'failed-count'
+                : (status === 'allocated' || status === 'scheduled')
+                    ? 'allocated-count'
+                    : null;
+    if (!targetId) return;
+    const el = document.getElementById(targetId);
+    if (el) el.textContent = String(count);
 }
 
 // Helper function to convert 24-hour time to 12-hour format
@@ -996,6 +1022,7 @@ function confirmSchedule() {
                 loadTherapyData('draft', targetDate);
                 loadTherapyData('failed', targetDate);
                 loadTherapyData('allocated', targetDate, getPatientSearchValue());
+                broadcastSchedulingChange('schedule_single', { from_date: targetDate, to_date: targetDate });
             } else {
                 showAlert('error', data.error || 'Scheduling failed');
             }
@@ -1480,6 +1507,7 @@ function submitDraftSlotChange() {
                     checkDraftConflicts(draftDate);
                 }
             }
+            broadcastSchedulingChange('draft_update_slot', { from_date: draftDate, to_date: draftDate });
         })
         .catch(err => {
             showAlert('error', err.message || 'Error updating slot');
@@ -1518,6 +1546,7 @@ function cancelDraftBookingWithConfirm(bookingId, therapyName, patientName, from
                     checkDraftConflicts(draftDate);
                 }
             }
+            broadcastSchedulingChange('draft_cancel_booking', { from_date: draftDate, to_date: draftDate });
         })
         .catch(err => {
             showAlert('error', err.message || 'Error removing draft booking');
@@ -1628,6 +1657,7 @@ function executeFinalSchedule(selectedDate) {
                 clearDraftConflictPanel();
                 loadTherapyData('failed', selectedDate);
                 loadTherapyData('allocated', selectedDate, getPatientSearchValue());
+                broadcastSchedulingChange('final_schedule', { from_date: selectedDate, to_date: selectedDate });
             } else {
                 if (data && data.already_run) {
                     showAlert('warning', data.error || 'Final Schedule has already been run for this date.');
@@ -3965,3 +3995,405 @@ window.addEventListener('click', function (e) {
         closeChangeLogModal();
     }
 });
+
+// -----------------------------------------------------------------------------
+// Live Cross-Window & Cross-User Sync (Add Therapy <-> Scheduling Dashboard)
+// -----------------------------------------------------------------------------
+const THERAPY_SYNC_CHANNEL_NAME = 'avcri_therapy_schedule_sync';
+const THERAPY_SYNC_STORAGE_KEY = 'avcri_therapy_schedule_sync_event';
+const LIVE_SYNC_POLL_INTERVAL_MS = 3000;
+
+let _schedSyncChannel = null;
+let _liveSyncPollTimer = null;
+let _liveSyncInFlight = false;
+let _liveSyncPending = false;
+let _liveSyncDebounceTimer = null;
+let _lastSyncSnapshot = null;
+let _liveToastTimer = null;
+
+function broadcastSchedulingChange(action, details = {}) {
+    const payload = {
+        type: 'therapy_changed',
+        action: action || 'updated',
+        allocation_id: details.allocation_id || null,
+        from_date: details.from_date || '',
+        to_date: details.to_date || '',
+        therapy_name: details.therapy_name || '',
+        patient_name: details.patient_name || '',
+        source: 'scheduling',
+        ts: Date.now(),
+    };
+    try {
+        if (typeof BroadcastChannel !== 'undefined') {
+            if (!_schedSyncChannel) {
+                _schedSyncChannel = new BroadcastChannel(THERAPY_SYNC_CHANNEL_NAME);
+            }
+            _schedSyncChannel.postMessage(payload);
+        }
+    } catch (e) {
+        // Ignore BroadcastChannel errors
+    }
+    try {
+        localStorage.setItem(THERAPY_SYNC_STORAGE_KEY, JSON.stringify(payload));
+    } catch (e) {
+        // Ignore localStorage quota/privacy errors
+    }
+}
+
+function _isAnySchedulingModalOpen() {
+    const modalIds = [
+        'draftConflictReviewModal',
+        'draftChangeSlotModal',
+        'singleRescheduleModal',
+        'scheduleModal',
+        'changeLogModal',
+    ];
+    return modalIds.some(id => {
+        const el = document.getElementById(id);
+        if (!el) return false;
+        const styleDisp = (el.style && el.style.display) || '';
+        return styleDisp === 'block' || styleDisp === 'flex';
+    });
+}
+
+function _dateInRange(targetDate, fromDate, toDate) {
+    if (!targetDate) return false;
+    if (fromDate && toDate) {
+        return targetDate >= fromDate && targetDate <= toDate;
+    }
+    if (fromDate) return targetDate === fromDate;
+    if (toDate) return targetDate === toDate;
+    return true;
+}
+
+function _jumpToDraftDateFromToast(targetDate) {
+    if (!targetDate) return;
+    const draftDateEl = document.getElementById('draft-date');
+    if (draftDateEl) {
+        draftDateEl.value = targetDate;
+        finalScheduleAlreadyRun = false;
+        clearDraftConflictPanel();
+        updateScheduleButtonsState();
+        loadTherapyData('draft', targetDate, '', { updateOnlyOwnStat: true });
+        checkFinalScheduleStatus(targetDate);
+    }
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+    const draftTab = document.querySelector('[data-tab="draft"]');
+    const draftPanel = document.getElementById('draft');
+    if (draftTab) draftTab.classList.add('active');
+    if (draftPanel) draftPanel.classList.add('active');
+    const toast = document.getElementById('scheduling-live-sync-toast');
+    if (toast) toast.style.display = 'none';
+}
+
+function showLiveSyncToast(message, jumpDate = '') {
+    let toast = document.getElementById('scheduling-live-sync-toast');
+    if (!toast) {
+        toast = document.createElement('div');
+        toast.id = 'scheduling-live-sync-toast';
+        toast.style.cssText = [
+            'position: fixed',
+            'bottom: 20px',
+            'right: 20px',
+            'z-index: 11000',
+            'background: #065f46',
+            'color: #ffffff',
+            'padding: 12px 16px',
+            'border-radius: 10px',
+            'box-shadow: 0 10px 25px rgba(0,0,0,0.2)',
+            'display: none',
+            'align-items: center',
+            'gap: 12px',
+            'font-size: 13.5px',
+            'font-weight: 500',
+            'max-width: 420px',
+        ].join(';');
+        document.body.appendChild(toast);
+    }
+    let btnHtml = '';
+    if (jumpDate) {
+        const safeDate = escapeHtml(jumpDate);
+        const dispDate = escapeHtml(formatDateDMYForDraftPdf(jumpDate) || jumpDate);
+        btnHtml = `<button type="button" data-jump-date="${safeDate}" style="background:#ffffff;color:#065f46;border:none;border-radius:6px;padding:4px 10px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap;">View ${dispDate}</button>`;
+    }
+    toast.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;"><span aria-hidden="true">🔄</span><span>${escapeHtml(message)}</span></span>${btnHtml}`;
+    toast.style.display = 'flex';
+    const jumpBtn = toast.querySelector('[data-jump-date]');
+    if (jumpBtn) {
+        jumpBtn.onclick = function () {
+            _jumpToDraftDateFromToast(jumpBtn.getAttribute('data-jump-date'));
+        };
+    }
+    if (_liveToastTimer) clearTimeout(_liveToastTimer);
+    _liveToastTimer = setTimeout(() => {
+        if (toast) toast.style.display = 'none';
+    }, jumpDate ? 7000 : 3500);
+}
+
+function _applyLiveCounts(snapshot, skipCards = {}) {
+    if (!snapshot) return;
+    const draftDate = (document.getElementById('draft-date')?.value || '').trim();
+    const failedDate = (document.getElementById('failed-date')?.value || '').trim();
+    const scheduledDate = (document.getElementById('scheduled-date')?.value || '').trim();
+
+    const draftEl = document.getElementById('draft-count');
+    const failedEl = document.getElementById('failed-count');
+    const schedEl = document.getElementById('allocated-count');
+
+    // Only apply raw local-DB counts when a date-filtered API table is NOT already managing that card.
+    // Date-filtered therapy-data API excludes inactive/discharged patients (and under-staffed rows),
+    // so overwriting with raw local-DB counts would cause mismatches (e.g. 47+2=49 shown vs 65 raw).
+    if (draftEl && typeof snapshot.draft_count === 'number' && !skipCards.draft && !draftDate) {
+        draftEl.textContent = String(snapshot.draft_count);
+    }
+    if (failedEl && typeof snapshot.failed_count === 'number' && !skipCards.failed && !failedDate) {
+        failedEl.textContent = String(snapshot.failed_count);
+    }
+    if (schedEl && typeof snapshot.scheduled_count === 'number' && !skipCards.scheduled && !scheduledDate) {
+        schedEl.textContent = String(snapshot.scheduled_count);
+    }
+}
+
+function _actionLabel(action) {
+    if (action === 'allocate') return 'New therapy added';
+    if (action === 'update_therapy') return 'Therapy updated';
+    if (action === 'cancel_therapy') return 'Therapy cancelled';
+    if (action === 'resume_therapy') return 'Therapy resumed';
+    if (action === 'final_schedule') return 'Final schedule completed';
+    return 'Therapy schedule updated';
+}
+
+function checkSchedulingSyncVersion(options = {}) {
+    if (!document.getElementById('draft-loading')) {
+        return Promise.resolve(null);
+    }
+    if (allocationInProgress) {
+        _liveSyncPending = true;
+        return Promise.resolve(null);
+    }
+    if (_isAnySchedulingModalOpen() && !options.force) {
+        _liveSyncPending = true;
+        return Promise.resolve(null);
+    }
+    if (_liveSyncInFlight) {
+        _liveSyncPending = true;
+        return Promise.resolve(null);
+    }
+
+    const draftDate = (document.getElementById('draft-date')?.value || '').trim();
+    const failedDate = (document.getElementById('failed-date')?.value || '').trim();
+    const scheduledDate = (document.getElementById('scheduled-date')?.value || '').trim();
+
+    const params = new URLSearchParams();
+    if (draftDate) params.append('draft_date', draftDate);
+    if (failedDate) params.append('failed_date', failedDate);
+    if (scheduledDate) params.append('scheduled_date', scheduledDate);
+
+    _liveSyncInFlight = true;
+    return fetch(`/sheduling/scheduling/api/sync-version/?${params.toString()}`, {
+        cache: 'no-store',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    })
+        .then(r => (r.ok ? r.json() : null))
+        .then(snapshot => {
+            if (!snapshot || !snapshot.success) return null;
+
+            const prev = _lastSyncSnapshot;
+            _lastSyncSnapshot = {
+                draftDate,
+                failedDate,
+                scheduledDate,
+                version: snapshot.version,
+                draft_version: snapshot.draft_version,
+                failed_version: snapshot.failed_version,
+                scheduled_version: snapshot.scheduled_version,
+                final_schedule_version: snapshot.final_schedule_version,
+                draft_count: snapshot.draft_count,
+                failed_count: snapshot.failed_count,
+                scheduled_count: snapshot.scheduled_count,
+            };
+
+            // First baseline fetch (or user changed one of the date pickers): record snapshot only
+            if (
+                !prev ||
+                prev.draftDate !== draftDate ||
+                prev.failedDate !== failedDate ||
+                prev.scheduledDate !== scheduledDate
+            ) {
+                return snapshot;
+            }
+
+            const eventInfo = options.eventInfo || null;
+            const draftChanged = prev.draft_version !== snapshot.draft_version;
+            const failedChanged = prev.failed_version !== snapshot.failed_version;
+            const scheduledChanged = prev.scheduled_version !== snapshot.scheduled_version;
+            const finalChanged = prev.final_schedule_version !== snapshot.final_schedule_version;
+
+            if (!draftChanged && !failedChanged && !scheduledChanged && !finalChanged && !eventInfo) {
+                return snapshot;
+            }
+
+            const refreshPromises = [];
+            let refreshedDraftTable = false;
+            let refreshedFailedTable = false;
+            let refreshedScheduledTable = false;
+
+            if (draftChanged || (eventInfo && _dateInRange(draftDate, eventInfo.from_date, eventInfo.to_date))) {
+                if (draftDate) {
+                    refreshedDraftTable = true;
+                    refreshPromises.push(
+                        loadTherapyData('draft', draftDate, '', { updateOnlyOwnStat: true, silent: true }).then(() => {
+                            if (currentDraftConflictReport && currentDraftConflictReport.date === draftDate) {
+                                checkDraftConflicts(draftDate, { showEmptyMessage: false });
+                            }
+                        })
+                    );
+                }
+            }
+
+            if (failedChanged && failedDate) {
+                refreshedFailedTable = true;
+                refreshPromises.push(
+                    loadTherapyData('failed', failedDate, '', { updateOnlyOwnStat: true, silent: true })
+                );
+            }
+
+            if (scheduledChanged && scheduledDate) {
+                refreshedScheduledTable = true;
+                refreshPromises.push(
+                    loadTherapyData('allocated', scheduledDate, getPatientSearchValue(), { updateOnlyOwnStat: true, silent: true })
+                );
+            }
+
+            if (finalChanged && draftDate) {
+                checkFinalScheduleStatus(draftDate);
+            }
+
+            _applyLiveCounts(snapshot, {
+                draft: refreshedDraftTable,
+                failed: refreshedFailedTable,
+                scheduled: refreshedScheduledTable,
+            });
+
+            Promise.allSettled(refreshPromises).then(() => {
+                // Only update cards that do not have an active date-filtered API table
+                _applyLiveCounts(snapshot, {
+                    draft: refreshedDraftTable,
+                    failed: refreshedFailedTable,
+                    scheduled: refreshedScheduledTable,
+                });
+            });
+
+            // Build non-intrusive toast message
+            const label = _actionLabel(eventInfo && eventInfo.action);
+            if (draftChanged && !draftDate) {
+                const latest = snapshot.latest_allocation || {};
+                const jumpDate = (eventInfo && eventInfo.from_date) || latest.from_date || '';
+                const detailName = (eventInfo && eventInfo.therapy_name) || latest.therapy_name || '';
+                const msg = detailName
+                    ? `${label}: ${detailName}`
+                    : `${label} — select a date to view`;
+                showLiveSyncToast(msg, jumpDate);
+            } else if (refreshedDraftTable) {
+                const detailName = (eventInfo && eventInfo.therapy_name) || '';
+                showLiveSyncToast(
+                    detailName ? `${label}: ${detailName} (Draft list updated)` : `${label} — list updated live`
+                );
+            } else if (
+                eventInfo &&
+                eventInfo.from_date &&
+                draftDate &&
+                !_dateInRange(draftDate, eventInfo.from_date, eventInfo.to_date)
+            ) {
+                const detailName = eventInfo.therapy_name ? `: ${eventInfo.therapy_name}` : '';
+                showLiveSyncToast(`${label}${detailName}`, eventInfo.from_date);
+            } else if (failedChanged || scheduledChanged || finalChanged) {
+                showLiveSyncToast(`${label} — list updated live`);
+            }
+
+            return snapshot;
+        })
+        .catch(() => null)
+        .finally(() => {
+            _liveSyncInFlight = false;
+            if (_liveSyncPending && !_isAnySchedulingModalOpen() && !allocationInProgress) {
+                _liveSyncPending = false;
+                setTimeout(() => checkSchedulingSyncVersion(), 250);
+            }
+        });
+}
+
+function _handleExternalTherapyChangeEvent(eventInfo) {
+    if (!eventInfo || eventInfo.type !== 'therapy_changed') return;
+    if (_liveSyncDebounceTimer) clearTimeout(_liveSyncDebounceTimer);
+    _liveSyncDebounceTimer = setTimeout(() => {
+        checkSchedulingSyncVersion({ eventInfo });
+    }, 150);
+}
+
+function initSchedulingLiveSync() {
+    if (!document.getElementById('draft-loading')) {
+        return;
+    }
+    if (window.__schedulingLiveSyncInitialized) {
+        return;
+    }
+    window.__schedulingLiveSyncInitialized = true;
+
+    // 1. Instant cross-window sync via BroadcastChannel (same browser, multiple tabs/windows)
+    try {
+        if (typeof BroadcastChannel !== 'undefined') {
+            if (!_schedSyncChannel) {
+                _schedSyncChannel = new BroadcastChannel(THERAPY_SYNC_CHANNEL_NAME);
+            }
+            _schedSyncChannel.addEventListener('message', function (ev) {
+                if (ev && ev.data) {
+                    _handleExternalTherapyChangeEvent(ev.data);
+                }
+            });
+        }
+    } catch (e) {
+        // Ignore BroadcastChannel errors
+    }
+
+    // 2. Fallback cross-window sync via localStorage 'storage' event
+    window.addEventListener('storage', function (ev) {
+        if (!ev || ev.key !== THERAPY_SYNC_STORAGE_KEY || !ev.newValue) return;
+        try {
+            const data = JSON.parse(ev.newValue);
+            _handleExternalTherapyChangeEvent(data);
+        } catch (e) {
+            // Ignore malformed JSON
+        }
+    });
+
+    // 3. Reset baseline snapshot whenever user manually switches any date picker
+    ['draft-date', 'failed-date', 'scheduled-date'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('change', function () {
+                _lastSyncSnapshot = null;
+                setTimeout(() => checkSchedulingSyncVersion({ force: true }), 400);
+            });
+        }
+    });
+
+    // 4. Instant check when returning to this tab/window
+    document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') {
+            checkSchedulingSyncVersion();
+        }
+    });
+    window.addEventListener('focus', function () {
+        checkSchedulingSyncVersion();
+    });
+
+    // 5. Initial baseline snapshot + 3-second polling for cross-PC/cross-user updates
+    checkSchedulingSyncVersion({ force: true });
+    _liveSyncPollTimer = setInterval(function () {
+        if (document.visibilityState === 'visible') {
+            checkSchedulingSyncVersion();
+        }
+    }, LIVE_SYNC_POLL_INTERVAL_MS);
+}

@@ -545,7 +545,7 @@ class TestPatientPastHistoryAPIs(TestCase):
         html_th = r_th.content.decode("utf-8")
         self.assertIn('id="view-history-btn"', html_th)
         self.assertIn('id="patient-history-modal-backdrop"', html_th)
-        self.assertIn("updated_dash_therapy_entry.js?v=4.16", html_th)
+        self.assertIn("updated_dash_therapy_entry.js?v=4.17", html_th)
 
         r_rx = self.client.get("/sheduling/prescriptions/")
         self.assertEqual(r_rx.status_code, 200)

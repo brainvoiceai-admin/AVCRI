@@ -282,6 +282,35 @@ def _summarize_allocation_bookings(allocation, bookings=None):
 _EXT_DB_UNREACHABLE_UNTIL = {}
 
 
+def _reconcile_therapy_code_with_master(therapy_code, therapy_name):
+    """
+    Ensure therapy_code matches therapy_name in TherapyMaster when therapy_name is known.
+    Prevents stale therapy_code values (e.g. after editing an allocation's therapy)
+    from causing wrong therapist counts during scheduling.
+    """
+    code = str(therapy_code or '').strip()
+    name = str(therapy_name or '').strip()
+    if not name or TherapyMaster is None:
+        return code
+
+    norm_name = ' '.join(name.lower().split())
+    if code:
+        by_code = (
+            TherapyMaster.objects.filter(therapy_code__iexact=code, is_active=True).order_by('id').first()
+            or TherapyMaster.objects.filter(therapy_code__iexact=code).order_by('id').first()
+        )
+        if by_code and ' '.join((by_code.therapy_name or '').lower().split()) == norm_name:
+            return by_code.therapy_code
+
+    by_name = (
+        TherapyMaster.objects.filter(therapy_name__iexact=name, is_active=True).order_by('id').first()
+        or TherapyMaster.objects.filter(therapy_name__iexact=name).order_by('id').first()
+    )
+    if by_name and by_name.therapy_code:
+        return by_name.therapy_code
+    return code
+
+
 def _is_external_db_reachable(alias, timeout=1.0):
     """Fast TCP check for external SQL Server aliases so offline/dev reloads don't block 15s+ per alias."""
     import socket
@@ -1849,24 +1878,19 @@ def therapy_entry(request):
                 if new_timeslot is not None:
                     allocation.timeslot = new_timeslot
                 
-                # Check if therapy code changed (might indicate nurse treatment change)
+                # Check if therapy code/name changed and reconcile therapy_code against TherapyMaster
                 if 'therapy_code' in payload and payload.get('therapy_code'):
                     new_code_val = str(payload['therapy_code']).strip()
                     if allocation.therapy_code != new_code_val:
                         allocation.therapy_code = new_code_val
                         therapy_name_changed = True
-                elif therapy_name_changed and allocation.therapy_name:
-                    # Sync therapy_code from TherapyMaster when therapy_name changed without therapy_code
-                    try:
-                        from masters.models import TherapyMaster as _TMUpd
-                        _matched_tm = (
-                            _TMUpd.objects.filter(therapy_name__iexact=str(allocation.therapy_name).strip(), is_active=True).order_by('id').first()
-                            or _TMUpd.objects.filter(therapy_name__iexact=str(allocation.therapy_name).strip()).order_by('id').first()
-                        )
-                        if _matched_tm and _matched_tm.therapy_code:
-                            allocation.therapy_code = _matched_tm.therapy_code
-                    except Exception:
-                        pass
+                if allocation.therapy_name:
+                    reconciled_code = _reconcile_therapy_code_with_master(
+                        allocation.therapy_code, allocation.therapy_name
+                    )
+                    if reconciled_code and reconciled_code != allocation.therapy_code:
+                        allocation.therapy_code = reconciled_code
+                        therapy_name_changed = True
                 if therapy_name_changed or (allocation.therapy_code != old_code):
                     # Clear stale allocation-level room (e.g. TRC-* when changing to a Steam/Vamanam therapy)
                     allocation.room = None
@@ -2445,8 +2469,10 @@ def therapy_entry(request):
 
                 # Enforce mandatory timeslot for non-internal therapies
                 ext_int_val = (payload.get('ext_int') or '').strip()
-                therapy_code_val = payload.get('therapy_code') or ''
                 therapy_name_val = payload.get('therapy_name') or ''
+                therapy_code_val = _reconcile_therapy_code_with_master(
+                    payload.get('therapy_code') or '', therapy_name_val
+                )
 
                 is_internal = is_internal_treatment(
                     therapy_code=therapy_code_val,
@@ -2600,7 +2626,7 @@ def therapy_entry(request):
                     recent_window = timezone.now() - timedelta(seconds=15)
                     dup_alloc = TherapyAllocation.objects.filter(
                         patient=ps,
-                        therapy_code=payload.get('therapy_code'),
+                        therapy_code=therapy_code_val,
                         from_date=fdate,
                         to_date=tdate,
                         timeslot=timeslot_obj,
@@ -2627,8 +2653,8 @@ def therapy_entry(request):
 
                     alloc = TherapyAllocation.objects.create(
                         patient=ps,
-                        therapy_code=payload.get('therapy_code'),
-                        therapy_name=payload.get('therapy_name'),
+                        therapy_code=therapy_code_val,
+                        therapy_name=therapy_name_val,
                         ext_int=payload.get('ext_int') or '',
                         timeslot=timeslot_obj,
                         room=room_obj,
@@ -7422,6 +7448,138 @@ def get_therapy_data_api(request):
         import traceback
         traceback.print_exc()
         return JsonResponse({'error': str(e)}, status=500)
+
+
+@therapy_data_api_access
+@require_http_methods(["GET"])
+def scheduling_sync_version_api(request):
+    """
+    Ultra-lightweight local-DB-only revision endpoint polled by the Scheduling Dashboard
+    so therapy additions/updates/cancellations/resumes made in another tab, window, or
+    user session appear automatically without a manual page reload.
+    """
+    import hashlib
+    from django.db.models import Count, Max
+    from .models import (
+        Booking,
+        BookingAssignment,
+        BookingItem,
+        BookingNurseAssignment,
+        FinalScheduleRun,
+        TherapyAllocation,
+    )
+
+    def _agg_sig(qs, ts_field=None):
+        agg_kwargs = {'c': Count('id'), 'mx_id': Max('id')}
+        if ts_field:
+            agg_kwargs['mx_ts'] = Max(ts_field)
+        res = qs.aggregate(**agg_kwargs)
+        ts_val = res.get('mx_ts').isoformat() if res.get('mx_ts') else ''
+        return f"{res.get('c') or 0}:{res.get('mx_id') or 0}:{ts_val}"
+
+    def _hash(raw_str):
+        return hashlib.md5(raw_str.encode('utf-8')).hexdigest()[:16]
+
+    draft_date = parse_date((request.GET.get('draft_date') or '').strip())
+    failed_date = parse_date((request.GET.get('failed_date') or '').strip())
+    scheduled_date = parse_date((request.GET.get('scheduled_date') or '').strip())
+
+    # Scoped booking querysets
+    draft_b_qs = Booking.objects.filter(status='draft').exclude(allocation__status='cancelled')
+    if draft_date:
+        draft_b_qs = draft_b_qs.filter(date=draft_date)
+    draft_items_qs = BookingItem.objects.filter(booking__status='draft')
+    if draft_date:
+        draft_items_qs = draft_items_qs.filter(booking__date=draft_date)
+
+    failed_b_qs = (
+        Booking.objects.filter(status='failed')
+        .exclude(allocation__status='cancelled')
+        .exclude(failure_reason='Patient Inactive')
+    )
+    if failed_date:
+        failed_b_qs = failed_b_qs.filter(date=failed_date)
+
+    sched_b_qs = Booking.objects.filter(status='scheduled').exclude(allocation__status='cancelled')
+    if scheduled_date:
+        sched_b_qs = sched_b_qs.filter(date=scheduled_date)
+        sched_ba_qs = BookingAssignment.objects.filter(booking__date=scheduled_date)
+        sched_bna_qs = BookingNurseAssignment.objects.filter(booking__date=scheduled_date)
+    else:
+        sched_b_qs = Booking.objects.none()
+        sched_ba_qs = BookingAssignment.objects.none()
+        sched_bna_qs = BookingNurseAssignment.objects.none()
+
+    # Global allocation header signature catches edits/cancels/resumes even when Booking count is unchanged
+    alloc_sig = _agg_sig(TherapyAllocation.objects.all(), 'updated_at')
+    draft_sig = f"{_agg_sig(draft_b_qs, 'updated_at')}|{_agg_sig(draft_items_qs)}|{alloc_sig}"
+    failed_sig = f"{_agg_sig(failed_b_qs, 'updated_at')}|{alloc_sig}"
+    scheduled_sig = (
+        f"{_agg_sig(sched_b_qs, 'updated_at')}|{_agg_sig(sched_ba_qs)}|"
+        f"{_agg_sig(sched_bna_qs)}|{alloc_sig}"
+    )
+
+    fs_qs = FinalScheduleRun.objects.all()
+    if draft_date:
+        fs_qs = fs_qs.filter(run_date=draft_date)
+    final_sig = _agg_sig(fs_qs, 'ran_at')
+
+    draft_version = _hash(draft_sig)
+    failed_version = _hash(failed_sig)
+    scheduled_version = _hash(scheduled_sig)
+    final_schedule_version = _hash(final_sig)
+    version = _hash(f"{draft_version}|{failed_version}|{scheduled_version}|{final_schedule_version}")
+
+    # Fast local counts (consistent with initial dashboard view)
+    if draft_date:
+        draft_count = draft_b_qs.count()
+    else:
+        draft_count = TherapyAllocation.objects.filter(bookings__status='draft').distinct().count()
+
+    if failed_date:
+        failed_count = failed_b_qs.count()
+    else:
+        failed_count = (
+            TherapyAllocation.objects.filter(bookings__status='failed')
+            .exclude(bookings__failure_reason='Patient Inactive')
+            .distinct()
+            .count()
+        )
+
+    scheduled_count = sched_b_qs.count() if scheduled_date else 0
+
+    latest_alloc = (
+        TherapyAllocation.objects.select_related('patient')
+        .order_by('-updated_at', '-id')
+        .only('id', 'from_date', 'to_date', 'therapy_name', 'status', 'updated_at', 'patient__pat_name')
+        .first()
+    )
+    latest_allocation_info = None
+    if latest_alloc:
+        latest_allocation_info = {
+            'id': latest_alloc.id,
+            'from_date': latest_alloc.from_date.isoformat() if latest_alloc.from_date else '',
+            'to_date': latest_alloc.to_date.isoformat() if latest_alloc.to_date else '',
+            'therapy_name': latest_alloc.therapy_name or '',
+            'status': latest_alloc.status or '',
+            'patient_name': latest_alloc.patient.pat_name if latest_alloc.patient else '',
+            'updated_at': latest_alloc.updated_at.isoformat() if latest_alloc.updated_at else '',
+        }
+
+    resp = JsonResponse({
+        'success': True,
+        'version': version,
+        'draft_version': draft_version,
+        'failed_version': failed_version,
+        'scheduled_version': scheduled_version,
+        'final_schedule_version': final_schedule_version,
+        'draft_count': draft_count,
+        'failed_count': failed_count,
+        'scheduled_count': scheduled_count,
+        'latest_allocation': latest_allocation_info,
+    })
+    resp['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return resp
 
 
 def _is_therapist_shortage_failure(reason_text):
