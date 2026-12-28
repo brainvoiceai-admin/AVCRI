@@ -17,27 +17,44 @@ def get_therapy_details(therapy_name=None, therapy_code=None):
     from masters.models import TherapyMaster
 
     code = (therapy_code or "").strip()
+    raw = (therapy_name or "").strip()
+    norm_key = " ".join(raw.lower().split()) if raw else ""
+
+    code_details = None
     if code:
-        details = (
+        code_details = (
             TherapyMaster.objects.filter(therapy_code__iexact=code, is_active=True)
             .order_by("id")
             .first()
         )
-        if details is not None:
-            return details
-        details = (
-            TherapyMaster.objects.filter(therapy_code__iexact=code)
-            .order_by("id")
-            .first()
-        )
-        if details is not None:
-            return details
+        if code_details is None:
+            code_details = (
+                TherapyMaster.objects.filter(therapy_code__iexact=code)
+                .order_by("id")
+                .first()
+            )
+        if code_details is not None:
+            # Guard against stale therapy_code on edited allocations:
+            # if therapy_name was also passed and differs from code_details.therapy_name,
+            # prefer an exact TherapyMaster match on therapy_name when one exists.
+            if norm_key:
+                code_norm = " ".join((getattr(code_details, "therapy_name", "") or "").lower().split())
+                if code_norm == norm_key:
+                    return code_details
+                name_match = (
+                    TherapyMaster.objects.filter(therapy_name__iexact=raw, is_active=True)
+                    .order_by("id")
+                    .first()
+                    or TherapyMaster.objects.filter(therapy_name__iexact=raw)
+                    .order_by("id")
+                    .first()
+                )
+                if name_match is not None:
+                    return name_match
+            return code_details
 
-    raw = (therapy_name or "").strip()
     if not raw:
         return None
-
-    norm_key = " ".join(raw.lower().split())
 
     details = (
         TherapyMaster.objects.filter(therapy_name__iexact=raw, is_active=True)
