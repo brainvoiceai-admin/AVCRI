@@ -1,5 +1,38 @@
 $(function () {
 
+  // --- cross-window live sync broadcaster ---
+  const THERAPY_SYNC_CHANNEL_NAME = 'avcri_therapy_schedule_sync';
+  const THERAPY_SYNC_STORAGE_KEY = 'avcri_therapy_schedule_sync_event';
+  let _therapySyncChannel = null;
+
+  function broadcastTherapyScheduleChange(action, details = {}) {
+    const payload = {
+      type: 'therapy_changed',
+      action: action || 'updated',
+      allocation_id: details.allocation_id || null,
+      from_date: details.from_date || '',
+      to_date: details.to_date || '',
+      therapy_name: details.therapy_name || '',
+      patient_name: details.patient_name || '',
+      ts: Date.now()
+    };
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        if (!_therapySyncChannel) {
+          _therapySyncChannel = new BroadcastChannel(THERAPY_SYNC_CHANNEL_NAME);
+        }
+        _therapySyncChannel.postMessage(payload);
+      }
+    } catch (e) {
+      // Ignore BroadcastChannel errors
+    }
+    try {
+      localStorage.setItem(THERAPY_SYNC_STORAGE_KEY, JSON.stringify(payload));
+    } catch (e) {
+      // Ignore localStorage quota/privacy errors
+    }
+  }
+
   // --- config/fallbacks ---
   const API_URL = window.location.pathname;
   const FALLBACK_PROCURED = [{ name: 'IP Pharmacy' }, { name: 'Kashaya room' }];
@@ -1769,6 +1802,15 @@ $(function () {
           }
           addedTherapies.push(newTherapy);
 
+          // Notify open Scheduling Dashboard windows/tabs immediately
+          broadcastTherapyScheduleChange('allocate', {
+            allocation_id: data.allocation_id,
+            from_date: therapyData.from_date,
+            to_date: therapyData.to_date,
+            therapy_name: therapyData.therapy_name,
+            patient_name: (selectedPatient && selectedPatient.pat_name) || therapyData.patient_name || ''
+          });
+
           // Reset form
           itemGroups = []; renderItemGroups();
           const _defDateAfterSave = _defaultFromDate();
@@ -2291,6 +2333,13 @@ $(function () {
 
         $cancelModal.hide();
         renderAll();
+        broadcastTherapyScheduleChange('cancel_therapy', {
+          allocation_id: t.allocation_id,
+          from_date: cfrom,
+          to_date: cto,
+          therapy_name: t.therapy_name || '',
+          patient_name: (selectedPatient && selectedPatient.pat_name) || t.patient_name || ''
+        });
         alert('Therapy cancelled successfully.');
 
         // Reload from server in background for merged cancellation range / accurate counts
@@ -2663,6 +2712,13 @@ $(function () {
             return;
           }
           alert('Therapy updated successfully on server.');
+          broadcastTherapyScheduleChange('update_therapy', {
+            allocation_id: t.allocation_id,
+            from_date: updatePayload.from_date || t.from_date || '',
+            to_date: updatePayload.to_date || t.to_date || '',
+            therapy_name: updatePayload.therapy_name || t.therapy_name || '',
+            patient_name: (selectedPatient && selectedPatient.pat_name) || t.patient_name || ''
+          });
           t.last_action = 'updated';
           const thUpdKey = canonicalTherapyKey(t);
           if (thUpdKey) rememberTherapyAction(thUpdKey, 'updated');
@@ -3029,6 +3085,13 @@ $(function () {
         body: JSON.stringify({ allocation_id: therapy.allocation_id, resume_date: date })
       }).then(r => r.json()).then(j => {
         if (j.status === 'ok') {
+          broadcastTherapyScheduleChange('resume_therapy', {
+            allocation_id: therapy.allocation_id,
+            from_date: date || therapy.from_date || '',
+            to_date: therapy.to_date || date || '',
+            therapy_name: therapy.therapy_name || '',
+            patient_name: (selectedPatient && selectedPatient.pat_name) || therapy.patient_name || ''
+          });
           if (j.status_summary && typeof j.status_summary === 'object') {
             therapy.status_summary = j.status_summary;
             if (j.status_counts) therapy.status_counts = j.status_counts;

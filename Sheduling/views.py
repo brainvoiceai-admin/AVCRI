@@ -7424,6 +7424,138 @@ def get_therapy_data_api(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+@therapy_data_api_access
+@require_http_methods(["GET"])
+def scheduling_sync_version_api(request):
+    """
+    Ultra-lightweight local-DB-only revision endpoint polled by the Scheduling Dashboard
+    so therapy additions/updates/cancellations/resumes made in another tab, window, or
+    user session appear automatically without a manual page reload.
+    """
+    import hashlib
+    from django.db.models import Count, Max
+    from .models import (
+        Booking,
+        BookingAssignment,
+        BookingItem,
+        BookingNurseAssignment,
+        FinalScheduleRun,
+        TherapyAllocation,
+    )
+
+    def _agg_sig(qs, ts_field=None):
+        agg_kwargs = {'c': Count('id'), 'mx_id': Max('id')}
+        if ts_field:
+            agg_kwargs['mx_ts'] = Max(ts_field)
+        res = qs.aggregate(**agg_kwargs)
+        ts_val = res.get('mx_ts').isoformat() if res.get('mx_ts') else ''
+        return f"{res.get('c') or 0}:{res.get('mx_id') or 0}:{ts_val}"
+
+    def _hash(raw_str):
+        return hashlib.md5(raw_str.encode('utf-8')).hexdigest()[:16]
+
+    draft_date = parse_date((request.GET.get('draft_date') or '').strip())
+    failed_date = parse_date((request.GET.get('failed_date') or '').strip())
+    scheduled_date = parse_date((request.GET.get('scheduled_date') or '').strip())
+
+    # Scoped booking querysets
+    draft_b_qs = Booking.objects.filter(status='draft').exclude(allocation__status='cancelled')
+    if draft_date:
+        draft_b_qs = draft_b_qs.filter(date=draft_date)
+    draft_items_qs = BookingItem.objects.filter(booking__status='draft')
+    if draft_date:
+        draft_items_qs = draft_items_qs.filter(booking__date=draft_date)
+
+    failed_b_qs = (
+        Booking.objects.filter(status='failed')
+        .exclude(allocation__status='cancelled')
+        .exclude(failure_reason='Patient Inactive')
+    )
+    if failed_date:
+        failed_b_qs = failed_b_qs.filter(date=failed_date)
+
+    sched_b_qs = Booking.objects.filter(status='scheduled').exclude(allocation__status='cancelled')
+    if scheduled_date:
+        sched_b_qs = sched_b_qs.filter(date=scheduled_date)
+        sched_ba_qs = BookingAssignment.objects.filter(booking__date=scheduled_date)
+        sched_bna_qs = BookingNurseAssignment.objects.filter(booking__date=scheduled_date)
+    else:
+        sched_b_qs = Booking.objects.none()
+        sched_ba_qs = BookingAssignment.objects.none()
+        sched_bna_qs = BookingNurseAssignment.objects.none()
+
+    # Global allocation header signature catches edits/cancels/resumes even when Booking count is unchanged
+    alloc_sig = _agg_sig(TherapyAllocation.objects.all(), 'updated_at')
+    draft_sig = f"{_agg_sig(draft_b_qs, 'updated_at')}|{_agg_sig(draft_items_qs)}|{alloc_sig}"
+    failed_sig = f"{_agg_sig(failed_b_qs, 'updated_at')}|{alloc_sig}"
+    scheduled_sig = (
+        f"{_agg_sig(sched_b_qs, 'updated_at')}|{_agg_sig(sched_ba_qs)}|"
+        f"{_agg_sig(sched_bna_qs)}|{alloc_sig}"
+    )
+
+    fs_qs = FinalScheduleRun.objects.all()
+    if draft_date:
+        fs_qs = fs_qs.filter(run_date=draft_date)
+    final_sig = _agg_sig(fs_qs, 'ran_at')
+
+    draft_version = _hash(draft_sig)
+    failed_version = _hash(failed_sig)
+    scheduled_version = _hash(scheduled_sig)
+    final_schedule_version = _hash(final_sig)
+    version = _hash(f"{draft_version}|{failed_version}|{scheduled_version}|{final_schedule_version}")
+
+    # Fast local counts (consistent with initial dashboard view)
+    if draft_date:
+        draft_count = draft_b_qs.count()
+    else:
+        draft_count = TherapyAllocation.objects.filter(bookings__status='draft').distinct().count()
+
+    if failed_date:
+        failed_count = failed_b_qs.count()
+    else:
+        failed_count = (
+            TherapyAllocation.objects.filter(bookings__status='failed')
+            .exclude(bookings__failure_reason='Patient Inactive')
+            .distinct()
+            .count()
+        )
+
+    scheduled_count = sched_b_qs.count() if scheduled_date else 0
+
+    latest_alloc = (
+        TherapyAllocation.objects.select_related('patient')
+        .order_by('-updated_at', '-id')
+        .only('id', 'from_date', 'to_date', 'therapy_name', 'status', 'updated_at', 'patient__pat_name')
+        .first()
+    )
+    latest_allocation_info = None
+    if latest_alloc:
+        latest_allocation_info = {
+            'id': latest_alloc.id,
+            'from_date': latest_alloc.from_date.isoformat() if latest_alloc.from_date else '',
+            'to_date': latest_alloc.to_date.isoformat() if latest_alloc.to_date else '',
+            'therapy_name': latest_alloc.therapy_name or '',
+            'status': latest_alloc.status or '',
+            'patient_name': latest_alloc.patient.pat_name if latest_alloc.patient else '',
+            'updated_at': latest_alloc.updated_at.isoformat() if latest_alloc.updated_at else '',
+        }
+
+    resp = JsonResponse({
+        'success': True,
+        'version': version,
+        'draft_version': draft_version,
+        'failed_version': failed_version,
+        'scheduled_version': scheduled_version,
+        'final_schedule_version': final_schedule_version,
+        'draft_count': draft_count,
+        'failed_count': failed_count,
+        'scheduled_count': scheduled_count,
+        'latest_allocation': latest_allocation_info,
+    })
+    resp['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return resp
+
+
 def _is_therapist_shortage_failure(reason_text):
     """Return True if a failure reason indicates therapist shortage or unavailability."""
     if not reason_text:
