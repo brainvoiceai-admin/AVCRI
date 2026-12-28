@@ -552,5 +552,5 @@ class TestPatientPastHistoryAPIs(TestCase):
         html_rx = r_rx.content.decode("utf-8")
         self.assertIn('id="past-history-btn"', html_rx)
         self.assertIn('id="history-modal-backdrop"', html_rx)
-        self.assertIn("updated_dash_prescription_entry.js?v=11.11", html_rx)
+        self.assertIn("updated_dash_prescription_entry.js?v=11.12", html_rx)
 

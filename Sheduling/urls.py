@@ -1,5 +1,5 @@
 from django.urls import path
-from . import views, prescription_views, procurement_views, patient_views, therapist_views, availability_views, matrix_views, preference_views, doctor_preferred_views
+from . import views, prescription_views, procurement_views, patient_views, therapist_views, availability_views, matrix_views, preference_views, doctor_preferred_views, manual_editor_views
 
 urlpatterns = [
    
@@ -101,4 +101,13 @@ urlpatterns = [
     
     # Bulk Excel Upload/Download for Testing
     path('therapy-bulk-excel/', views.therapy_bulk_excel, name='therapy_bulk_excel'),
+
+    # Super-Admin Manual DB Schedule Editor
+    path('scheduling/manual-db-editor/', manual_editor_views.manual_db_editor_view, name='manual_db_editor'),
+    path('scheduling/api/manual-db/list/', manual_editor_views.manual_db_list_api, name='manual_db_list_api'),
+    path('scheduling/api/manual-db/patient-lookup/', manual_editor_views.manual_db_patient_lookup_api, name='manual_db_patient_lookup_api'),
+    path('scheduling/api/manual-db/save/', manual_editor_views.manual_db_save_api, name='manual_db_save_api'),
+    path('scheduling/api/manual-db/update-booking/', manual_editor_views.manual_db_update_booking_api, name='manual_db_update_booking_api'),
+    path('scheduling/api/manual-db/delete/', manual_editor_views.manual_db_delete_api, name='manual_db_delete_api'),
+    path('scheduling/api/manual-db/bulk-action/', manual_editor_views.manual_db_bulk_action_api, name='manual_db_bulk_action_api'),
 ]

@@ -39,19 +39,16 @@ $(function(){
         }
       });
 
-      // Allow today or future (block past dates) while defaulting from_date to tomorrow
+      // Allow today or future (block past dates) and default from_date to today
       function fmtLocal(d) {
         return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
       }
       const todayDate = new Date();
       const todayStr = fmtLocal(todayDate);
-      const tomorrowDate = new Date(todayDate);
-      tomorrowDate.setDate(tomorrowDate.getDate() + 1);
-      const tomorrowStr = fmtLocal(tomorrowDate);
-      const nextWeek = new Date(tomorrowDate);
+      const nextWeek = new Date(todayDate);
       nextWeek.setDate(nextWeek.getDate() + 7);
 
-      $('#from_date').attr('min', todayStr).val(tomorrowStr);
+      $('#from_date').attr('min', todayStr).val(todayStr);
       $('#to_date').attr('min', todayStr).val(fmtLocal(nextWeek));
 
       // Trigger days calculation on page load

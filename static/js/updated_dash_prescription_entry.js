@@ -251,21 +251,16 @@ $(function () {
     onConfirmAction = null;
   });
 
-  // Set tomorrow's date as default for From Date field while allowing today (block past dates)
+  // Set today's date as default for From Date field (block past dates)
   function localTodayStr() {
     const d = new Date();
-    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-  }
-  function localTomorrowStr() {
-    const d = new Date();
-    d.setDate(d.getDate() + 1);
     return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
   }
 
   $fromDate.attr('min', localTodayStr());
   $toDate.attr('min', localTodayStr());
   if (!$fromDate.val()) {
-    $fromDate.val(localTomorrowStr());
+    $fromDate.val(localTodayStr());
   }
 
   // --- state ---
@@ -1523,7 +1518,7 @@ $(function () {
         // Reset form first
         itemGroups = [];
         renderItemGroups();
-        $fromDate.attr('min', localTodayStr()).val(localTomorrowStr());
+        $fromDate.attr('min', localTodayStr()).val(localTodayStr());
         $toDate.attr('min', localTodayStr()).val('');
         $daysInput.val('');
         // procured_from is now per group, not global - no need to clear global field 
@@ -2268,7 +2263,7 @@ $(function () {
 
   function resetFormState() {
     editPrescriptionIndex = null; editPrescriptionBaseline = null; $('#form-title').text('Create New Prescription');
-    $fromDate.attr('min', localTodayStr()).val(localTomorrowStr());
+    $fromDate.attr('min', localTodayStr()).val(localTodayStr());
     $toDate.attr('min', localTodayStr()).val('');
     $daysInput.val('');
     // procured_from is now per group, not global - no need to clear global field

@@ -295,3 +295,34 @@ def prescription_history_download_access_required(view_func):
             return view_func(request, *args, **kwargs)
         return HttpResponseForbidden('You do not have permission to download prescription history.')
     return wrapper
+
+
+def super_admin_only_required(view_func):
+    """
+    Restrict access strictly to Super Admin users (`is_superuser` or `role == 'super_admin'`).
+    Returns JSON 401/403 for API requests and redirects/403 for page requests.
+    """
+    @wraps(view_func)
+    def wrapper(request, *args, **kwargs):
+        is_api = (
+            '/api/' in request.path
+            or request.headers.get('Accept') == 'application/json'
+            or request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+        )
+        if not request.user.is_authenticated:
+            if is_api:
+                return JsonResponse({'success': False, 'error': 'Authentication required'}, status=401)
+            return redirect('authentication:login')
+
+        is_super = bool(getattr(request.user, 'is_superuser', False)) or getattr(request.user, 'role', '') == 'super_admin'
+        if not is_super:
+            if is_api:
+                return JsonResponse({
+                    'success': False,
+                    'error': 'Access denied. Super Admin privileges required.'
+                }, status=403)
+            messages.error(request, 'Access denied. This page is restricted to Super Admin only.')
+            return HttpResponseForbidden('Access denied. Super Admin privileges required.')
+
+        return view_func(request, *args, **kwargs)
+    return wrapper
