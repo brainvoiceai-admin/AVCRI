@@ -133,41 +133,62 @@ def fetch_leaves_for_date(target_date: str, test_token: str | None = None) -> li
         "custom_afternoon",
         "total_leave_days",
     ]
-    params = {
-        "fields": json.dumps(leave_fields),
-        "filters": json.dumps(filters),
-    }
     url = HRMS_BASE_URL.rstrip("/") + HRMS_LEAVE_PATH
 
     # allow test_token override
     token = test_token if test_token is not None else HRMS_API_TOKEN
     headers = {"Authorization": f"token {token}"} if token else {}
 
-    try:
-        resp = requests.get(url, params=params, headers=headers, timeout=20)
-        resp.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        print("HTTP request failed:", e)
-        # Try to print response content if available
-        if hasattr(e, "response") and e.response is not None:
-            try:
-                print("Response text:", e.response.text[:2000])
-            except Exception:
-                pass
-        return []
+    page_size = 200
+    limit_start = 0
+    all_rows = []
+    seen_names = set()
 
-    try:
-        j = resp.json()
-    except ValueError:
-        print("Response not JSON.")
-        return []
+    while True:
+        params = {
+            "fields": json.dumps(leave_fields),
+            "filters": json.dumps(filters),
+            "limit_start": limit_start,
+            "limit_page_length": page_size,
+        }
+        try:
+            resp = requests.get(url, params=params, headers=headers, timeout=20)
+            resp.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            print("HTTP request failed:", e)
+            # Try to print response content if available
+            if hasattr(e, "response") and e.response is not None:
+                try:
+                    print("Response text:", e.response.text[:2000])
+                except Exception:
+                    pass
+            return all_rows
 
-    data = j.get("data")
-    if data is None and isinstance(j, list):
-        data = j
-    if not data:
-        return []
-    return data
+        try:
+            j = resp.json()
+        except ValueError:
+            print("Response not JSON.")
+            return all_rows
+
+        data = j.get("data")
+        if data is None and isinstance(j, list):
+            data = j
+        if not data:
+            break
+
+        for row in data:
+            row_name = row.get("name") if isinstance(row, dict) else None
+            if row_name and row_name in seen_names:
+                continue
+            if row_name:
+                seen_names.add(row_name)
+            all_rows.append(row)
+
+        if len(data) < page_size:
+            break
+        limit_start += page_size
+
+    return all_rows
 
 # --- DB upsert helpers (only active if DJANGO_AVAILABLE True) ---
 def upsert_emergency_leave_record(rec: dict):
