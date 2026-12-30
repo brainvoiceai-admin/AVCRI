@@ -1,4 +1,5 @@
 from datetime import timedelta
+from types import SimpleNamespace
 from collections import defaultdict
 from django.db.models import Exists, OuterRef, Q, Count
 from django.http import JsonResponse
@@ -9,8 +10,17 @@ from Patient.models import TherapistBooking, Repeated_Visitors
 from masters.models import (
     TherapistMaster, TherapistLeaveMaster, EmergencyLeave, 
     get_staying_room_display_number, TherapistDeputation, 
-    TherapistTreatmentOmission, TherapistOnCallLog
+    TherapistTreatmentOmission, TherapistOnCallLog, SlotMaster
 )
+from allocation_engine.core.primitives.shift_utils import (
+    _shift_eligibility_sets_for_slot,
+    _shift_enforcement_enabled,
+)
+from allocation_engine.core.primitives.therapy_catalog import (
+    get_therapist_grade_name,
+    therapist_requirements,
+)
+from allocation_engine.scheduling.continuity_repair import _team_satisfies_grades
 from Sheduling.models import (
     PatientSnapshot, Booking, BookingAssignment,
     DoctorPatientPreferenceAllowance, PatientPreferredTherapistRoster,
@@ -42,7 +52,9 @@ ALL_SUB_REASONS = {
         "1. Weekly Off: Scheduled regular weekly off day.",
         "2. Emergency / Sick Leave: Approved emergency leave.",
         "3. Deputed / On-Call: Therapist deputed to another facility/duty (SCH_REQ_065).",
-        "4. Treatment Omission: Therapist has an approved exemption for this specific therapy (SCH_REQ_097)."
+        "4. Treatment Omission: Therapist has an approved exemption for this specific therapy (SCH_REQ_097).",
+        "5. Not Available in Shift: Therapist is not available in this shift.",
+        "6. Higher Grade Required: Therapy requires a higher therapist grade than the previous therapist."
     ],
     'blue': [
         "1. Patient / VIP Preference: Assigned per VIP/Cottage patient's preferred choice (SCH_REQ_067).",
@@ -159,6 +171,9 @@ def continuity_matrix_api(request):
         therapist_master_map = {t.id: t for t in tm_qs}
         therapist_code_to_id = {t.therapist_code: t.id for t in tm_qs}
         therapist_bathing_map = {t.id: bool(t.is_bathing_therapist) for t in tm_qs}
+        shift_filter_enabled = _shift_enforcement_enabled()
+        slot_shift_cache = {}
+        slot_obj_map = {s.id: s for s in SlotMaster.objects.all()} if shift_filter_enabled else {}
 
         # Weekly leaves cache
         weekly_leaves_qs = TherapistLeaveMaster.objects.filter(is_active=True).values('therapist_id', 'leave_day', 'leave_day_name')
@@ -790,6 +805,16 @@ def continuity_matrix_api(request):
                             is_oncall = m_id in oncall_standby_cache.get(date_obj, set())
                             is_emergency = date_obj in emergency_leave_cache and m_id in emergency_leave_cache[date_obj]
                             is_weekly_off = date_obj.weekday() in weekly_off_therapist_days.get(m_id, set())
+                            is_shift_unavailable = False
+                            if shift_filter_enabled and curr_time_slot_id:
+                                if curr_time_slot_id not in slot_shift_cache:
+                                    s_obj = slot_obj_map.get(curr_time_slot_id)
+                                    slot_shift_cache[curr_time_slot_id] = (
+                                        _shift_eligibility_sets_for_slot(s_obj) if s_obj else (set(), set())
+                                    )
+                                mapped_ids, eligible_ids = slot_shift_cache[curr_time_slot_id]
+                                if m_id in mapped_ids and m_id not in eligible_ids:
+                                    is_shift_unavailable = True
 
                             if is_omitted:
                                 missing_explanations.append({
@@ -848,6 +873,17 @@ def continuity_matrix_api(request):
                                     'sub_title': 'Weekly Off',
                                     'sub_detail': '1. Weekly Off: Scheduled regular weekly off day.',
                                     'sub_notes': f'Previous therapist {m_name} on scheduled regular weekly off day ({day_name}).'
+                                })
+                            elif is_shift_unavailable:
+                                missing_explanations.append({
+                                    'm_id': m_id,
+                                    'm_name': m_name,
+                                    'is_bathing': m_is_b,
+                                    'status': 'gray',
+                                    'sub_code': 'not_available_in_shift',
+                                    'sub_title': 'Not Available in Shift',
+                                    'sub_detail': '5. Not Available in Shift: Therapist is not available in this shift.',
+                                    'sub_notes': f'Previous therapist {m_name} is not available in this shift ({curr_slot_label}).'
                                 })
                             else:
                                 # 2. Check VIP / Preferred Therapist preemption displacement or auto-reschedule
@@ -1026,11 +1062,42 @@ def continuity_matrix_api(request):
                                                 'sub_notes': f'Previous therapist {m_name} assigned to {other_p_name} ({other_p_reg}) as a new allocation at {curr_slot_label}.'
                                             })
                                 else:
-                                    # 3. Free & Available, but not assigned (Red)
+                                    # Check if m_tm cannot replace current non-reference therapists due to therapy grade requirement
+                                    is_grade_mismatch = False
+                                    if m_tm and curr_objs:
+                                        try:
+                                            t_req = therapist_requirements(SimpleNamespace(therapy_name=t_name), default_total_if_missing=1)
+                                            curr_tms = [therapist_master_map[cid] for cid in curr_objs.keys() if cid in therapist_master_map]
+                                            if curr_tms and _team_satisfies_grades(curr_tms, t_req):
+                                                non_ref_curr = [t for t in curr_tms if t.id not in reference_set]
+                                                if non_ref_curr and not any(
+                                                    _team_satisfies_grades(
+                                                        [m_tm if t.id == old_t.id else t for t in curr_tms],
+                                                        t_req,
+                                                    )
+                                                    for old_t in non_ref_curr
+                                                ):
+                                                    is_grade_mismatch = True
+                                        except Exception:
+                                            is_grade_mismatch = False
+
+                                    # 3. Free & Available, but not assigned
                                     daily_cnt = daily_therapist_counts[date_obj].get(m_id, 0)
                                     has_override = (visit_key, date_obj) in manual_override_allocs
                                     
-                                    if daily_cnt >= 5:
+                                    if is_grade_mismatch:
+                                        m_grade = get_therapist_grade_name(m_tm) or 'Lower Grade'
+                                        missing_explanations.append({
+                                            'm_id': m_id,
+                                            'm_name': m_name,
+                                            'is_bathing': m_is_b,
+                                            'status': 'gray',
+                                            'sub_code': 'grade_requirement',
+                                            'sub_title': 'Higher Grade Required',
+                                            'sub_detail': '6. Higher Grade Required: Therapy requires a higher therapist grade than the previous therapist.',
+                                            'sub_notes': f'Previous therapist {m_name} ({m_grade}) does not meet the required grade for "{t_name}"; a higher-grade therapist was assigned.'
+                                        })
+                                    elif daily_cnt >= 5:
                                         missing_explanations.append({
                                             'm_id': m_id,
                                             'm_name': m_name,
