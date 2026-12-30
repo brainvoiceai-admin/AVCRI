@@ -456,7 +456,10 @@
                         <span>📋</span> Scheduling Change Logs
                     </h1>
                     <div class="subtitle" style="color: #64748b; font-size: 14px;">
-                        Complete history of emergency therapist replacements and scheduling modifications with mandatory reasons.
+                        Complete history of scheduling modifications, treatment updates, and medicine updates with reasons.
+                        {% if is_doctor_scoped %}
+                        <span style="display: inline-block; margin-left: 8px; padding: 2px 10px; border-radius: 999px; background: #eff6ff; color: #1d4ed8; font-size: 12px; font-weight: 600;">My Patients Only</span>
+                        {% endif %}
                     </div>
                 </div>
                 {% if can_access_scheduling %}
@@ -506,6 +509,24 @@
                         <div class="stat-lbl">Changes Made Today</div>
                     </div>
                 </div>
+                <div class="stat-box">
+                    <div class="stat-icon stat-icon-blue">
+                        <i class="fas fa-spa"></i>
+                    </div>
+                    <div class="stat-info">
+                        <div class="stat-num" id="statTreatmentCount">{{ treatment_updated_count|default:0 }}</div>
+                        <div class="stat-lbl">Treatment Updates</div>
+                    </div>
+                </div>
+                <div class="stat-box">
+                    <div class="stat-icon stat-icon-green">
+                        <i class="fas fa-pills"></i>
+                    </div>
+                    <div class="stat-info">
+                        <div class="stat-num" id="statMedicineCount">{{ medicine_updated_count|default:0 }}</div>
+                        <div class="stat-lbl">Medicine Updates</div>
+                    </div>
+                </div>
             </div>
 
             <!-- Changes by Date Track -->
@@ -539,6 +560,8 @@
                     <label>Change Type</label>
                     <select id="filterChangeType" class="filter-input" onchange="applyFilters()">
                         <option value="all">All Change Types</option>
+                        <option value="treatment_updated">Treatment Updated</option>
+                        <option value="medicine_updated">Medicine Updated</option>
                         <option value="emergency_replacement">Emergency Therapist Replacement</option>
                         <option value="bathing_reassignment">Bathing Therapist Change</option>
                         <option value="reschedule">Reschedule</option>
@@ -583,7 +606,7 @@
                         {% for log in audit_logs %}
                         <tr data-log-id="{{ log.id }}">
                             <td style="white-space: nowrap; font-size: 12px; color: #64748b;">
-                                {{ log.created_at|date:"d/m/Y h:i A" }}
+                                {{ log.created_at }}
                             </td>
                             <td>
                                 {% if log.change_type == 'emergency_replacement' %}
@@ -594,6 +617,14 @@
                                 <span class="audit-badge audit-badge-bathing">
                                     <i class="fas fa-star" style="color: #f59e0b;"></i> Bathing Role Change
                                 </span>
+                                {% elif log.change_type == 'treatment_updated' %}
+                                <span class="audit-badge audit-badge-reschedule" style="background:#eff6ff; color:#1d4ed8; border-color:#bfdbfe;">
+                                    <i class="fas fa-spa"></i> Treatment Updated
+                                </span>
+                                {% elif log.change_type == 'medicine_updated' %}
+                                <span class="audit-badge audit-badge-reschedule" style="background:#f0fdf4; color:#15803d; border-color:#bbf7d0;">
+                                    <i class="fas fa-pills"></i> Medicine Updated
+                                </span>
                                 {% else %}
                                 <span class="audit-badge audit-badge-reschedule">
                                     <i class="fas fa-clock"></i> Reschedule
@@ -601,7 +632,7 @@
                                 {% endif %}
                             </td>
                             <td style="white-space: nowrap;">
-                                <div style="font-weight: 600; color: #1e293b;">{{ log.schedule_date|date:"d/m/Y" }}</div>
+                                <div style="font-weight: 600; color: #1e293b;">{{ log.schedule_date }}</div>
                                 <div style="font-size: 12px; color: #64748b;">{{ log.time_slot_label|default:"—" }}</div>
                             </td>
                             <td>
@@ -638,6 +669,14 @@
                                     </div>
                                     <div style="font-size: 10.5px; color: #64748b; margin-top: 2px;">Group kept • Role reallocated</div>
                                 </div>
+                                {% elif log.change_type == 'treatment_updated' %}
+                                <div style="font-size: 12px; color: #1d4ed8; font-weight: 600;">
+                                    Treatment / Slot Updated
+                                </div>
+                                {% elif log.change_type == 'medicine_updated' %}
+                                <div style="font-size: 12px; color: #15803d; font-weight: 600;">
+                                    {{ log.after_medicines.0|default:"Prescription Updated" }}
+                                </div>
                                 {% else %}
                                 <div style="font-size: 12px; color: #475569;">
                                     Rescheduled to {{ log.time_slot_label|default:"New Slot" }}
@@ -653,7 +692,7 @@
                                 {{ log.changed_by_name|default:"System" }}
                             </td>
                             <td style="text-align: center;">
-                                <button type="button" class="btn-view-detail" onclick="viewLogDetail({{ log.id }})">
+                                <button type="button" class="btn-view-detail" onclick="viewLogDetail('{{ log.id }}')">
                                     <i class="fas fa-eye"></i> View
                                 </button>
                             </td>
@@ -902,6 +941,10 @@
                     typeBadge = `<span class="audit-badge audit-badge-emergency"><i class="fas fa-exclamation-triangle"></i> Emergency Replacement</span>`;
                 } else if (isBathing) {
                     typeBadge = `<span class="audit-badge audit-badge-bathing"><i class="fas fa-star" style="color: #f59e0b;"></i> Bathing Role Change</span>`;
+                } else if (log.change_type === 'treatment_updated') {
+                    typeBadge = `<span class="audit-badge audit-badge-reschedule" style="background:#eff6ff; color:#1d4ed8; border-color:#bfdbfe;"><i class="fas fa-spa"></i> Treatment Updated</span>`;
+                } else if (log.change_type === 'medicine_updated') {
+                    typeBadge = `<span class="audit-badge audit-badge-reschedule" style="background:#f0fdf4; color:#15803d; border-color:#bbf7d0;"><i class="fas fa-pills"></i> Medicine Updated</span>`;
                 } else {
                     typeBadge = `<span class="audit-badge audit-badge-reschedule"><i class="fas fa-clock"></i> Reschedule</span>`;
                 }
@@ -934,12 +977,17 @@
                             <div style="font-size: 10.5px; color: #64748b; margin-top: 2px;">Group kept • Role reallocated</div>
                         </div>
                     `;
+                } else if (log.change_type === 'treatment_updated') {
+                    changeSummary = `<div style="font-size: 12px; color: #1d4ed8; font-weight: 600;">Treatment / Slot Updated</div>`;
+                } else if (log.change_type === 'medicine_updated') {
+                    const medPreview = (log.after_medicines && log.after_medicines.length > 0) ? log.after_medicines[0] : 'Prescription Updated';
+                    changeSummary = `<div style="font-size: 12px; color: #15803d; font-weight: 600;">${escapeHtml(medPreview)}</div>`;
                 } else {
                     changeSummary = `<div style="font-size: 12px; color: #475569;">Rescheduled to ${escapeHtml(log.time_slot_label || 'New Slot')}</div>`;
                 }
 
                 return `
-                    <tr data-log-id="${log.id}">
+                    <tr data-log-id="${escapeHtml(log.id)}">
                         <td style="white-space: nowrap; font-size: 12px; color: #64748b;">${escapeHtml(log.created_at)}</td>
                         <td>${typeBadge}</td>
                         <td style="white-space: nowrap;">
@@ -962,7 +1010,7 @@
                         </td>
                         <td style="font-size: 12px; color: #475569; white-space: nowrap;">${escapeHtml(log.changed_by_name || 'System')}</td>
                         <td style="text-align: center;">
-                            <button type="button" class="btn-view-detail" onclick="viewLogDetail(${log.id})">
+                            <button type="button" class="btn-view-detail" onclick="viewLogDetail('${escapeHtml(log.id)}')">
                                 <i class="fas fa-eye"></i> View
                             </button>
                         </td>
@@ -1009,36 +1057,59 @@
 
                     const beforeT = log.before_state?.therapists || [];
                     const afterT = log.after_state?.therapists || [];
+                    const beforeMeds = log.before_state?.medicines || [];
+                    const afterMeds = log.after_state?.medicines || [];
+                    const beforeTreat = log.before_state?.treatment || null;
+                    const afterTreat = log.after_state?.treatment || null;
 
-                    if (beforeT.length === 0) {
-                        beforeDiv.innerHTML = '<span style="color:#94a3b8; font-size:12px;">No recorded therapist data</span>';
+                    if (log.change_type === 'medicine_updated') {
+                        beforeDiv.innerHTML = beforeMeds.length
+                            ? beforeMeds.map(m => `<div class="therapist-chip-item">${escapeHtml(m)}</div>`).join('')
+                            : '<span style="color:#94a3b8; font-size:12px;">No prior medicines</span>';
+                        afterDiv.innerHTML = afterMeds.length
+                            ? afterMeds.map(m => `<div class="therapist-chip-item" style="border-color:#86efac; background:#f0fdf4;">${escapeHtml(m)}</div>`).join('')
+                            : '<span style="color:#94a3b8; font-size:12px;">No medicines</span>';
+                    } else if (log.change_type === 'treatment_updated' && (beforeTreat || afterTreat)) {
+                        const fmtTreat = (tr) => {
+                            if (!tr) return '<span style="color:#94a3b8; font-size:12px;">—</span>';
+                            return Object.entries(tr)
+                                .filter(([k, v]) => v !== null && v !== '' && v !== undefined)
+                                .map(([k, v]) => `<div style="font-size:12px; margin-bottom:3px;"><strong>${escapeHtml(k)}:</strong> ${escapeHtml(typeof v === 'object' ? JSON.stringify(v) : v)}</div>`)
+                                .join('') || '<span style="color:#94a3b8; font-size:12px;">—</span>';
+                        };
+                        beforeDiv.innerHTML = fmtTreat(beforeTreat);
+                        afterDiv.innerHTML = fmtTreat(afterTreat);
                     } else {
-                        beforeT.forEach(t => {
-                            const isReplaced = (t.code === log.replaced_therapist_code);
-                            beforeDiv.innerHTML += `
-                                <span class="therapist-chip-item ${isReplaced ? 'replaced-tag' : ''}">
-                                    ${t.is_bathing ? '<span class="bathing-star">★</span>' : ''}
-                                    ${escapeHtml(t.name)} [${escapeHtml(t.grade || 'General')}]
-                                    ${isReplaced ? '<span style="color:#b91c1c; font-size:10px; font-weight:700;">(Replaced)</span>' : ''}
-                                </span>
-                            `;
-                        });
-                    }
+                        if (beforeT.length === 0) {
+                            beforeDiv.innerHTML = '<span style="color:#94a3b8; font-size:12px;">No recorded therapist data</span>';
+                        } else {
+                            beforeT.forEach(t => {
+                                const isReplaced = (t.code === log.replaced_therapist_code);
+                                beforeDiv.innerHTML += `
+                                    <span class="therapist-chip-item ${isReplaced ? 'replaced-tag' : ''}">
+                                        ${t.is_bathing ? '<span class="bathing-star">★</span>' : ''}
+                                        ${escapeHtml(t.name)} [${escapeHtml(t.grade || 'General')}]
+                                        ${isReplaced ? '<span style="color:#b91c1c; font-size:10px; font-weight:700;">(Replaced)</span>' : ''}
+                                    </span>
+                                `;
+                            });
+                        }
 
-                    if (afterT.length === 0) {
-                        afterDiv.innerHTML = '<span style="color:#94a3b8; font-size:12px;">No recorded therapist data</span>';
-                    } else {
-                        afterT.forEach(t => {
-                            const isReplacement = (t.code === log.replacement_therapist_code);
-                            afterDiv.innerHTML += `
-                                <span class="therapist-chip-item" style="${isReplacement ? 'border-color:#86efac; background:#f0fdf4;' : ''}">
-                                    ${t.is_bathing ? '<span class="bathing-star">★</span>' : ''}
-                                    <strong style="${isReplacement ? 'color:#15803d;' : ''}">${escapeHtml(t.name)}</strong> [${escapeHtml(t.grade || 'General')}]
-                                    ${isReplacement ? '<span style="color:#15803d; font-size:10px; font-weight:700;">(New Replacement)</span>' : ''}
-                                    ${t.is_bathing ? '<span style="color:#b45309; font-size:10px; font-weight:700;">(Bathing)</span>' : ''}
-                                </span>
-                            `;
-                        });
+                        if (afterT.length === 0) {
+                            afterDiv.innerHTML = '<span style="color:#94a3b8; font-size:12px;">No recorded therapist data</span>';
+                        } else {
+                            afterT.forEach(t => {
+                                const isReplacement = (t.code === log.replacement_therapist_code);
+                                afterDiv.innerHTML += `
+                                    <span class="therapist-chip-item" style="${isReplacement ? 'border-color:#86efac; background:#f0fdf4;' : ''}">
+                                        ${t.is_bathing ? '<span class="bathing-star">★</span>' : ''}
+                                        <strong style="${isReplacement ? 'color:#15803d;' : ''}">${escapeHtml(t.name)}</strong> [${escapeHtml(t.grade || 'General')}]
+                                        ${isReplacement ? '<span style="color:#15803d; font-size:10px; font-weight:700;">(New Replacement)</span>' : ''}
+                                        ${t.is_bathing ? '<span style="color:#b45309; font-size:10px; font-weight:700;">(Bathing)</span>' : ''}
+                                    </span>
+                                `;
+                            });
+                        }
                     }
 
                     const replSec = document.getElementById('replacementHighlightSection');
