@@ -29,6 +29,9 @@ from allocation_engine.core.allocators.continuity_pass1 import (
     assign_continuity_therapists_pass1 as _assign_continuity_pass1_core,
 )
 from allocation_engine.scheduling.continuity_plan import build_continuity_plan_for_date
+from allocation_engine.scheduling.continuity_repair import (
+    repair_continuity_red_marks_for_date,
+)
 from allocation_engine.scheduling.visit_allocator import expand_therapies_for_visit
 
 
@@ -104,7 +107,9 @@ def bulk_allocate_for_date(target_date_str):
     # for the same patient, earlier-started therapies get continuity first.
     from collections import defaultdict
     by_patient = defaultdict(list)
+    initial_draft_booking_ids = []
     for b in draft_bookings_qs:
+        initial_draft_booking_ids.append(b.id)
         pat = getattr(b.allocation, 'patient', None)
         pid = getattr(pat, 'id', None)
         by_patient[pid].append(b)
@@ -747,7 +752,23 @@ def bulk_allocate_for_date(target_date_str):
     print(f"[CONTINUITY PASS2] ========== PASS 2 COMPLETE ==========")
     print(f"[CONTINUITY PASS2] - Processed {allocation_count} allocations")
     print(f"[CONTINUITY PASS2] - Processed {pass2_booking_count} bookings")
-    
+
+    # ============================================================
+    # PASS 3: POST-SCHEDULING CONTINUITY REPAIR
+    # Assign free & eligible continuity therapists to remove avoidable red marks
+    # ============================================================
+    continuity_repairs = 0
+    try:
+        priority_order_map = {alloc.id: idx for idx, alloc in enumerate(sorted_allocations)}
+        continuity_repairs = repair_continuity_red_marks_for_date(
+            target_date,
+            booking_ids=initial_draft_booking_ids,
+            priority_order_map=priority_order_map,
+        )
+        print(f"[CONTINUITY PASS3] Repaired {continuity_repairs} continuity assignment(s) for {target_date_str}")
+    except Exception as repair_err:
+        print(f"[CONTINUITY PASS3] Notice during continuity repair for {target_date_str}: {repair_err}")
+
     return {
         'success': True,
         'message': f'Bulk allocation completed for {target_date_str}',
@@ -755,5 +776,6 @@ def bulk_allocate_for_date(target_date_str):
         'total_processed': len(draft_allocations),
         'successful': successful_count,
         'failed': failed_count,
+        'continuity_repairs': continuity_repairs,
         'results': results
     }
