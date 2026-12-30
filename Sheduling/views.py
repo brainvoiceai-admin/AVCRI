@@ -1984,6 +1984,27 @@ def therapy_entry(request):
 
                 allocation.save()
 
+                try:
+                    new_snapshot = _therapy_allocation_snapshot(allocation)
+                    _slot_lbl = ''
+                    if allocation.timeslot:
+                        _slot_lbl = allocation.timeslot.slot_name or (
+                            allocation.timeslot.slot_time.strftime('%I:%M %p')
+                            if getattr(allocation.timeslot, 'slot_time', None) else ''
+                        )
+                    _log_treatment_audit_entry(
+                        allocation=allocation,
+                        user=request.user if getattr(request, 'user', None) and request.user.is_authenticated else None,
+                        schedule_date=allocation.from_date or timezone.localdate(),
+                        time_slot_label=_slot_lbl,
+                        room_number=getattr(allocation.room, 'room_no', '') or '',
+                        before_state={'treatment': old_snapshot},
+                        after_state={'treatment': new_snapshot},
+                        reason=str(payload.get('reason') or 'Treatment updated').strip(),
+                    )
+                except Exception as _ta_err:
+                    print(f"Error logging treatment_updated SchedulingAuditLog in update_therapy: {_ta_err}")
+
                 # dynamic re-scheduling if name/slot changed for FinalScheduleRun dates
                 try:
                     from .models import FinalScheduleRun
@@ -10623,6 +10644,277 @@ def emergency_replace_therapist_api(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+def _log_treatment_audit_entry(
+    allocation,
+    user=None,
+    schedule_date=None,
+    time_slot_label='',
+    room_number='',
+    before_state=None,
+    after_state=None,
+    reason='',
+    booking=None,
+):
+    """Record a treatment_updated entry in SchedulingAuditLog."""
+    if not allocation:
+        return None
+    try:
+        from .models import SchedulingAuditLog
+        patient = getattr(allocation, 'patient', None)
+        changed_by_name = ''
+        if user and getattr(user, 'is_authenticated', False):
+            changed_by_name = (user.get_full_name() or user.username or '').strip()
+        return SchedulingAuditLog.objects.create(
+            booking=booking,
+            allocation=allocation,
+            change_type='treatment_updated',
+            patient_name=(getattr(patient, 'pat_name', None) or '') if patient else '',
+            patient_reg_no=(getattr(patient, 'pat_reg_no', None) or '') if patient else '',
+            patient_room_no=(getattr(patient, 'pat_room_no', None) or '') if patient else '',
+            therapy_name=(getattr(allocation, 'therapy_name', None) or '')[:255],
+            therapy_code=(getattr(allocation, 'therapy_code', None) or '')[:50],
+            schedule_date=schedule_date or getattr(allocation, 'from_date', None) or timezone.localdate(),
+            time_slot_label=str(time_slot_label or '')[:100],
+            room_number=str(room_number or '')[:50],
+            before_state=before_state or {},
+            after_state=after_state or {},
+            reason=reason or 'Treatment updated',
+            changed_by=user if (user and getattr(user, 'is_authenticated', False)) else None,
+            changed_by_name=changed_by_name or 'System',
+        )
+    except Exception as exc:
+        print(f"Error creating SchedulingAuditLog (treatment_updated): {exc}")
+        return None
+
+
+def _summarize_prescription_items_groups(raw_groups):
+    """Extract clean medicine summary strings from PrescriptionChangeLog items_groups."""
+    if not raw_groups:
+        return []
+    groups = raw_groups
+    if isinstance(groups, str):
+        try:
+            groups = json.loads(groups)
+        except Exception:
+            groups = []
+    if isinstance(groups, dict):
+        groups = [groups]
+    if not isinstance(groups, list):
+        return []
+
+    summaries = []
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        dosage = str(grp.get('dosage') or '').strip()
+        timing = str(grp.get('time') or grp.get('timing') or '').strip()
+        usage = str(grp.get('usage') or '').strip()
+        items = grp.get('items') or []
+        item_names = [
+            str(it.get('item_name') or it.get('name') or it.get('item_code') or '').strip()
+            for it in items
+            if isinstance(it, dict) and (it.get('item_name') or it.get('name') or it.get('item_code'))
+        ]
+        if item_names:
+            meta = ', '.join(x for x in (dosage, timing, usage) if x)
+            label = ', '.join(item_names)
+            summaries.append(f"{label} ({meta})" if meta else label)
+    return summaries
+
+
+def _serialize_prescription_change_log(rx_log, include_states=False):
+    """Normalize a PrescriptionChangeLog record into the SchedulingAuditLog API shape."""
+    patient = getattr(rx_log, 'patient', None)
+    before_vals = rx_log.before_values if isinstance(rx_log.before_values, dict) else {}
+    after_vals = rx_log.after_values if isinstance(rx_log.after_values, dict) else {}
+
+    before_meds = _summarize_prescription_items_groups(before_vals.get('items_groups'))
+    after_meds = _summarize_prescription_items_groups(after_vals.get('items_groups'))
+    rx_name = (
+        after_vals.get('prescription_name')
+        or before_vals.get('prescription_name')
+        or (after_meds[0] if after_meds else (before_meds[0] if before_meds else 'Medicine Prescription'))
+    )
+    changed_by = getattr(rx_log, 'changed_by', None)
+    changed_by_name = (changed_by.get_full_name() or changed_by.username) if changed_by else 'System'
+    created_local = timezone.localtime(rx_log.timestamp) if timezone.is_aware(rx_log.timestamp) else rx_log.timestamp
+
+    item = {
+        'id': f"rx:{rx_log.id}",
+        'change_type': 'medicine_updated',
+        'change_type_display': 'Medicine Updated',
+        'patient_name': (getattr(patient, 'pat_name', None) or '') if patient else '',
+        'patient_reg_no': (getattr(patient, 'pat_reg_no', None) or '') if patient else '',
+        'patient_room_no': (getattr(patient, 'pat_room_no', None) or '') if patient else '',
+        'therapy_name': str(rx_name),
+        'therapy_code': '',
+        'schedule_date': rx_log.prescription_date.strftime('%d/%m/%Y') if rx_log.prescription_date else '',
+        'schedule_date_iso': rx_log.prescription_date.isoformat() if rx_log.prescription_date else '',
+        'time_slot_label': f"Action: {rx_log.get_action_display()}",
+        'room_number': '',
+        'replaced_therapist_code': '',
+        'replaced_therapist_name': '',
+        'replacement_therapist_code': '',
+        'replacement_therapist_name': '',
+        'designated_bathing_therapist_code': '',
+        'designated_bathing_therapist_name': '',
+        'reason': rx_log.description or f"Prescription {rx_log.get_action_display()}",
+        'changed_by_name': changed_by_name,
+        'created_at': created_local.strftime('%d/%m/%Y %I:%M %p'),
+        '_sort_dt': rx_log.timestamp,
+        'before_medicines': before_meds,
+        'after_medicines': after_meds,
+    }
+    if include_states:
+        item['before_state'] = {'medicines': before_meds, 'raw': before_vals}
+        item['after_state'] = {'medicines': after_meds, 'raw': after_vals}
+    return item
+
+
+def _serialize_scheduling_audit_log(log, include_states=False):
+    """Serialize a SchedulingAuditLog instance into the unified audit log dict."""
+    created_local = timezone.localtime(log.created_at) if timezone.is_aware(log.created_at) else log.created_at
+    changed_by_name = log.changed_by_name or (
+        (log.changed_by.get_full_name() or log.changed_by.username) if log.changed_by else 'System'
+    )
+    item = {
+        'id': log.id,
+        'change_type': log.change_type,
+        'change_type_display': log.get_change_type_display(),
+        'patient_name': log.patient_name,
+        'patient_reg_no': log.patient_reg_no,
+        'patient_room_no': log.patient_room_no,
+        'therapy_name': log.therapy_name,
+        'therapy_code': log.therapy_code,
+        'schedule_date': log.schedule_date.strftime('%d/%m/%Y') if log.schedule_date else '',
+        'schedule_date_iso': log.schedule_date.isoformat() if log.schedule_date else '',
+        'time_slot_label': log.time_slot_label,
+        'room_number': log.room_number,
+        'replaced_therapist_code': log.replaced_therapist_code,
+        'replaced_therapist_name': log.replaced_therapist_name,
+        'replacement_therapist_code': log.replacement_therapist_code,
+        'replacement_therapist_name': log.replacement_therapist_name,
+        'designated_bathing_therapist_code': log.designated_bathing_therapist_code,
+        'designated_bathing_therapist_name': log.designated_bathing_therapist_name,
+        'reason': log.reason,
+        'changed_by_name': changed_by_name,
+        'created_at': created_local.strftime('%d/%m/%Y %I:%M %p'),
+        '_sort_dt': log.created_at,
+    }
+    if include_states:
+        item['replaced_therapist_grade'] = log.replaced_therapist_grade
+        item['replaced_therapist_was_bathing'] = log.replaced_therapist_was_bathing
+        item['replacement_therapist_grade'] = log.replacement_therapist_grade
+        item['replacement_therapist_is_bathing'] = log.replacement_therapist_is_bathing
+        item['before_state'] = log.before_state
+        item['after_state'] = log.after_state
+    return item
+
+
+def _query_unified_audit_logs(request, date_filter='', change_type='all', patient_query='', therapist_query='', limit=150):
+    """
+    Query SchedulingAuditLog + PrescriptionChangeLog, scoped strictly to the
+    logged-in doctor's own patients when the user is a doctor.
+    """
+    from collections import Counter
+    from django.db.models import Q
+    from .models import SchedulingAuditLog, PrescriptionChangeLog
+    from .hospital_doctor_lookup import get_scoped_doctor_patient_reg_nos, chunked_q_pat_reg_in
+
+    scoped_regs = get_scoped_doctor_patient_reg_nos(request.user)
+    today = timezone.localdate()
+    parsed_date = parse_date(date_filter) if date_filter else None
+
+    audit_base = SchedulingAuditLog.objects.select_related('changed_by').all()
+    rx_base = PrescriptionChangeLog.objects.select_related('patient', 'changed_by').filter(
+        action__in=['create', 'update', 'delete']
+    )
+
+    if scoped_regs is not None:
+        audit_base = audit_base.filter(chunked_q_pat_reg_in(scoped_regs, 'patient_reg_no'))
+        rx_base = rx_base.filter(chunked_q_pat_reg_in(scoped_regs, 'patient__pat_reg_no'))
+
+    date_counter = Counter()
+    for d in audit_base.values_list('schedule_date', flat=True):
+        if d:
+            date_counter[d] += 1
+    for d in rx_base.values_list('prescription_date', flat=True):
+        if d:
+            date_counter[d] += 1
+
+    changes_by_date = [
+        {
+            'date_str': d.isoformat(),
+            'formatted_date': d.strftime('%d %b %Y'),
+            'day_name': d.strftime('%a'),
+            'count': cnt,
+            'is_today': (d == today),
+            'is_selected': (date_filter == d.isoformat()),
+        }
+        for d, cnt in sorted(date_counter.items(), key=lambda x: x[0], reverse=True)
+    ]
+
+    audit_total = audit_base.count()
+    rx_total = rx_base.count()
+    stats = {
+        'total_changes': audit_total + rx_total,
+        'today_changes': audit_base.filter(schedule_date=today).count() + rx_base.filter(prescription_date=today).count(),
+        'emergency_replacements_count': audit_base.filter(change_type='emergency_replacement').count(),
+        'bathing_reassignments_count': audit_base.filter(change_type='bathing_reassignment').count(),
+        'reschedules_count': audit_base.filter(change_type='reschedule').count(),
+        'treatment_updated_count': audit_base.filter(change_type='treatment_updated').count(),
+        'medicine_updated_count': rx_total + audit_base.filter(change_type='medicine_updated').count(),
+    }
+
+    audit_qs = audit_base.order_by('-created_at')
+    rx_qs = rx_base.order_by('-timestamp')
+
+    if parsed_date:
+        audit_qs = audit_qs.filter(schedule_date=parsed_date)
+        rx_qs = rx_qs.filter(prescription_date=parsed_date)
+
+    if patient_query:
+        pq = patient_query.lower()
+        audit_qs = audit_qs.filter(Q(patient_name__icontains=pq) | Q(patient_reg_no__icontains=pq))
+        rx_qs = rx_qs.filter(Q(patient__pat_name__icontains=pq) | Q(patient__pat_reg_no__icontains=pq))
+
+    if therapist_query:
+        tq = therapist_query.lower()
+        audit_qs = audit_qs.filter(
+            Q(replaced_therapist_code__icontains=tq)
+            | Q(replaced_therapist_name__icontains=tq)
+            | Q(replacement_therapist_code__icontains=tq)
+            | Q(replacement_therapist_name__icontains=tq)
+            | Q(designated_bathing_therapist_code__icontains=tq)
+            | Q(designated_bathing_therapist_name__icontains=tq)
+        )
+        rx_qs = rx_qs.none()
+
+    include_audit = True
+    include_rx = True
+    if change_type and change_type != 'all':
+        if change_type == 'medicine_updated':
+            audit_qs = audit_qs.filter(change_type='medicine_updated')
+        else:
+            include_rx = False
+            audit_qs = audit_qs.filter(change_type=change_type)
+
+    combined = []
+    if include_audit:
+        for log in audit_qs[:limit]:
+            combined.append(_serialize_scheduling_audit_log(log))
+    if include_rx:
+        for rx_log in rx_qs[:limit]:
+            combined.append(_serialize_prescription_change_log(rx_log))
+
+    combined.sort(key=lambda x: x['_sort_dt'], reverse=True)
+    combined = combined[:limit]
+    for item in combined:
+        item.pop('_sort_dt', None)
+
+    return combined, changes_by_date, stats, (scoped_regs is not None)
+
+
 @login_required
 @module_access_required(
     ('scheduling_audit_logs', 'therapy_scheduling'),
@@ -10630,60 +10922,17 @@ def emergency_replace_therapist_api(request):
 )
 def scheduling_audit_logs_view(request):
     """
-    Dedicated Page for all Scheduling Audit Logs.
-    Displays:
-      - Full details of what changes were made in scheduling (before/after states, therapists, rooms, slots)
-      - Mandatory reasons provided
-      - View details modal option
-      - Date filter
-      - Specific count of how many changes were made on each date
+    Dedicated Page for all Scheduling Audit Logs (including Treatment & Medicine Updates).
+    For doctor users, strictly scoped to their own patients.
     """
-    from .models import SchedulingAuditLog
-    from django.db.models import Count
-
-    today = timezone.localdate()
     date_filter = request.GET.get('date', '').strip()
+    selected_date_obj = parse_date(date_filter) if date_filter else None
 
-    # Query all logs
-    logs_qs = SchedulingAuditLog.objects.all().order_by('-created_at')
-
-    # Date breakdown: how many changes made in each date
-    date_counts_qs = (
-        SchedulingAuditLog.objects
-        .values('schedule_date')
-        .annotate(count=Count('id'))
-        .order_by('-schedule_date')
+    logs_data, changes_by_date, stats, is_doctor_scoped = _query_unified_audit_logs(
+        request,
+        date_filter=date_filter,
+        limit=200,
     )
-
-    changes_by_date = []
-    for item in date_counts_qs:
-        d = item['schedule_date']
-        if d:
-            changes_by_date.append({
-                'date_str': d.isoformat(),
-                'formatted_date': d.strftime('%d %b %Y'),
-                'day_name': d.strftime('%a'),
-                'count': item['count'],
-                'is_today': (d == today),
-                'is_selected': (date_filter == d.isoformat()),
-            })
-
-    # Summary statistics
-    total_changes = SchedulingAuditLog.objects.count()
-    today_changes = SchedulingAuditLog.objects.filter(schedule_date=today).count()
-    emergency_replacements_count = SchedulingAuditLog.objects.filter(change_type='emergency_replacement').count()
-    bathing_reassignments_count = SchedulingAuditLog.objects.filter(change_type='bathing_reassignment').count()
-    reschedules_count = SchedulingAuditLog.objects.filter(change_type='reschedule').count()
-
-    # Apply date filter if provided
-    selected_date_obj = None
-    if date_filter:
-        try:
-            selected_date_obj = parse_date(date_filter)
-            if selected_date_obj:
-                logs_qs = logs_qs.filter(schedule_date=selected_date_obj)
-        except Exception:
-            pass
 
     can_access_scheduling = (
         getattr(request.user, 'role', None) == 'super_admin'
@@ -10694,18 +10943,19 @@ def scheduling_audit_logs_view(request):
     )
 
     context = {
-        'audit_logs': logs_qs[:200],  # Show recent 200 initially
+        'audit_logs': logs_data,
         'date_filter': date_filter,
         'selected_date_formatted': selected_date_obj.strftime('%d %b %Y') if selected_date_obj else '',
         'changes_by_date': changes_by_date,
         'can_access_scheduling': can_access_scheduling,
-        'stats': {
-            'total_changes': total_changes,
-            'today_changes': today_changes,
-            'emergency_replacements_count': emergency_replacements_count,
-            'bathing_reassignments_count': bathing_reassignments_count,
-            'reschedules_count': reschedules_count,
-        }
+        'is_doctor_scoped': is_doctor_scoped,
+        'stats': stats,
+        'total_changes': stats['total_changes'],
+        'emergency_count': stats['emergency_replacements_count'],
+        'reschedule_count': stats['reschedules_count'],
+        'today_count': stats['today_changes'],
+        'treatment_updated_count': stats['treatment_updated_count'],
+        'medicine_updated_count': stats['medicine_updated_count'],
     }
     return render(request, 'dashboards/scheduling/scheduling_audit_logs.html', context)
 
@@ -10718,138 +10968,69 @@ def scheduling_audit_logs_view(request):
 def scheduling_audit_logs_data_api(request):
     """
     JSON API for dynamic search, filter, and detailed view of Scheduling Audit Logs.
-    Query params:
-      - date: YYYY-MM-DD
-      - change_type: emergency_replacement / reschedule / all
-      - patient: string (name or reg no)
-      - therapist: string (code or name)
-      - log_id: (optional, to fetch a single record for full details modal)
+    For doctor users, strictly scoped to their own patients.
     """
     if request.method != 'GET':
         return JsonResponse({'error': 'GET method required'}, status=405)
 
     try:
-        from .models import SchedulingAuditLog
-        from django.db.models import Count, Q
+        from .models import SchedulingAuditLog, PrescriptionChangeLog
+        from .hospital_doctor_lookup import get_scoped_doctor_patient_reg_nos
+
+        scoped_regs = get_scoped_doctor_patient_reg_nos(request.user)
 
         log_id = request.GET.get('log_id')
         if log_id:
+            log_id_str = str(log_id).strip()
+            if log_id_str.startswith('rx:'):
+                try:
+                    rx_pk = int(log_id_str.split(':', 1)[1])
+                    rx_log = PrescriptionChangeLog.objects.select_related('patient', 'changed_by').get(id=rx_pk)
+                except (ValueError, PrescriptionChangeLog.DoesNotExist):
+                    return JsonResponse({'error': 'Audit log record not found'}, status=404)
+
+                pat_reg = (getattr(getattr(rx_log, 'patient', None), 'pat_reg_no', None) or '').strip()
+                if scoped_regs is not None and pat_reg not in scoped_regs:
+                    return JsonResponse({'error': 'Access denied for this patient record'}, status=403)
+
+                serialized = _serialize_prescription_change_log(rx_log, include_states=True)
+                serialized.pop('_sort_dt', None)
+                return JsonResponse({'success': True, 'log': serialized})
+
             try:
-                log = SchedulingAuditLog.objects.select_related('changed_by').get(id=log_id)
-                return JsonResponse({
-                    'success': True,
-                    'log': {
-                        'id': log.id,
-                        'change_type': log.change_type,
-                        'change_type_display': log.get_change_type_display(),
-                        'patient_name': log.patient_name,
-                        'patient_reg_no': log.patient_reg_no,
-                        'patient_room_no': log.patient_room_no,
-                        'therapy_name': log.therapy_name,
-                        'therapy_code': log.therapy_code,
-                        'schedule_date': log.schedule_date.strftime('%d/%m/%Y'),
-                        'time_slot_label': log.time_slot_label,
-                        'room_number': log.room_number,
-                        'replaced_therapist_code': log.replaced_therapist_code,
-                        'replaced_therapist_name': log.replaced_therapist_name,
-                        'replaced_therapist_grade': log.replaced_therapist_grade,
-                        'replaced_therapist_was_bathing': log.replaced_therapist_was_bathing,
-                        'replacement_therapist_code': log.replacement_therapist_code,
-                        'replacement_therapist_name': log.replacement_therapist_name,
-                        'replacement_therapist_grade': log.replacement_therapist_grade,
-                        'replacement_therapist_is_bathing': log.replacement_therapist_is_bathing,
-                        'designated_bathing_therapist_code': log.designated_bathing_therapist_code,
-                        'designated_bathing_therapist_name': log.designated_bathing_therapist_name,
-                        'before_state': log.before_state,
-                        'after_state': log.after_state,
-                        'reason': log.reason,
-                        'changed_by_name': log.changed_by_name or (log.changed_by.get_full_name() if log.changed_by else 'System'),
-                        'created_at': log.created_at.strftime('%d/%m/%Y %I:%M %p'),
-                    }
-                })
-            except SchedulingAuditLog.DoesNotExist:
+                num_id = int(log_id_str.split(':', 1)[1]) if log_id_str.startswith('audit:') else int(log_id_str)
+                log = SchedulingAuditLog.objects.select_related('changed_by').get(id=num_id)
+            except (ValueError, SchedulingAuditLog.DoesNotExist):
                 return JsonResponse({'error': 'Audit log record not found'}, status=404)
+
+            if scoped_regs is not None and (log.patient_reg_no or '').strip() not in scoped_regs:
+                return JsonResponse({'error': 'Access denied for this patient record'}, status=403)
+
+            serialized = _serialize_scheduling_audit_log(log, include_states=True)
+            serialized.pop('_sort_dt', None)
+            return JsonResponse({'success': True, 'log': serialized})
 
         date_filter = request.GET.get('date', '').strip()
         change_type = request.GET.get('change_type', '').strip()
-        patient_query = request.GET.get('patient', '').strip().lower()
-        therapist_query = request.GET.get('therapist', '').strip().lower()
+        patient_query = request.GET.get('patient', '').strip()
+        therapist_query = request.GET.get('therapist', '').strip()
 
-        qs = SchedulingAuditLog.objects.all().order_by('-created_at')
-
-        if date_filter:
-            try:
-                parsed_d = parse_date(date_filter)
-                if parsed_d:
-                    qs = qs.filter(schedule_date=parsed_d)
-            except Exception:
-                pass
-
-        if change_type and change_type != 'all':
-            qs = qs.filter(change_type=change_type)
-
-        if patient_query:
-            qs = qs.filter(Q(patient_name__icontains=patient_query) | Q(patient_reg_no__icontains=patient_query))
-
-        if therapist_query:
-            qs = qs.filter(
-                Q(replaced_therapist_code__icontains=therapist_query) |
-                Q(replaced_therapist_name__icontains=therapist_query) |
-                Q(replacement_therapist_code__icontains=therapist_query) |
-                Q(replacement_therapist_name__icontains=therapist_query) |
-                Q(designated_bathing_therapist_code__icontains=therapist_query) |
-                Q(designated_bathing_therapist_name__icontains=therapist_query)
-            )
-
-        logs_data = []
-        for log in qs[:150]:
-            logs_data.append({
-                'id': log.id,
-                'change_type': log.change_type,
-                'change_type_display': log.get_change_type_display(),
-                'patient_name': log.patient_name,
-                'patient_reg_no': log.patient_reg_no,
-                'patient_room_no': log.patient_room_no,
-                'therapy_name': log.therapy_name,
-                'schedule_date': log.schedule_date.strftime('%d/%m/%Y'),
-                'time_slot_label': log.time_slot_label,
-                'room_number': log.room_number,
-                'replaced_therapist_code': log.replaced_therapist_code,
-                'replaced_therapist_name': log.replaced_therapist_name,
-                'replacement_therapist_code': log.replacement_therapist_code,
-                'replacement_therapist_name': log.replacement_therapist_name,
-                'designated_bathing_therapist_code': log.designated_bathing_therapist_code,
-                'designated_bathing_therapist_name': log.designated_bathing_therapist_name,
-                'reason': log.reason,
-                'changed_by_name': log.changed_by_name,
-                'created_at': log.created_at.strftime('%d/%m/%Y %I:%M %p'),
-            })
-
-        # Calculate counts per date
-        today = timezone.localdate()
-        date_counts_qs = (
-            SchedulingAuditLog.objects
-            .values('schedule_date')
-            .annotate(count=Count('id'))
-            .order_by('-schedule_date')
+        logs_data, changes_by_date, stats, is_doctor_scoped = _query_unified_audit_logs(
+            request,
+            date_filter=date_filter,
+            change_type=change_type,
+            patient_query=patient_query,
+            therapist_query=therapist_query,
+            limit=150,
         )
-        changes_by_date = [
-            {
-                'date_str': item['schedule_date'].isoformat(),
-                'formatted_date': item['schedule_date'].strftime('%d %b %Y'),
-                'day_name': item['schedule_date'].strftime('%a'),
-                'count': item['count'],
-                'is_today': (item['schedule_date'] == today),
-                'is_selected': (date_filter == item['schedule_date'].isoformat())
-            }
-            for item in date_counts_qs if item['schedule_date']
-        ]
 
         return JsonResponse({
             'success': True,
             'total_found': len(logs_data),
             'logs': logs_data,
             'changes_by_date': changes_by_date,
+            'stats': stats,
+            'is_doctor_scoped': is_doctor_scoped,
         })
 
     except Exception as e:
@@ -12223,6 +12404,17 @@ def draft_update_slot_api(request):
                     },
                     request=request,
                 )
+                _log_treatment_audit_entry(
+                    allocation=alloc,
+                    user=request.user if request.user.is_authenticated else None,
+                    schedule_date=booking.date,
+                    time_slot_label=new_slot_label,
+                    room_number='',
+                    before_state={'treatment': {'slot': old_slot_label, 'apply_to': apply_to}},
+                    after_state={'treatment': {'slot': new_slot_label, 'apply_to': apply_to, 'updated_bookings': updated_count}},
+                    reason=f"Draft slot changed from {old_slot_label} to {new_slot_label}",
+                    booking=booking,
+                )
 
         return JsonResponse({
             'success': True,
@@ -12322,6 +12514,17 @@ def draft_cancel_booking_api(request):
                     description=f"Draft therapy '{alloc.therapy_name}' cancelled ({cancelled_count} booking(s)) for patient {pat_reg}: {reason}",
                     additional_data={'booking_ids': target_ids, 'dates': cancelled_dates, 'scope': scope},
                     request=request,
+                )
+                _log_treatment_audit_entry(
+                    allocation=alloc,
+                    user=request.user if request.user.is_authenticated else None,
+                    schedule_date=booking.date,
+                    time_slot_label=getattr(getattr(booking, 'timeslot', None), 'slot_name', '') or '',
+                    room_number='',
+                    before_state={'treatment': {'therapy_name': alloc.therapy_name, 'status': 'draft', 'dates': cancelled_dates}},
+                    after_state={'treatment': {'therapy_name': alloc.therapy_name, 'status': 'cancelled', 'cancelled_count': cancelled_count}},
+                    reason=reason,
+                    booking=booking,
                 )
 
                 try:

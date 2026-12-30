@@ -89,6 +89,37 @@ def get_doctor_codes_for_user(user):
     return [c for c in codes if c]
 
 
+def get_scoped_doctor_patient_reg_nos(user):
+    """
+    If `user` is a doctor (and not admin/super_admin), return a sorted list of
+    patient registration numbers belonging to that doctor (from both local DB
+    and hospital SQL DB).
+    Returns `None` when the user should not be doctor-scoped (e.g. admin,
+    super_admin, scheduling_staff).
+    """
+    if not user or not getattr(user, 'is_authenticated', False):
+        return []
+
+    role = (getattr(user, 'role', '') or '').strip().lower()
+    if getattr(user, 'is_superuser', False) or role in ('super_admin', 'admin'):
+        return None
+
+    has_doc_profile = getattr(user, 'doctor_profile', None) is not None
+    if role not in ('doctor', 'doctor_admin') and not has_doc_profile:
+        return None
+
+    reg_nos = set(local_patient_reg_nos_for_doctor_user(user))
+    doc_profile = getattr(user, 'doctor_profile', None)
+    doc_id = (getattr(doc_profile, 'doctor_id', None) or '').strip() if doc_profile else ''
+    if doc_id:
+        try:
+            reg_nos.update(pat_reg_nos_for_hospital_doctor(doc_id))
+        except Exception:
+            pass
+
+    return sorted(reg_nos)
+
+
 def local_patient_reg_nos_for_doctor_user(user):
     """
     Return patient registration numbers locally linked to this doctor user via

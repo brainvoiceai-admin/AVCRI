@@ -845,6 +845,8 @@ class SchedulingAuditLog(models.Model):
         ('bathing_reassignment', 'Bathing Therapist Change'),
         ('reschedule', 'Reschedule'),
         ('allocation_change', 'Allocation Change'),
+        ('treatment_updated', 'Treatment Updated'),
+        ('medicine_updated', 'Medicine Updated'),
     ]
 
     booking = models.ForeignKey(Booking, null=True, blank=True, on_delete=models.SET_NULL, related_name='scheduling_audit_logs')
