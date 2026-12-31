@@ -15,6 +15,7 @@ so the script can import your models and write to the DB.
 import os
 import sys
 import json
+import time
 import argparse
 import requests
 from datetime import date, datetime
@@ -115,6 +116,61 @@ def _parse_date_safe(val):
                     continue
     return None
 
+def _log_external_api_audit(
+    *,
+    service: str,
+    endpoint: str,
+    target_date: str,
+    status: str,
+    http_status: int | None = None,
+    duration_ms: int | None = None,
+    rows_fetched: int = 0,
+    pages: int = 0,
+    error_message: str | None = None,
+    response_snippet: str | None = None,
+):
+    """Record an external API call outcome in authentication.models.AuditLog (fail-open)."""
+    try:
+        from django.conf import settings
+        if not settings.configured:
+            return
+        from authentication.models import AuditLog
+
+        if status == "success":
+            desc = (
+                f"{service} Leave Application sync for {target_date}: "
+                f"HTTP {http_status or 200}, {rows_fetched} row(s) in {pages} page(s)"
+            )
+        else:
+            desc = f"{service} Leave Application sync for {target_date} FAILED: {error_message or 'Unknown error'}"
+
+        if duration_ms is not None:
+            desc = f"{desc} ({duration_ms} ms)"
+
+        AuditLog.objects.create(
+            user=None,
+            action="external_api",
+            description=desc,
+            status=status,
+            object_type=f"{service}_API",
+            object_id=str(http_status) if http_status is not None else str(target_date),
+            additional_data={
+                "service": service,
+                "endpoint": endpoint,
+                "target_date": target_date,
+                "http_status": http_status,
+                "duration_ms": duration_ms,
+                "rows_fetched": rows_fetched,
+                "pages": pages,
+                "error": error_message,
+                "response_snippet": response_snippet,
+            },
+        )
+    except Exception:
+        # Never break HRMS leave sync if audit logging fails or Django is not initialized
+        pass
+
+
 def fetch_leaves_for_date(target_date: str, test_token: str | None = None) -> list:
     filters = [
         ["workflow_state", "=", "Approved"],
@@ -143,6 +199,9 @@ def fetch_leaves_for_date(target_date: str, test_token: str | None = None) -> li
     limit_start = 0
     all_rows = []
     seen_names = set()
+    pages = 0
+    last_http_status = None
+    started_at = time.monotonic()
 
     while True:
         params = {
@@ -153,23 +212,50 @@ def fetch_leaves_for_date(target_date: str, test_token: str | None = None) -> li
         }
         try:
             resp = requests.get(url, params=params, headers=headers, timeout=20)
+            last_http_status = getattr(resp, "status_code", None)
             resp.raise_for_status()
         except requests.exceptions.RequestException as e:
             print("HTTP request failed:", e)
-            # Try to print response content if available
+            err_status = getattr(getattr(e, "response", None), "status_code", None) or last_http_status
+            resp_snippet = None
             if hasattr(e, "response") and e.response is not None:
                 try:
+                    resp_snippet = e.response.text[:500]
                     print("Response text:", e.response.text[:2000])
                 except Exception:
                     pass
+            _log_external_api_audit(
+                service="HRMS",
+                endpoint=url,
+                target_date=target_date,
+                status="failed",
+                http_status=err_status,
+                duration_ms=int((time.monotonic() - started_at) * 1000),
+                rows_fetched=len(all_rows),
+                pages=pages,
+                error_message=str(e),
+                response_snippet=resp_snippet,
+            )
             return all_rows
 
         try:
             j = resp.json()
-        except ValueError:
+        except ValueError as e:
             print("Response not JSON.")
+            _log_external_api_audit(
+                service="HRMS",
+                endpoint=url,
+                target_date=target_date,
+                status="failed",
+                http_status=last_http_status,
+                duration_ms=int((time.monotonic() - started_at) * 1000),
+                rows_fetched=len(all_rows),
+                pages=pages,
+                error_message=f"Invalid JSON response: {e}",
+            )
             return all_rows
 
+        pages += 1
         data = j.get("data")
         if data is None and isinstance(j, list):
             data = j
@@ -188,6 +274,16 @@ def fetch_leaves_for_date(target_date: str, test_token: str | None = None) -> li
             break
         limit_start += page_size
 
+    _log_external_api_audit(
+        service="HRMS",
+        endpoint=url,
+        target_date=target_date,
+        status="success",
+        http_status=last_http_status or 200,
+        duration_ms=int((time.monotonic() - started_at) * 1000),
+        rows_fetched=len(all_rows),
+        pages=pages,
+    )
     return all_rows
 
 # --- DB upsert helpers (only active if DJANGO_AVAILABLE True) ---

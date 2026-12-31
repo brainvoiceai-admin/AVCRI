@@ -246,6 +246,8 @@ class AuditLog(models.Model):
         # Scheduling actions (final schedule runs)
         ('final_sched_th', 'Final Schedule (Therapy)'),
         ('final_sched_rx', 'Final Schedule (Prescription)'),
+        # External API calls
+        ('external_api', 'External API Call'),
     ]
     
     STATUS_CHOICES = [

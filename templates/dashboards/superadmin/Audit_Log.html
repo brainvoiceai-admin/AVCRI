@@ -238,6 +238,15 @@
                               Therapy: {{ log.additional_data.therapy_name }}<br>
                               Remaining Items: {{ log.additional_data.remaining_items_count }}
                             </small>
+                          {% elif log.action == 'external_api' %}
+                            <br><small class="{% if log.status == 'failed' %}text-danger{% else %}text-info{% endif %}">
+                              Date: {{ log.additional_data.target_date }}<br>
+                              Rows: {{ log.additional_data.rows_fetched }} ({{ log.additional_data.pages }} page(s))<br>
+                              Duration: {{ log.additional_data.duration_ms }} ms
+                              {% if log.additional_data.error %}
+                                <br>Error: {{ log.additional_data.error|truncatechars:60 }}
+                              {% endif %}
+                            </small>
                           {% endif %}
                         {% endif %}
                       {% else %}
