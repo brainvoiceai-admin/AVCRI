@@ -396,6 +396,8 @@ def continuity_matrix_api(request):
                 digits = ''.join(ch for ch in p_reg_clean if ch.isdigit())
                 if digits:
                     therapist_patient_dates[(b.therapist_id, digits)].add(b.date)
+            if p_id_val:
+                therapist_patient_dates[(b.therapist_id, f"pid:{p_id_val}")].add(b.date)
 
             v_key = b.visit_id if b.visit_id is not None else f"no_visit_{b.patient_id}_{b.therapy_name}"
             therapist_slot_assignments[b.date][b.time_slot_id][b.therapist_id].append({
@@ -586,6 +588,61 @@ def continuity_matrix_api(request):
 
             return (False, '', '', '', '')
 
+        # Helper to check if a therapist treated a patient on any valid session before target_date
+        # (checks in-range therapist_patient_dates first, then historical bookings < from_date)
+        prior_history_cache = {}
+
+        def _has_prior_patient_session(therapist_id, booking_info, target_date):
+            raw_reg = booking_info.get('patient_reg_no') or ''
+            reg_clean = normalize_patient_reg_no(raw_reg)
+            digits = ''.join(ch for ch in reg_clean if ch.isdigit()) if reg_clean else ''
+            pat_id = booking_info.get('patient_id')
+
+            lookup_keys = []
+            if reg_clean:
+                lookup_keys.append(reg_clean)
+            if digits and digits != reg_clean:
+                lookup_keys.append(digits)
+            if pat_id:
+                lookup_keys.append(f"pid:{pat_id}")
+
+            for key in lookup_keys:
+                if any(d < target_date for d in therapist_patient_dates.get((therapist_id, key), set())):
+                    return True
+
+            cache_key = (therapist_id, pat_id or '', reg_clean)
+            if cache_key in prior_history_cache:
+                return prior_history_cache[cache_key]
+
+            patient_filter = Q()
+            if pat_id:
+                patient_filter |= Q(visit__patient_id=pat_id) | Q(patient_id=pat_id)
+            if reg_clean:
+                patient_filter |= Q(visit__patient__pat_reg_no__iexact=reg_clean)
+            if digits and digits != reg_clean:
+                patient_filter |= Q(visit__patient__pat_reg_no__iexact=digits)
+
+            if not patient_filter:
+                prior_history_cache[cache_key] = False
+                return False
+
+            prior_exists = TherapistBooking.objects.filter(
+                therapist_id=therapist_id,
+                date__lt=from_date,
+            ).filter(
+                patient_filter
+            ).exclude(
+                status__icontains='fail'
+            ).annotate(
+                has_valid_assignment=Exists(valid_assignments_subquery)
+            ).filter(
+                Q(has_valid_assignment=True) |
+                (Q(visit_id__isnull=True) & ~Q(status__icontains='cancel'))
+            ).exists()
+
+            prior_history_cache[cache_key] = prior_exists
+            return prior_exists
+
         # 4. Schedule Map Construction
         patient_info = {}
         schedule_map = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: {'therapists': {}, 'slot_key': ''}))))
@@ -742,10 +799,7 @@ def continuity_matrix_api(request):
                                     visit_id=visit_key,
                                     date__lt=date_obj
                                 ).exclude(status__icontains='cancel').exclude(status__icontains='fail')
-                                if curr_time_slot_id:
-                                    first_booking = base_query.filter(time_slot_id=curr_time_slot_id).order_by('date', 'id').first()
-                                if not first_booking:
-                                    first_booking = base_query.order_by('date', 'id').first()
+                                first_booking = base_query.order_by('date', 'id').first()
                             else:
                                 base_query = TherapistBooking.objects.filter(
                                     therapy_name=t_name,
@@ -755,10 +809,7 @@ def continuity_matrix_api(request):
                                     base_query = base_query.filter(patient_id=raw_patient_id)
                                 else:
                                     base_query = base_query.filter(visit__patient__id=pat_key)
-                                if curr_time_slot_id:
-                                    first_booking = base_query.filter(time_slot_id=curr_time_slot_id).order_by('date', 'id').first()
-                                if not first_booking:
-                                    first_booking = base_query.order_by('date', 'id').first()
+                                first_booking = base_query.order_by('date', 'id').first()
 
                             if first_booking:
                                 valid_assignments_sub_prev = BookingAssignment.objects.filter(
@@ -1036,10 +1087,15 @@ def continuity_matrix_api(request):
                                             'sub_notes': f'Previous therapist {m_name} covered {other_p_name}\'s session as an emergency/leave substitute.'
                                         })
                                     else:
-                                        # Check if m_id treated that other patient previously
-                                        other_reg_clean = normalize_patient_reg_no(other_p_reg)
-                                        prior_dates = [d for d in therapist_patient_dates.get((m_id, other_reg_clean), set()) if d < date_obj]
-                                        if prior_dates:
+                                        # Check if m_id treated that other patient previously (including before from_date)
+                                        prior_oa = None
+                                        for candidate_oa in other_filtered:
+                                            if _has_prior_patient_session(m_id, candidate_oa, date_obj):
+                                                prior_oa = candidate_oa
+                                                break
+                                        if prior_oa:
+                                            pri_p_name = prior_oa.get('patient_name') or 'another patient'
+                                            pri_p_reg = prior_oa.get('patient_reg_no') or '—'
                                             missing_explanations.append({
                                                 'm_id': m_id,
                                                 'm_name': m_name,
@@ -1048,19 +1104,39 @@ def continuity_matrix_api(request):
                                                 'sub_code': 'occupied_as_primary',
                                                 'sub_title': 'Occupied as Primary',
                                                 'sub_detail': '1. Occupied as Primary: Assigned to another patient as their regular therapist (because they were that patient\'s prior continuity therapist).',
-                                                'sub_notes': f'Previous therapist {m_name} assigned to {other_p_name} ({other_p_reg}) as their regular continuity therapist.'
+                                                'sub_notes': f'Previous therapist {m_name} assigned to {pri_p_name} ({pri_p_reg}) as their regular continuity therapist.'
                                             })
                                         else:
-                                            missing_explanations.append({
-                                                'm_id': m_id,
-                                                'm_name': m_name,
-                                                'is_bathing': m_is_b,
-                                                'status': 'purple',
-                                                'sub_code': 'assigned_newly',
-                                                'sub_title': 'Assigned Newly',
-                                                'sub_detail': '2. Assigned Newly: Assigned to another patient as a new allocation.',
-                                                'sub_notes': f'Previous therapist {m_name} assigned to {other_p_name} ({other_p_reg}) as a new allocation at {curr_slot_label}.'
-                                            })
+                                            other_visit_id = oa.get('visit_key')
+                                            is_ongoing_other_alloc = (
+                                                isinstance(other_visit_id, int)
+                                                and TherapistBooking.objects.filter(
+                                                    visit_id=other_visit_id,
+                                                    date__lt=date_obj,
+                                                ).exclude(status__icontains='cancel').exclude(status__icontains='fail').exists()
+                                            )
+                                            if is_ongoing_other_alloc:
+                                                missing_explanations.append({
+                                                    'm_id': m_id,
+                                                    'm_name': m_name,
+                                                    'is_bathing': m_is_b,
+                                                    'status': 'purple',
+                                                    'sub_code': 'assigned_substitute',
+                                                    'sub_title': 'Assigned as Substitute',
+                                                    'sub_detail': '3. Assigned as Substitute: Covered another patient\'s ongoing session as an alternative/substitute therapist.',
+                                                    'sub_notes': f'Previous therapist {m_name} assigned as alternative therapist for {other_p_name} ({other_p_reg}) at {curr_slot_label}.'
+                                                })
+                                            else:
+                                                missing_explanations.append({
+                                                    'm_id': m_id,
+                                                    'm_name': m_name,
+                                                    'is_bathing': m_is_b,
+                                                    'status': 'purple',
+                                                    'sub_code': 'assigned_newly',
+                                                    'sub_title': 'Assigned Newly',
+                                                    'sub_detail': '2. Assigned Newly: Assigned to another patient as a new allocation.',
+                                                    'sub_notes': f'Previous therapist {m_name} assigned to {other_p_name} ({other_p_reg}) as a new allocation at {curr_slot_label}.'
+                                                })
                                 else:
                                     # Check if m_tm cannot replace current non-reference therapists due to therapy grade requirement
                                     is_grade_mismatch = False

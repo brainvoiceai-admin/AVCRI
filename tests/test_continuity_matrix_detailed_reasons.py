@@ -686,3 +686,84 @@ class ContinuityMatrixDetailedReasonsTest(TestCase):
         sub_day4_t = row_sub['cells'][day4.isoformat()]['therapists'][0]
         self.assertEqual(sub_day4_t['status'], 'green')
         self.assertEqual(sub_day4_t['continuity_score'], '100%')
+
+    def test_conflict_occupied_as_primary_when_prior_session_before_from_date(self):
+        """
+        When querying a date range starting AFTER day1 (e.g., from_date=day2),
+        if the previous therapist is with another patient whom they already treated
+        before from_date, status must be 'occupied_as_primary' (NOT 'assigned_newly').
+        """
+        day1 = date(2026, 11, 1)
+        day2 = date(2026, 11, 2)
+
+        # Patient 1 had t_green on day1 at slot1
+        alloc1 = TherapyAllocation.objects.create(
+            patient=self.patient_normal, therapy_name="Abhyanga",
+            therapy_code="THP01", from_date=day1, to_date=day2, days=2,
+            timeslot=self.slot1, status="scheduled"
+        )
+        b1 = Booking.objects.create(
+            allocation=alloc1, date=day1, timeslot=self.slot1, status="scheduled"
+        )
+        BookingAssignment.objects.create(
+            booking=b1, therapist_id=self.t_green.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_green, visit=alloc1, date=day1, time_slot=self.slot1,
+            therapy_name="Abhyanga", status="BOOKED"
+        )
+
+        # On day2, Patient 1 has t_red instead at slot1
+        b2 = Booking.objects.create(
+            allocation=alloc1, date=day2, timeslot=self.slot1, status="scheduled"
+        )
+        BookingAssignment.objects.create(
+            booking=b2, therapist_id=self.t_red.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_red, visit=alloc1, date=day2, time_slot=self.slot1,
+            therapy_name="Abhyanga", status="BOOKED"
+        )
+
+        # Patient 2 ALREADY had t_green on day1 (before from_date=day2), and continues with t_green on day2
+        p2 = PatientSnapshot.objects.create(pat_name="Existing Other Patient", pat_reg_no="REG_EXIST_02")
+        alloc2 = TherapyAllocation.objects.create(
+            patient=p2, therapy_name="Abhyanga", therapy_code="THP01",
+            from_date=day1, to_date=day2, days=2, timeslot=self.slot1, status="scheduled"
+        )
+        b_other1 = Booking.objects.create(
+            allocation=alloc2, date=day1, timeslot=self.slot2, status="scheduled"
+        )
+        BookingAssignment.objects.create(
+            booking=b_other1, therapist_id=self.t_green.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_green, visit=alloc2, date=day1, time_slot=self.slot2,
+            therapy_name="Abhyanga", status="BOOKED"
+        )
+
+        b_other2 = Booking.objects.create(
+            allocation=alloc2, date=day2, timeslot=self.slot1, status="scheduled"
+        )
+        BookingAssignment.objects.create(
+            booking=b_other2, therapist_id=self.t_green.therapist_code, status="assigned"
+        )
+        TherapistBooking.objects.create(
+            therapist=self.t_green, visit=alloc2, date=day2, time_slot=self.slot1,
+            therapy_name="Abhyanga", status="BOOKED"
+        )
+
+        # Query ONLY day2 (day1 is outside from_date..to_date)
+        req = self.rf.get(f'/sheduling/scheduling/api/continuity-matrix/?from_date={day2.isoformat()}&to_date={day2.isoformat()}')
+        view_func = getattr(continuity_matrix_api, '__wrapped__', continuity_matrix_api)
+        res = view_func(req)
+        self.assertEqual(res.status_code, 200)
+
+        data = json.loads(res.content)
+        row1 = [r for r in data['rows'] if r['patient']['name'] == self.patient_normal.pat_name][0]
+        day2_cell = row1['cells'][day2.isoformat()]
+        t_info = day2_cell['therapists'][0]
+
+        self.assertEqual(t_info['status'], 'purple')
+        self.assertEqual(t_info['sub_reason_code'], 'occupied_as_primary')
+        self.assertEqual(t_info['sub_reason_title'], 'Occupied as Primary')
